@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
 using ADOFAI;
 using ADOFAIEditorStudio.Multiplayer;
@@ -204,6 +205,13 @@ namespace ADOFAIEditorStudio
         private LevelEvent currentEvent;
 
         /// <summary>
+        /// 面板当前显示的事件。**AI 模块要读它拼上下文** ——
+        /// 「我现在在改什么」是问答里最核心的那一项。
+        /// 可能为 null（没选中），调用方要判空。
+        /// </summary>
+        internal LevelEvent PrimaryEvent { get { return currentEvent; } }
+
+        /// <summary>
         /// 当前显示的是不是**一页设置**（歌曲设置 / 轨道 / 背景 / 相机……）。
         ///
         /// 非 null 时这个参数栏实例就不再跟时间轴的选中了，写回也要多两步
@@ -238,6 +246,12 @@ namespace ADOFAIEditorStudio
 
         /// <summary>批量模式下**取值还全等**的键。不在里面的画成「多个值」。</summary>
         private readonly HashSet<string> batchUniformKeys = new HashSet<string>();
+
+        /// <summary>
+        /// 批量模式下**不是每个事件都有**的键。批量行是并集，这些行仍然要画，
+        /// 但改的时候只有一部分事件会真的写到 —— 标签压暗，让作者改之前就看出来。
+        /// </summary>
+        private readonly HashSet<string> batchPartialKeys = new HashSet<string>();
 
         private float nextSelectionPoll;
         private bool built;
@@ -927,9 +941,8 @@ namespace ADOFAIEditorStudio
             // 或反选到只剩一个的时候，主选中还是 null —— 面板会整个空着，
             // 看上去像"选中了却没反应"。
             //
-            // 见 EditorTimelineView.PanelSelection：它和删除/复制用的
-            // CollectSelection 是同一条判断，**只差不排除装饰物**（参数栏
-            // 要给装饰物显示图片预览）。
+            // 见 EditorTimelineView.PanelSelection：删除/复制/剪切也用同一份
+            // 选集（装饰物现在同样能复制粘贴，不再被滤掉）。
             List<LevelEvent> selection = owner == null || owner.Timeline == null
                 ? null
                 : owner.Timeline.PanelSelectionWithDecorations();
@@ -1462,6 +1475,12 @@ namespace ADOFAIEditorStudio
             return batchUniformKeys.Contains(key);
         }
 
+        /// <summary>这个键**不是每个选中事件都有** —— 改它只会落到一部分事件上。</summary>
+        internal bool BatchIsPartial(string key)
+        {
+            return batchPartialKeys.Contains(key);
+        }
+
         /// <summary>
         /// 批量模式：把选中的**一批**事件画进参数栏。
         ///
@@ -1567,12 +1586,13 @@ namespace ADOFAIEditorStudio
                 Mathf.Max(viewport == null ? 0f : viewport.rect.height, y));
         }
 
-        /// <summary>把「当前是批量」这个状态清掉，连同两个键集。</summary>
+        /// <summary>把「当前是批量」这个状态清掉，连同三个键集。</summary>
         private void ClearBatchState()
         {
             batchEvents = null;
             batchKeys.Clear();
             batchUniformKeys.Clear();
+            batchPartialKeys.Clear();
             batchKeyOrder.Clear();
         }
 
@@ -1643,6 +1663,7 @@ namespace ADOFAIEditorStudio
         {
             batchKeys.Clear();
             batchUniformKeys.Clear();
+            batchPartialKeys.Clear();
             batchKeyOrder.Clear();
             if (batchEvents == null || batchEvents.Count == 0)
             {
@@ -1691,6 +1712,7 @@ namespace ADOFAIEditorStudio
                     // 缺这一项的事件不参与比较 —— 否则只要有一个事件没有它，
                     // 这一行就永远显示「多个值」，看着像数据坏了。
                     bool uniform = true;
+                    bool partial = false;
                     string firstValue = null;
                     bool haveFirst = false;
                     for (int i = 0; i < batchEvents.Count; i++)
@@ -1699,6 +1721,7 @@ namespace ADOFAIEditorStudio
                         if (other == null || other.invisible
                             || other.controlType == ControlType.Hidden)
                         {
+                            partial = true;
                             continue;
                         }
                         string value = BatchValueKey(batchEvents[i], other);
@@ -1715,6 +1738,12 @@ namespace ADOFAIEditorStudio
                     if (uniform)
                     {
                         batchUniformKeys.Add(pair.Key);
+                    }
+                    // 只有第一个事件有它时也会走到这里 —— partial 记的是
+                    // 「不是每个都有」，包括只有它有那一种。
+                    if (partial)
+                    {
+                        batchPartialKeys.Add(pair.Key);
                     }
                 }
             }
@@ -2290,9 +2319,34 @@ namespace ADOFAIEditorStudio
             {
                 return;
             }
+
+            // **装饰物没有「停用」这个语义。**
+            //
+            // 原版装饰物只有可见 / 锁定；而 `EnableEvent` 会调
+            // `ApplyEventsToFloors`，那个置 `refreshDecSprites`，下一帧整表重建
+            // 装饰物时跳过 `active=false` 的那些 —— 对象被物理删掉，
+            // 原版列表和选择路径全都解引用空对象，而且 active 会写进谱面。
+            //
+            // 只放行"恢复"（active=true）：那条路径正好利用这次重建把对象补回来。
+            if (!active && levelEvent.info != null && levelEvent.info.isDecoration)
+            {
+                Main.Logger.Log("[PropertyPanel] 拒绝停用装饰物: "
+                    + levelEvent.eventType + " floor=" + levelEvent.floor);
+                return;
+            }
+
             bool from = levelEvent.active;
             editor.EnableEvent(levelEvent, active);
             EditorCommandHistory.RecordEventActive(editor, levelEvent, from, active);
+
+            // **必须让求值器重分析。**
+            //
+            // `EnableEvent` 内部调 `ApplyEventsToFloors()`，那个会置
+            // `refreshDecSprites`，下一帧原生 `scnEditor.Update` 就
+            // `ClearDecorations()` + 逐件重建成**全新的组件对象**。
+            // 求值器的快照按引用缓存着旧组件，不重分析的话整层装饰物
+            // 从此不再被驱动 —— 用户看到的就是「关掉一个事件，装饰物全没了」。
+            EditorPlaybackBridge.RequestEvaluatorRebuild("event-active");
         }
 
         internal void SetDisabled(LevelEvent levelEvent, string key, bool disabled)
@@ -2307,11 +2361,29 @@ namespace ADOFAIEditorStudio
             // 批量模式下「启用 / 禁用」也是整批一起改 —— 行的那个勾选开关
             // 在批量里代表的是「这一批」，只改掉一个等于说了句假话。
             // 判成员的理由和 Commit 那条一样：设置页不属于任何一批。
+            //
+            // **没有这一项的事件跳过**，和 CommitBatch 同一条规矩：
+            // 批量行是并集，混选时这一行只有一部分事件认。给不认识它的
+            // 事件塞一条 disabled 虽然写不进谱面（Encode 会跳过），
+            // 但撤销和联机上报都会把它当成真改动。
             if (batchEvents != null && batchEvents.Count > 1 && BatchContains(levelEvent))
             {
+                int written = 0;
+                int missing = 0;
                 for (int i = 0; i < batchEvents.Count; i++)
                 {
+                    if (FindInfo(batchEvents[i], key) == null)
+                    {
+                        missing++;
+                        continue;
+                    }
                     SetDisabledOne(batchEvents[i], key, disabled);
+                    written++;
+                }
+                if (missing > 0 && owner != null)
+                {
+                    owner.SetTransientStatus("已切换 " + written + " 项，"
+                        + missing + " 项没有「" + ResolveBatchLabel(key) + "」这个参数，已跳过");
                 }
                 return;
             }
@@ -3325,38 +3397,100 @@ namespace ADOFAIEditorStudio
 
             string key = info.name;
             LevelEvent bound = levelEvent;
+            string originalText = integer ? FormatInt(value) : FormatFloat(value);
             field.onEndEdit.AddListener(delegate(string text)
             {
                 if (syncing || bound == null)
                 {
                     return;
                 }
-                if (integer)
+
+                // **空值 / 解析不了：回落到属性默认值。**
+                //
+                // 原版 `PropertyControl_Text.Validate()` 就是这么做的 ——
+                // 解析失败就 `result = (float)propertyInfo.value_default`，
+                // 再 `ValidateInput()` 把算出来的数写回输入框、写进事件。
+                // 原版**没有哪个数字框允许留空**。
+                //
+                // 旧实现是「什么都不写、交给 QueueRefresh 回填」——
+                // 而 QueueRefresh 回填的是**数据里的旧值**，所以清空看起来
+                // 就是「又弹回来了」。现在改成明确写入默认值并同步刷框，
+                // 弹回来的就成了一次正常提交。
+                int parsedInt = 0;
+                float parsedFloat = 0f;
+                bool ok = integer
+                    ? int.TryParse(text, out parsedInt)
+                    : float.TryParse(text, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out parsedFloat);
+                if (!ok)
                 {
-                    int parsed;
-                    if (int.TryParse(text, out parsed))
+                    float fallback = ResolveNumberDefault(bound, info, integer);
+                    if (integer)
                     {
-                        Commit(bound, key, parsed);
+                        Commit(bound, key, Mathf.RoundToInt(fallback));
                     }
                     else
                     {
-                        QueueRefresh();
+                        Commit(bound, key, fallback);
                     }
+                    syncing = true;
+                    try
+                    {
+                        field.SetTextWithoutNotify(integer
+                            ? FormatInt(fallback) : FormatFloat(fallback));
+                    }
+                    finally
+                    {
+                        syncing = false;
+                    }
+                    return;
+                }
+                if (integer)
+                {
+                    Commit(bound, key, parsedInt);
                 }
                 else
                 {
-                    float parsed;
-                    if (float.TryParse(text, System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out parsed))
-                    {
-                        Commit(bound, key, parsed);
-                    }
-                    else
-                    {
-                        QueueRefresh();
-                    }
+                    Commit(bound, key, parsedFloat);
                 }
             });
+        }
+
+        /// <summary>
+        /// 一个数字属性「清空时该回落成什么」。
+        ///
+        /// 取 `PropertyInfo.value_default`（原版 `PropertyControl_Text.Validate`
+        /// 用的就是它），再过一遍 `Validate` 夹进 min/max —— 元数据里存的是
+        /// 原始默认值，不一定落在范围内。
+        ///
+        /// 取不到就退到当前值：宁可不动，也不要凭空写一个 0 进去。
+        /// </summary>
+        private static float ResolveNumberDefault(LevelEvent levelEvent,
+            ADOFAI.PropertyInfo info, bool integer)
+        {
+            float fallback = integer
+                ? SafeGet(levelEvent, info, 0)
+                : SafeGet(levelEvent, info, 0f);
+            if (info == null || info.value_default == null)
+            {
+                return fallback;
+            }
+            try
+            {
+                float value = Convert.ToSingle(info.value_default,
+                    System.Globalization.CultureInfo.InvariantCulture);
+                if (float.IsNaN(value) || float.IsInfinity(value))
+                {
+                    return fallback;
+                }
+                return integer
+                    ? info.Validate(Mathf.RoundToInt(value))
+                    : info.Validate(value);
+            }
+            catch (Exception)
+            {
+                return fallback;
+            }
         }
 
         private void BuildString(Row row, LevelEvent levelEvent, ADOFAI.PropertyInfo info,
@@ -4505,7 +4639,14 @@ namespace ADOFAIEditorStudio
         /// 每次编辑手势里调用一次，绝不能每敲一个键调一次：
         /// 输入框在 onEndEdit 提交，开关和枚举选择本身就是单次手势。
         /// </summary>
-        internal void Commit(LevelEvent levelEvent, string key, object value)
+        /// <summary>
+        /// 写一个参数。**返回 true 表示真的写进去了。**
+        ///
+        /// 这个返回值是给 AI 工具用的 —— 原来返回 void，于是
+        /// 「只读模式被拦」「值本来就一样」这两种静默早退，调用方
+        /// 完全看不出来，AI 就会对着用户说"已写入"而实际什么都没变。
+        /// </summary>
+        internal bool Commit(LevelEvent levelEvent, string key, object value)
         {
             // **只读模式：什么都不写。**
             //
@@ -4513,7 +4654,7 @@ namespace ADOFAIEditorStudio
             // 不必去给参数栏每个控件单独挂开关。
             if (owner != null && !owner.AllowEdit())
             {
-                return;
+                return false;
             }
 
             // **批量模式下，一次改值要落到这一批全部事件上。**
@@ -4529,11 +4670,10 @@ namespace ADOFAIEditorStudio
             // 静默的。设置页和参数栏是两块同时在屏上的面板，这条岔路真的走得到。
             if (batchEvents != null && batchEvents.Count > 1 && BatchContains(levelEvent))
             {
-                CommitBatch(key, value);
-                return;
+                return CommitBatch(key, value);
             }
 
-            CommitOne(levelEvent, key, value);
+            return CommitOne(levelEvent, key, value);
         }
 
         /// <summary>这个事件在不在这批里。</summary>
@@ -4563,8 +4703,10 @@ namespace ADOFAIEditorStudio
         /// 死引用（原生撤销会整体换掉 levelData）跳过：写进去会弄坏无关数据，
         /// 记一步则会让历史里多一条描述「并未发生的编辑」的记录。
         /// </summary>
-        private void CommitBatch(string key, object value)
+        private bool CommitBatch(string key, object value)
         {
+            int written = 0;
+            int missing = 0;
             EditorCommandHistory.BeginBatch("批量改参 · " + key);
             try
             {
@@ -4580,11 +4722,18 @@ namespace ADOFAIEditorStudio
                     // 批量的参数行现在是所有事件的**并集** —— 某个事件根本没有
                     // 这个属性是正常的（不同类型混选、或者隐藏项不同）。
                     // 不跳过的话会往它的存档字典里塞一个它不认识的键。
+                    //
+                    // 跳过要**报出去**：混选时这一行只有一部分事件认，
+                    // 静默跳过在界面上看起来就是「我改了但没反应」。
                     if (FindInfo(target, key) == null)
                     {
+                        missing++;
                         continue;
                     }
-                    CommitOne(target, key, value);
+                    if (CommitOne(target, key, value))
+                    {
+                        written++;
+                    }
                 }
             }
             finally
@@ -4593,6 +4742,43 @@ namespace ADOFAIEditorStudio
                 // 之后就再也进不了撤销栈了（见 BeginBatch 的说明）。
                 EditorCommandHistory.EndBatch();
             }
+
+            // **只在真的丢了一部分时才出声。** 整批都支持这个参数是常态，
+            // 每次改都弹一句就成了噪声。
+            //
+            // 措辞只说「没有这个参数」：查不到的键只有这一种成因。
+            // 「属性被禁用 / 被条件灰掉」不是跳过 —— 那些照样要写进去
+            // （写值本身就等于作者想让它生效，见 CommitOne 末尾）。
+            if (missing > 0 && owner != null)
+            {
+                owner.SetTransientStatus("已写入 " + written + " 项，"
+                    + missing + " 项没有「" + ResolveBatchLabel(key) + "」这个参数，已跳过");
+            }
+
+            // 一项都没写成功 = 没写进去。
+            return written > 0;
+        }
+
+        /// <summary>
+        /// 一个键在这批事件里的显示名，给提示语用。
+        ///
+        /// 逐个事件的本地化名字可能不同（自定义标签），取第一个有它的事件即可 ——
+        /// 提示只是让人认出是哪一行，不值得为它做一套一致性判断。
+        /// </summary>
+        private string ResolveBatchLabel(string key)
+        {
+            if (batchEvents != null)
+            {
+                for (int i = 0; i < batchEvents.Count; i++)
+                {
+                    ADOFAI.PropertyInfo info = FindInfo(batchEvents[i], key);
+                    if (info != null)
+                    {
+                        return ResolveLabel(batchEvents[i], info);
+                    }
+                }
+            }
+            return key;
         }
 
         /// <summary>
@@ -4632,19 +4818,33 @@ namespace ADOFAIEditorStudio
             return (float.IsNaN(a) && float.IsNaN(b)) || a.Equals(b);
         }
 
-        /// <summary>把一次改值写进**一个**事件，并按需记一步撤销。</summary>
-        private void CommitOne(LevelEvent levelEvent, string key, object value)
+        /// <summary>
+        /// 把一次改值写进**一个**事件，并按需记一步撤销。
+        ///
+        /// 返回**这次真的写了没有** —— 批量要拿它报「改了几项」，
+        /// 值本来就一样的那些不算。
+        /// </summary>
+        private bool CommitOne(LevelEvent levelEvent, string key, object value)
         {
             if (levelEvent == null || !IsLive(levelEvent))
             {
-                return;
+                return false;
             }
 
             scnEditor editor = scnEditor.instance;
             if (editor == null)
             {
-                return;
+                return false;
             }
+
+            // **按属性元数据把值钳到允许范围。**
+            //
+            // 原版每个文本控件写回前都会先跑一遍 `PropertyInfo.Validate`
+            // （见 `PropertyControl_Text.Validate`），超范围的输入被夹到
+            // `min` / `max` 而不是原样写进去。这条写入路径原来没有这一步 ——
+            // 输个超范围的值，写进去不生效、下一次回填又变回旧值，
+            // 看起来就是「输完弹回来」。
+            value = ClampValue(levelEvent, key, value);
 
             // 写入前先把被替换的内容抓下来，这样这次编辑才能撤销。
             //
@@ -4672,7 +4872,7 @@ namespace ADOFAIEditorStudio
             // 也会当成"改了"，写一遍数据再占掉一步撤销。
             if (SameValue(previousValue, value) && !previousDisabled)
             {
-                return;
+                return false;
             }
 
             try
@@ -4683,7 +4883,7 @@ namespace ADOFAIEditorStudio
             {
                 Main.Logger.Error("[PropertyPanel] write " + key + " failed: " + exception);
                 QueueRefresh();
-                return;
+                return false;
             }
 
             // **换滤镜时把上一套子参数清掉。**
@@ -4756,13 +4956,41 @@ namespace ADOFAIEditorStudio
                     SetBackgroundSafe();
                 }
             }
+            else
+            {
+                // **普通事件也要跑 `ApplyTileChanges`。**
+                //
+                // 原版每一次提交都跑它（`PropertyControl_Text/Bool/Toggle` 的
+                // 收尾里都有）：`affectsPath` → 重算轨道 + 重建装饰物，
+                // `affectsFloors` → 重新摊到格子上。我们这边只有设置页跑了，
+                // 于是改 `tile` / `TileRelativeTo` 这类格点字段时，数据写进去了、
+                // 几何没重建 —— 表现就是「改了没生效，重进 AES 才生效」
+                // （重进会走一次完整重建）。
+                //
+                // 必须用 `affectsFloors || affectsPath` 门控：不门控的话
+                // 每个普通数值改动都会触发一次全量烘焙（实测 1.6 秒）。
+                ADOFAI.PropertyInfo eventInfo = FindInfo(levelEvent, key);
+                if (eventInfo != null && (eventInfo.affectsFloors || eventInfo.affectsPath))
+                {
+                    ApplySettingsSideEffects(eventInfo);
+                }
+            }
 
             // 预览在 Analyze 期间从那些字段缓了一份逐装饰物基线，
             // 所以这次编辑要等一次重建才会上屏。求值器确实会
             // 靠自己的来源签名察觉到变化，但只在它下一次
             // 周期性检查时；显式请求一次能让编辑在发生的那一帧就生效，
             // 这正是「敲个数字就看见它动」所需要的。
-            EditorPlaybackBridge.RequestEvaluatorRebuild("property-commit");
+            // **必须把事件一起传进去。**
+            //
+            // 只传 reason 时 `IsFloorStateNeutral(null)` 恒为 false，
+            // 重建就一律按「必须全量烘焙」处理 —— 实测改个参数会触发一次
+            // 整表烘焙（轨道闪一下、装饰物对象被重建、颜色掉回原始色，
+            // 要再点一下才恢复）。
+            //
+            // 传了事件之后，`MoveCamera` / 滤镜 / 装饰物这些和格状态无关的
+            // 类型会走快通道，只有真正动到格子的才烘焙。
+            EditorPlaybackBridge.RequestEvaluatorRebuild("property-commit", levelEvent);
 
             // 最后才记录，在写入和刷新都成功之后，这样一条撤销
             // 记录不会描述一次并未发生的编辑。
@@ -4776,6 +5004,342 @@ namespace ADOFAIEditorStudio
                 false);
 
             QueueRefresh();
+            return true;
+        }
+
+        /// <summary>
+        /// 把一个要写进谱面的值钳到属性允许的范围。
+        ///
+        /// 取不到元数据、类型不认识、或者钳的过程中出任何岔子，都原样返回 ——
+        /// 宁可少钳一次，也不要把作者根本没动过的值改掉。
+        ///
+        /// **`Vector2` 和 `FloatPair` 不能用原版那两个 `Validate`：**
+        /// 它们会把 NaN 换成 `value_default`，而这两个字段的 NaN 正是我们
+        /// 「留空」的表达（清空输入框存的就是 NaN）。所以这两种自己钳，
+        /// NaN 原样留着。
+        ///
+        /// `Vector2Range` 不钳 —— 原版自己也把它的 clamp 关掉了
+        /// （`PropertyControl_Vector2Range` 里 `controlX.clamp = false`）。
+        /// </summary>
+        private static object ClampValue(LevelEvent levelEvent, string key, object value)
+        {
+            if (value == null)
+            {
+                return null;
+            }
+            ADOFAI.PropertyInfo info = FindInfo(levelEvent, key);
+            if (info == null || info.ignoreRange)
+            {
+                return value;
+            }
+
+            try
+            {
+                switch (info.type)
+                {
+                    case PropertyType.Float:
+                        if (value is float single)
+                        {
+                            // `SetSpeed` 的 `angleOffset` 有一条原版专有的钳制，
+                            // 不走属性的 min/max（见 `ClampSetSpeedAngleOffset`）。
+                            if (string.Equals(key, "angleOffset", StringComparison.Ordinal)
+                                && levelEvent.eventType == LevelEventType.SetSpeed)
+                            {
+                                float clamped = ClampSetSpeedAngleOffset(levelEvent, single);
+                                if (!float.IsNaN(clamped))
+                                {
+                                    return clamped;
+                                }
+                            }
+                            return info.Validate(single);
+                        }
+                        break;
+
+                    // `floor` 挂在 `LevelEvent` 的字段上，本来就不走这条写入路径。
+                    // 真走到了也跳过：`Validate(int)` 对它是按「轨道总数」钳的，
+                    // 而那段代码在 `ignoreRange` 判断**之前**就解引用了场景对象。
+                    case PropertyType.Int:
+                        if (value is int integer
+                            && !string.Equals(key, "floor", StringComparison.Ordinal))
+                        {
+                            return info.Validate(integer);
+                        }
+                        break;
+
+                    // **`Tile` 写的是 `Tuple<int, TileRelativeTo>`，不是裸 int。**
+                    // 只认 `value is int` 的话这一支永远不命中 —— 格号输入框
+                    // 输 999 就会原样写进事件，而原版会夹回合法格号。
+                    case PropertyType.Tile:
+                        if (value is Tuple<int, TileRelativeTo> tile)
+                        {
+                            return new Tuple<int, TileRelativeTo>(
+                                info.Validate(tile.Item1), tile.Item2);
+                        }
+                        if (value is int tileIndex)
+                        {
+                            return info.Validate(tileIndex);
+                        }
+                        break;
+
+                    case PropertyType.Vector2:
+                        if (value is Vector2 vector)
+                        {
+                            return new Vector2(
+                                ClampKeepNaN(vector.x, info.minVec.x, info.maxVec.x),
+                                ClampKeepNaN(vector.y, info.minVec.y, info.maxVec.y));
+                        }
+                        break;
+
+                    case PropertyType.FloatPair:
+                        if (value is Tuple<float, float> pair)
+                        {
+                            return new Tuple<float, float>(
+                                ClampKeepNaN(pair.Item1, info.floatPairMin, info.floatPairMax),
+                                ClampKeepNaN(pair.Item2, info.floatPairMin, info.floatPairMax));
+                        }
+                        break;
+                }
+            }
+            catch (Exception exception)
+            {
+                Main.Logger.Log("[PropertyPanel] clamp " + key + " skipped: " + exception.Message);
+            }
+            return value;
+        }
+
+        /// <summary>钳范围，但 NaN 原样放过 —— NaN 在这里表示「作者留空」。</summary>
+        private static float ClampKeepNaN(float value, float min, float max)        {
+            if (float.IsNaN(value))
+            {
+                return value;
+            }
+            return Mathf.Clamp(value, min, max);
+        }
+
+        /// <summary>
+        /// 解析用户输入的数字，**允许算式**。
+        ///
+        /// 原版就是这么做的：`float.TryParse` 失败之后走
+        /// `new DataTable().Compute(text, "")`，所以谱师习惯直接写
+        /// `90*2`、`360/3`。我们原来只认纯数字，算式会被静默丢掉 ——
+        /// 框里还留着算式，值一个字都没写进去。
+        ///
+        /// 用一个小的递归下降解析器代替 `DataTable`：只支持数字、
+        /// `+ - * / %` 和括号，够用，也不引入 System.Data 的解析怪癖。
+        /// </summary>
+        internal static bool TryParseNumber(string text, out float value)
+        {
+            value = 0f;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+            if (float.TryParse(text, NumberStyles.Float,
+                CultureInfo.InvariantCulture, out value))
+            {
+                return true;
+            }
+
+            int index = 0;
+            double result;
+            if (!ExpressionParser.TryEvaluate(text, ref index, out result))
+            {
+                return false;
+            }
+            // 末尾还有东西就不是算式（"90*2abc" 不能当成 180）。
+            while (index < text.Length && char.IsWhiteSpace(text[index]))
+            {
+                index++;
+            }
+            if (index != text.Length)
+            {
+                return false;
+            }
+            value = (float)result;
+            return true;
+        }
+
+        /// <summary>四则运算 + 括号的递归下降解析，只为「输入框能写算式」存在。</summary>
+        private static class ExpressionParser
+        {
+            internal static bool TryEvaluate(string text, ref int index, out double value)
+            {
+                return TryParseSum(text, ref index, out value);
+            }
+
+            private static bool TryParseSum(string text, ref int index, out double value)
+            {
+                if (!TryParseProduct(text, ref index, out value))
+                {
+                    return false;
+                }
+                while (true)
+                {
+                    SkipSpace(text, ref index);
+                    if (index >= text.Length || (text[index] != '+' && text[index] != '-'))
+                    {
+                        return true;
+                    }
+                    char op = text[index++];
+                    double right;
+                    if (!TryParseProduct(text, ref index, out right))
+                    {
+                        return false;
+                    }
+                    value = op == '+' ? value + right : value - right;
+                }
+            }
+
+            private static bool TryParseProduct(string text, ref int index, out double value)
+            {
+                if (!TryParseUnary(text, ref index, out value))
+                {
+                    return false;
+                }
+                while (true)
+                {
+                    SkipSpace(text, ref index);
+                    if (index >= text.Length)
+                    {
+                        return true;
+                    }
+                    char op = text[index];
+                    if (op != '*' && op != '/' && op != '%')
+                    {
+                        return true;
+                    }
+                    index++;
+                    double right;
+                    if (!TryParseUnary(text, ref index, out right))
+                    {
+                        return false;
+                    }
+                    if ((op == '/' || op == '%') && right == 0)
+                    {
+                        return false;
+                    }
+                    if (op == '*')
+                    {
+                        value *= right;
+                    }
+                    else if (op == '/')
+                    {
+                        value /= right;
+                    }
+                    else
+                    {
+                        value %= right;
+                    }
+                }
+            }
+
+            private static bool TryParseUnary(string text, ref int index, out double value)
+            {
+                SkipSpace(text, ref index);
+                if (index < text.Length && (text[index] == '+' || text[index] == '-'))
+                {
+                    char sign = text[index++];
+                    if (!TryParseUnary(text, ref index, out value))
+                    {
+                        return false;
+                    }
+                    if (sign == '-')
+                    {
+                        value = -value;
+                    }
+                    return true;
+                }
+                return TryParseAtom(text, ref index, out value);
+            }
+
+            private static bool TryParseAtom(string text, ref int index, out double value)
+            {
+                value = 0;
+                SkipSpace(text, ref index);
+                if (index >= text.Length)
+                {
+                    return false;
+                }
+                if (text[index] == '(')
+                {
+                    index++;
+                    if (!TryParseSum(text, ref index, out value))
+                    {
+                        return false;
+                    }
+                    SkipSpace(text, ref index);
+                    if (index >= text.Length || text[index] != ')')
+                    {
+                        return false;
+                    }
+                    index++;
+                    return true;
+                }
+
+                int start = index;
+                while (index < text.Length
+                    && (char.IsDigit(text[index]) || text[index] == '.'))
+                {
+                    index++;
+                }
+                if (index == start)
+                {
+                    return false;
+                }
+                return double.TryParse(text.Substring(start, index - start),
+                    NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+            }
+
+            private static void SkipSpace(string text, ref int index)
+            {
+                while (index < text.Length && char.IsWhiteSpace(text[index]))
+                {
+                    index++;
+                }
+            }
+        }
+
+        /// <summary>
+        /// `SetSpeed` 的 `angleOffset` 上限是**这一格转过的角度**，不是元数据里的
+        /// min/max。复刻自原生 `PropertyControl_Text.Setup` 的 onEndEdit：
+        ///
+        ///     num3 = Round(GetAngleMoved(entry, exit, !isCCW) * 180/π)
+        ///     if (num3 &lt;= 1e-6) num3 = 360     // 直格（不转角）按整圈算
+        ///     obj = Clamp(obj, 0, num3)
+        ///
+        /// 不钳的话，输超过这一格转角的值会被写进数据，而原生那一侧下次
+        /// 读回来是按转角裁的 —— 表现就是「输进去又弹回来」。
+        ///
+        /// 拿不到格子（编辑器没就绪、floor 越界）就返回 NaN，交给通用钳制。
+        /// </summary>
+        private static float ClampSetSpeedAngleOffset(LevelEvent levelEvent, float value)
+        {
+            try
+            {
+                scnEditor editor = scnEditor.instance;
+                if (editor == null || editor.floors == null || editor.floors.Count == 0)
+                {
+                    return float.NaN;
+                }
+                int index = Mathf.Clamp(levelEvent.floor, 0, editor.floors.Count - 1);
+                scrFloor floor = editor.floors[index];
+                if (floor == null)
+                {
+                    return float.NaN;
+                }
+                double moved = scrMisc.GetAngleMoved(
+                    floor.entryangle, floor.exitangle, !floor.isCCW);
+                float limit = Mathf.Round((float)moved * 57.29578f);
+                if (limit <= Mathf.Pow(10f, -6f))
+                {
+                    limit = 360f;
+                }
+                return Mathf.Clamp(value, 0f, limit);
+            }
+            catch (Exception)
+            {
+                return float.NaN;
+            }
         }
 
         /// <summary>
@@ -4817,6 +5381,15 @@ namespace ADOFAIEditorStudio
                 {
                     editor.ApplyEventsToFloors();
                 }
+
+                // **两条分支都可能重建装饰物组件，都得让求值器重新绑定。**
+                //
+                // `UpdateDecorationObjects()` 自己就是 `ClearDecorations()` +
+                // 逐件 `CreateDecoration()`（组件全换）；`ApplyEventsToFloors()`
+                // 置 `refreshDecSprites`，下一帧原生 Update 做同一件事。
+                // 求值器按引用缓存组件，不重分析就整层停摆 —— 见
+                // `PreviewTimelineContext.decorationBindings` 那段。
+                EditorPlaybackBridge.RequestEvaluatorRebuild("settings-affects-path");
             }
             catch (Exception exception)
             {
@@ -5027,12 +5600,42 @@ namespace ADOFAIEditorStudio
 
             try
             {
-                return levelEvent.Get<T>(info.name, fallback);
+                T direct;
+                if (levelEvent.TryGet<T>(info.name, out direct))
+                {
+                    return direct;
+                }
+
+                // **数值类型互转。**
+                //
+                // 原版解码时 `Int` 属性存的是 `Convert.ToInt32` 装箱的 int，
+                // 而参数栏刷新常按 `float` 读（`SafeGet(target, info, 0f)`）。
+                // 对装箱 int 做 `(float)` 强转会抛 `InvalidCastException`，
+                // 被上层吞掉之后**返回默认值** —— 表现就是「深度」这类 Int 框
+                // 永远显示旧值/0，输进去的东西下一帧又被刷回来。
+                //
+                // 只对数值目标生效：字符串/枚举那几条读取路径各有自己的规则，
+                // 不能被这里顺手改掉。
+                Type targetType = typeof(T);
+                bool numericTarget = targetType == typeof(float)
+                    || targetType == typeof(int)
+                    || targetType == typeof(double)
+                    || targetType == typeof(long)
+                    || targetType == typeof(short);
+                object raw;
+                if (numericTarget
+                    && levelEvent.TryGet<object>(info.name, out raw) && raw != null
+                    && !(raw is string))
+                {
+                    return (T)Convert.ChangeType(raw, targetType,
+                        System.Globalization.CultureInfo.InvariantCulture);
+                }
             }
             catch (Exception)
             {
-                return fallback;
+                // 落到 fallback。
             }
+            return fallback;
         }
 
         internal static T SafeGet<T>(LevelEvent levelEvent, string key, T fallback)

@@ -27,9 +27,13 @@
     <!-- 被测文件。只这一个 —— EditorProjectFile 不碰 Unity，也不碰游戏类型。 -->
     <Compile Include="..\\..\\EditorProjectFile.cs" Link="EditorProjectFile.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\ChannelTimeline.cs" Link="ChannelTimeline.cs" />
+    <!-- 同刻次序是全工程唯一口径，且是纯函数，必须能被单测钉住。 -->
+    <Compile Include="..\\..\\Preview\\PreviewEventOrder.cs" Link="PreviewEventOrder.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\FloorTrackState.cs" Link="FloorTrackState.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\MoveTrackFragment.cs" Link="MoveTrackFragment.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\AnimateTrackTranslator.cs" Link="AnimateTrackTranslator.cs" />
+    <Compile Include="..\\..\\Preview\\Timeline\\ScreenScrollTrack.cs" Link="ScreenScrollTrack.cs" />
+    <Compile Include="..\\..\\Preview\\Timeline\\SetTextTrack.cs" Link="SetTextTrack.cs" />
   </ItemGroup>
 
   <ItemGroup>

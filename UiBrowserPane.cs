@@ -59,6 +59,10 @@ namespace ADOFAIEditorStudio
         private const float RoomyWidth = 240f;
         private const float IconSize = 16f;
         private const float NameFontSize = 13f;
+        /// <summary>装饰物行首缩略图边长。和文字行高对齐，不额外抬行高。</summary>
+        private const float ThumbSize = 22f;
+        /// <summary>缩略图和名字之间的缝。</summary>
+        private const float ThumbGap = 8f;
 
         // ── 媒体页 ────────────────────────────────────────────────────────
         private const float MediaHeaderHeight = 30f;
@@ -670,6 +674,8 @@ namespace ADOFAIEditorStudio
                 width - CountWidth, TileRowY, CountWidth, TileSize,
                 "0", 12f, Accent, TextAlignmentOptions.MidlineRight);
 
+            BuildDecoTagToggle(decoPage);
+
             decoSearch = CreateSearchField(decoPage, "DecoSearch", 0f, SearchTop,
                 width, SearchHeight, "搜索（type: / tag: / floor:）", OnDecoSearchChanged);
 
@@ -709,6 +715,8 @@ namespace ADOFAIEditorStudio
         {
             internal RectTransform Rect;
             internal Image Background;
+            /// <summary>行首缩略图。这一类没有静态贴图时整块隐藏，名字左移补位。</summary>
+            internal Image Thumb;
             internal TextMeshProUGUI Name;
             internal IconSlot Eye;
             internal IconSlot Lock;
@@ -739,6 +747,11 @@ namespace ADOFAIEditorStudio
             Image hover = CreateImage("Hover", rect, 0f, 0f, 0f, 0f, Color.clear);
             hover.raycastTarget = false;
             Stretch(hover.rectTransform, 0f, 0f, 0f, 0f);
+
+            row.Thumb = CreateImage("Thumb", rect, CardPad, 0f, ThumbSize, ThumbSize, Color.white);
+            row.Thumb.preserveAspect = true;
+            row.Thumb.raycastTarget = false;
+            row.Thumb.enabled = false;
 
             row.Name = CreateText("Name", rect, CardPad, 0f, 100f, TextLine,
                 string.Empty, NameFontSize, TextPrimary, TextAlignmentOptions.MidlineLeft);
@@ -861,6 +874,7 @@ namespace ADOFAIEditorStudio
             spriteLockOpen = model.LockOpenSprite;
             spriteLockClosed = model.LockClosedSprite;
             spriteDelete = model.DeleteSprite;
+            ApplyTagToggleVisual();
 
             for (int i = 0; i < decoRows.Count; i++)
             {
@@ -893,6 +907,93 @@ namespace ADOFAIEditorStudio
         private Sprite spriteLockClosed;
         private Sprite spriteDelete;
 
+        // ── 显示名 / 显示 tag 的切换 ───────────────────────────────────────
+        //
+        // 原版装饰物列表上有这颗按钮（`PropertyControl_List.showTagsToggleButton`），
+        // 按一下在「图片名 + 类型图标」和「tag + 标签图标」之间换。
+        // 图标直接用原版那颗按钮自己那张 sprite —— 不拷像素，只登记引用。
+        private bool decoShowTags;
+        private Image decoTagToggleIcon;
+        private TextMeshProUGUI decoTagToggleText;
+
+        private void BuildDecoTagToggle(RectTransform page)
+        {
+            float x = EditorDecorationList.TypeCount * (TileSize + TileGap);
+            RectTransform rect = CreateRect("TagToggle", page, x, TileRowY, TileSize, TileSize);
+
+            Image hover = CreateImage("Hover", rect, 0f, 0f, 0f, 0f, Color.clear);
+            hover.raycastTarget = true;
+            Stretch(hover.rectTransform, 0f, 0f, 0f, 0f);
+
+            decoTagToggleIcon = CreateImage("Icon", rect, (TileSize - IconSize) * 0.5f,
+                (TileSize - IconSize) * 0.5f, IconSize, IconSize, TextPrimary);
+            decoTagToggleIcon.preserveAspect = true;
+            decoTagToggleIcon.raycastTarget = false;
+
+            // 原版图标还没就绪时退回文字，别留一个空方块。
+            decoTagToggleText = CreateText("Fallback", rect, 0f, 0f, TileSize, TileSize,
+                "标签", 11f, TextPrimary, TextAlignmentOptions.Center);
+            decoTagToggleText.raycastTarget = false;
+
+            Button button = rect.gameObject.AddComponent<Button>();
+            button.targetGraphic = hover;
+            button.transition = Selectable.Transition.None;
+            button.navigation = new Navigation { mode = Navigation.Mode.None };
+            button.onClick.AddListener(delegate { decoShowTags = !decoShowTags; });
+            AttachHover(rect.gameObject, hover, HoverFillColor);
+        }
+
+        /// <summary>
+        /// 取原版那颗切换按钮的图标。**每一步都判空**：工作台可能比原版
+        /// 装饰物列表先就绪，那时这些引用还是空的。
+        /// </summary>
+        private static Sprite ResolveTagToggleSprite()
+        {
+            try
+            {
+                scnEditor editor = scnEditor.instance;
+                if (editor == null || editor.propertyControlDecorationsList == null)
+                {
+                    return null;
+                }
+                Button button = editor.propertyControlDecorationsList.showTagsToggleButton;
+                if (button == null || button.image == null)
+                {
+                    return null;
+                }
+                return button.image.sprite;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>每帧对一次切换按钮的外观：图标能不能拿到、当前是哪种显示。</summary>
+        private void ApplyTagToggleVisual()
+        {
+            if (decoTagToggleIcon == null)
+            {
+                return;
+            }
+            Sprite sprite = ResolveTagToggleSprite();
+            if (decoTagToggleIcon.sprite != sprite)
+            {
+                decoTagToggleIcon.sprite = sprite;
+            }
+            decoTagToggleIcon.enabled = sprite != null;
+            // 打开时用强调色，和「全部隐藏 / 全部锁定」按下时的表示一致。
+            Color wanted = decoShowTags ? Accent : TextPrimary;
+            if (decoTagToggleIcon.color != wanted)
+            {
+                decoTagToggleIcon.color = wanted;
+            }
+            if (decoTagToggleText != null)
+            {
+                decoTagToggleText.gameObject.SetActive(sprite == null);
+            }
+        }
+
         private static void UpdateBatchLabel(TextMeshProUGUI label, string name, bool on)
         {
             if (label == null)
@@ -917,13 +1018,35 @@ namespace ADOFAIEditorStudio
             // 和整个界面的「默认无底、悬停才浮出」是同一条规则。
             row.Background.color = entry.Selected ? SelectedFill : Color.clear;
 
+            // 行首缩略图：只在真拿到图时才占位，拿不到就把名字左移补上那一段。
+            Sprite thumb = entry.Thumbnail;
+            row.Thumb.enabled = thumb != null;
+            if (row.Thumb.sprite != thumb)
+            {
+                row.Thumb.sprite = thumb;
+            }
+            float textLeft = CardPad;
+            if (thumb != null)
+            {
+                float thumbY = CardPad + (contentH - ThumbSize) * 0.5f;
+                SetTopLeft(row.Thumb.rectTransform, CardPad, thumbY, ThumbSize, ThumbSize);
+                textLeft += ThumbSize + ThumbGap;
+            }
+
             float buttonArea = 3f * buttonSize + 2f * buttonGap;
-            float textWidth = Mathf.Max(40f, viewportWidth - CardPad * 2f - buttonArea - buttonGap);
-            SetTopLeft(row.Name.rectTransform, CardPad,
+            float textWidth = Mathf.Max(40f,
+                viewportWidth - textLeft - CardPad - buttonArea - buttonGap);
+            SetTopLeft(row.Name.rectTransform, textLeft,
                 CardPad + (contentH - TextLine) * 0.5f, textWidth, TextLine);
             row.Name.color = entry.Selected ? Accent : TextPrimary;
 
-            string title = entry.DisplayName;
+            string title = decoShowTags ? entry.Tag : entry.DisplayName;
+            if (string.IsNullOrEmpty(title))
+            {
+                // 这一项没有 tag（或图片名解析不出来）时退回另一种，
+                // 别让整行只剩一个类型名。
+                title = decoShowTags ? entry.DisplayName : entry.Tag;
+            }
             if (string.IsNullOrEmpty(title))
             {
                 title = entry.Type.ToString();

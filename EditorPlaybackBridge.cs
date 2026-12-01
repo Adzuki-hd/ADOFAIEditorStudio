@@ -739,7 +739,6 @@ namespace ADOFAIEditorStudio
         private static readonly EvaluatorPreviewBackend evaluatorBackend = new EvaluatorPreviewBackend();
         private static int lastAudioSyncDiagnosticFrame = -100;
         /// <summary>画面时钟领先阶梯读数多少的诊断日志节流。</summary>
-        private static int lastClockLeadLogFrame = -10000;
 
         // 预览自己拥有时钟。现在没有任何东西再用 Unity 的
         // 缩放时间驱动场景了，所以时钟按未缩放秒推进，
@@ -818,7 +817,6 @@ namespace ADOFAIEditorStudio
         // 这样「恢复播放时画面卡住/跳一下」这类反馈可以按位置读数，
         // 而不是靠猜。在任何东西被改之前就武装，所以相机基线和
         // 行星位置的重置也在记录范围内。
-        private static int lastTrackCTrace = -100000;
 
         private static bool handoffWatchActive;
         private static int handoffWatchFrames;
@@ -893,7 +891,6 @@ namespace ADOFAIEditorStudio
         /// 开关详细的拖动/恢复痕迹。追查恢复缺陷时它们必不可少，
         /// 但太吵，不能默认开着。
         /// </summary>
-        private static int lastTimeScaleDiagnosticFrame = -1000;
 
         private static bool VerboseDiagnostics
         {
@@ -1189,7 +1186,6 @@ namespace ADOFAIEditorStudio
             HandoffProbe.Tick();
             TickHandoffWatch();
             ClearParticlesOnTeleport();
-            TraceAudioSync();
             // 启动窗口的逐帧快照，这样从尚未提交的 transport
             // 画出来的画面能作为数据看见，而不是靠推断。
             LogTrackBWindowFrame();
@@ -1431,7 +1427,23 @@ namespace ADOFAIEditorStudio
                 // 求值器接管的预览报自己的时钟：原生 transport
                 // 字段不参与，所以从它们推导状态会报
                 // 「Editing」，而画面明显正在被驱动。
-                if (evaluatorOwnedActive || evaluatorBackend.IsActive)
+                //
+                // **重建的间隙也必须算「求值器接管」。**
+                //
+                // 慢通道的重建（`RequestEvaluatorRebuild` 里要烘焙那一条）
+                // 会先 `evaluatorBackend.End()`，把 `evaluatorOwnedActive`
+                // 置假，下一帧才在 `EnsureEvaluatorSession` 里重建。
+                // 中间那一帧如果不算进来，播报的时间基准就换成了原生
+                // transport（`conductor.songposition_minusi`，编辑器里通常
+                // 还停在 0）—— 播放头于是跳一下再回来。
+                //
+                // 而时钟本身在重建里是保留的（`EnsureEvaluatorSession` 用
+                // `preserveTransport` 把 `previewClockTime` 存下来再写回），
+                // 所以间隙这一帧报 `previewClockTime` 才是真值。
+                bool evaluatorTimeBase = evaluatorOwnedActive
+                    || evaluatorBackend.IsActive
+                    || (evaluatorRebuildPending && previewRequested);
+                if (evaluatorTimeBase)
                 {
                     snapshot.State = previewClockRunning
                         ? EditorPlaybackState.Playing
@@ -2213,132 +2225,6 @@ namespace ADOFAIEditorStudio
         /// 在连续移动，它的尾迹是真实运动，应当保留。只有帧间
         /// 的跳跃才算重定位。
         /// </summary>
-        // 音画关系的滚动窗口，这样间歇性失步能留下
-        // 记录，而不用有人守在旁边抓现行。行只是环里的廉价字符串；
-        // 当测到的偏差越过阈值，整个环就被打印出来，覆盖
-        // 偏差之前的那些帧以及偏差期间。
-        private const int SyncTraceCapacity = 240;
-        private static readonly string[] SyncTraceRows = new string[SyncTraceCapacity];
-        private static int syncTraceNext;
-        private static bool syncTraceDumped;
-        private static int syncTraceClearFrames;
-        // 片段与场景时钟声称的位置之间 30ms 的偏差。低于
-        // 这个值是解码器量化；高于它，人能在拍子上看出来。
-        private const double SyncTraceThreshold = 0.03d;
-
-        /// <summary>
-        /// 临时：记录音乐实际在哪，对照画面声称它
-        /// 该在哪，求值器播放的每一帧都记。
-        ///
-        /// drift 才是关键数字——song.time 是片段的真实位置，
-        /// expectedClip 由求值器绘制所用的同一个场景时钟推导，所以它们的
-        /// 差正好就是音画偏移。一直贴近零的一次运行是同步的；
-        /// 离开零并持续下去的台阶就是间歇性失步。
-        /// </summary>
-        private static void TraceAudioSync()
-        {
-            // 诊断门控。这条日志走 UMM 的 Logger，而它内部第一句是
-            // Console.WriteLine——同步写控制台。实测一条这样的日志单独
-            // 占掉过一整帧 176ms。这一族都是排查特定问题时加的，
-            // 不该在正常播放路径上跑。
-            if (!VerboseDiagnostics)
-            {
-                return;
-            }
-            if (!previewClockRunning)
-            {
-                syncTraceNext = 0;
-                syncTraceDumped = false;
-                syncTraceClearFrames = 0;
-                return;
-            }
-
-            scrConductor conductor = scrConductor.instance;
-            if (conductor == null || conductor.song == null)
-            {
-                return;
-            }
-
-            double pitch = Math.Max(0.001d, conductor.song.pitch);
-            double scene = conductor.songposition_minusi;
-
-            // **只在歌真的在放的时候量。**
-            //
-            // 不设这道闸的话，暂停 / 场景重建那几帧里 `songTime` 是 0 而
-            // 场景时间还在别处，算出来是几百毫秒到几十秒的假"漂移"，
-            // 一下就把真正要看的几十毫秒淹掉（实测就是这么被淹没的：
-            // 四条分歧全是 playing=False）。
-            if (!conductor.song.isPlaying || !conductor.hasSongStarted)
-            {
-                return;
-            }
-
-            double songTime = conductor.song.time;
-            double countdown = GetSeparateCountdownTime(conductor);
-            // **必须带上 `cal_i * pitch`。** AES 自己的推导（见 5267 行附近）：
-            //   clip = scene + addoffset - countdown + cal_i * pitch
-            // 少了最后一项时，量出来的"漂移"会正好等于校准值——
-            // 实测 cal_i=0.248 而 deltaMs=238~330ms，那个 248ms 全是这一项。
-            double expectedClip = scene + conductor.addoffset - countdown
-                + scrConductor.calibration_i * pitch;
-            // **不能乘 pitch。**
-            //
-            // `conductor.song.time` 已经是**片段位置**，而 AudioSource 在
-            // pitch=1.5 时片段位置本来就是按 1.5 倍速前进的——再乘一次
-            // pitch 等于把它按 pitch² 缩放，报出来的是假的漂移。
-            //
-            // 场景和片段是同一套单位（见 scrConductor 的
-            // `scene = (dsp - dspTimeSong - cal) * pitch - addoffset`，
-            // 而那个 `* pitch` 正是片段位置），所以直接相减。
-            // pitch=100 时两式等价，所以这个错误只在 pitch≠100 时显形。
-            double drift = songTime - expectedClip;
-
-            string row = "f" + Time.frameCount
-                + " scene=" + scene.ToString("0.000")
-                + " songTime=" + songTime.ToString("0.000")
-                + " expectedClip=" + expectedClip.ToString("0.000")
-                + " driftMs=" + (drift * 1000d).ToString("0.0")
-                + " playing=" + conductor.song.isPlaying
-                + " started=" + conductor.hasSongStarted
-                + " dspSong=" + conductor.dspTimeSong.ToString("0.000")
-                + " dsp=" + AudioSettings.dspTime.ToString("0.000")
-                + " tScale=" + Time.timeScale.ToString("0.##");
-
-            SyncTraceRows[syncTraceNext] = row;
-            syncTraceNext = (syncTraceNext + 1) % SyncTraceCapacity;
-
-            double magnitude = Math.Abs(drift);
-            if (magnitude >= SyncTraceThreshold)
-            {
-                syncTraceClearFrames = 0;
-                if (!syncTraceDumped)
-                {
-                    syncTraceDumped = true;
-                    Main.Logger.Log("[SyncTrace] divergence " + (drift * 1000d).ToString("0.0")
-                        + "ms at frame " + Time.frameCount + "; dumping "
-                        + SyncTraceCapacity + " frames.");
-                    for (int i = 0; i < SyncTraceCapacity; i++)
-                    {
-                        string dump = SyncTraceRows[(syncTraceNext + i) % SyncTraceCapacity];
-                        if (dump != null)
-                        {
-                            Main.Logger.Log("[SyncTrace] " + dump);
-                        }
-                    }
-                    Main.Logger.Log("[SyncTrace] ==== end ====");
-                }
-                return;
-            }
-
-            // 回到同步：在持续低于阈值一段时间之后，为下一次武装。
-            syncTraceClearFrames++;
-            if (syncTraceDumped && syncTraceClearFrames > 120)
-            {
-                syncTraceDumped = false;
-                Main.Logger.Log("[SyncTrace] back within " + (SyncTraceThreshold * 1000d).ToString("0")
-                    + "ms for " + syncTraceClearFrames + " frames.");
-            }
-        }
 
         private static void ClearParticlesOnTeleport()
         {
@@ -2578,44 +2464,6 @@ namespace ADOFAIEditorStudio
             TickHandoffWatch();
         }
 
-        /// <summary>
-        /// 临时：交接在途期间每帧一行视觉状态。位置
-        /// 才是关键：相机父节点和球就是停顿最终表现成的
-        /// 跳跃，而求值器旗标说明当时到底有没有东西在画。
-        /// </summary>
-        /// <summary>
-        /// 临时：球的渲染状态，这样能把「画面冻住」与
-        /// 「时钟冻住」区分开。这件事不能用 CameraCmp——它记在
-        /// nativePlaybackStarted 之后，而 Track C 从不设置那个旗标。
-        /// </summary>
-        private static string TraceBallState()
-        {
-            scrPlayerManager players = scrPlayerManager.instance;
-            if (players == null || players.players == null || players.players.Length == 0)
-            {
-                return " ball=n/a";
-            }
-            scrPlayer player = players.players[0];
-            if (player == null || player.planetarySystem == null)
-            {
-                return " ball=n/a";
-            }
-            scrPlanet planet = player.planetarySystem.chosenPlanet;
-            if (planet == null)
-            {
-                return " ball=n/a";
-            }
-            scrCamera camera = scrCamera.instance;
-            return " ball=" + planet.transform.position.x.ToString("0.000")
-                + "," + planet.transform.position.y.ToString("0.000")
-                + " angle=" + planet.angle.ToString("0.000")
-                + " seq=" + (planet.currfloor == null ? -1 : planet.currfloor.seqID)
-                + " lastHit=" + player.lastHit.ToString("0.000")
-                + " cam=" + (camera == null
-                    ? "n/a"
-                    : camera.transform.position.x.ToString("0.000") + ","
-                        + camera.transform.position.y.ToString("0.000"));
-        }
 
         private static void TickHandoffWatch()
         {
@@ -4244,7 +4092,6 @@ namespace ADOFAIEditorStudio
                     if (resumeExactTime)
                     {
                         LogConductorState(conductor, "resume-before", resumeTime);
-                        LogPlanetState("resume-before", resumeTime);
                         LogFloorTransformState("resume-before");
                         LogVfxQueueState("resume-before");
                         if (VerboseDiagnostics)
@@ -4336,7 +4183,6 @@ namespace ADOFAIEditorStudio
                         }
                         KillFloorAnimationTweens();
                         LogConductorState(conductor, "resume-after", resumeTime);
-                        LogPlanetState("resume-after", resumeTime);
                         LogFloorTransformState("resume-after");
                         LogVfxQueueState("resume-after");
                     }
@@ -4829,6 +4675,10 @@ namespace ADOFAIEditorStudio
             {
                 stopController.gameworld = false;
             }
+            // 图标颜色也要还回去。预览写下的 `_IconColor` 是
+            // `(1,1,1,opacity)`，停在隐藏段 / 400% 段上时那个值是错的，
+            // 而编辑器里游戏自己不会改回来（见 EditorSwirlIconPatch 的说明）。
+            EditorSwirlIconPatch.RestoreAll();
             restartTargetTime = 0f;
             restartCommitExactTime = false;
             EditorCommandHistory.Clear();
@@ -5535,57 +5385,6 @@ namespace ADOFAIEditorStudio
                 + " hitLead=" + lead.ToString("0.000");
         }
 
-        private static void LogPlanetState(string phase, float targetTime)
-        {
-            if (!VerboseDiagnostics) { return; }
-            scrPlayerManager players = scrPlayerManager.instance;
-            if (players == null || players.players == null)
-            {
-                Main.Logger.Log("[PlanetState] " + phase + " players unavailable.");
-                return;
-            }
-
-            for (int i = 0; i < players.players.Length; i++)
-            {
-                scrPlayer player = players.players[i];
-                if (player == null || player.planetarySystem == null)
-                {
-                    continue;
-                }
-
-                scrPlanet chosen = player.planetarySystem.chosenPlanet;
-                scrFloor curr = chosen == null ? null : chosen.currfloor;
-                string floorInfo = curr == null
-                    ? "null"
-                    : curr.seqID + "/rot=" + curr.transform.rotation.eulerAngles.z.ToString("0.00")
-                        + "/startRot=" + curr.startRot.z.ToString("0.00")
-                        + "/stick=" + (curr.stickToFloor ? 1 : 0)
-                        + "/entry=" + curr.entryangle.ToString("0.000")
-                        + "/exit=" + curr.exitangle.ToString("0.000")
-                        + "/angleLen=" + curr.angleLength.ToString("0.000");
-
-                double snapped = PlanetSnappedLastAngleProperty == null || chosen == null
-                    ? 0d
-                    : Convert.ToDouble(PlanetSnappedLastAngleProperty.GetValue(chosen, null));
-                double targetExit = PlanetTargetExitAngleProperty == null || chosen == null
-                    ? 0d
-                    : Convert.ToDouble(PlanetTargetExitAngleProperty.GetValue(chosen, null));
-
-                Main.Logger.Log("[PlanetState] " + phase
-                    + " target=" + FormatTimelineTime(targetTime)
-                    + " p" + i
-                    + " chosen=" + (chosen == null ? "null" : chosen.name)
-                    + " angle=" + (chosen == null ? 0d : chosen.angle).ToString("0.000")
-                    + " snapped=" + snapped.ToString("0.000")
-                    + " targetExit=" + targetExit.ToString("0.000")
-                    + " lastHit=" + player.lastHit.ToString("0.000")
-                    + " currFloor=" + floorInfo
-                    + " isCW=" + player.planetarySystem.isCW
-                    + " speed=" + player.planetarySystem.speed.ToString("0.000")
-                    + " rotEase=" + (scrController.instance == null
-                        ? "n/a" : scrController.instance.rotationEase.ToString()) + ".");
-            }
-        }
 
         /// <summary>
         /// 针对「拖回起点后相机冻住 / 轨道没恢复」的
@@ -6746,10 +6545,27 @@ namespace ADOFAIEditorStudio
         ///
         /// editedEvent 是刚被提交的那个事件。只有确知它与格状态无关
         /// （见 IsFloorStateNeutral）时，下一次重建才会尝试跳过烘焙；
-        /// 传 null（绝大多数入口，包括撤销、粘贴、媒体拖放）一律按
-        /// "必须烘焙"处理——这条快速通道只服务于时间轴拖动。
+        /// 传 null（撤销、媒体拖放这类"说不出是哪一个"的入口）一律按
+        /// "必须烘焙"处理。
         /// </summary>
         internal static void RequestEvaluatorRebuild(string reason, ADOFAI.LevelEvent editedEvent)
+        {
+            RequestEvaluatorRebuild(reason, !IsFloorStateNeutral(editedEvent));
+        }
+
+        /// <summary>
+        /// 直接把「要不要重新烘焙格」说出来。
+        ///
+        /// **给一批编辑用的**（粘贴）：那批里有很多事件，没有哪一个是"代表"。
+        /// 调用方已经确认**每一个**都不碰格状态时才传 false —— 那时走的
+        /// 是"只重新分析、不销毁会话"的快通道。
+        ///
+        /// 为什么这件事重要：走慢通道会 `evaluatorBackend.End()`，
+        /// 每个域跑 `EndSession()`，画面在重建那一帧整体回到编辑器状态，
+        /// 播放头也会因为求值器暂时不在而换回原生 transport 的时间 ——
+        /// 用户看到的就是「粘贴时播放头跳一下再回来」（实测）。
+        /// </summary>
+        internal static void RequestEvaluatorRebuild(string reason, bool needsFloorBake)
         {
             // **时间轴和预览求值器是两条独立的消费路径。**
             // 求值器没接管时（下面的 `evaluatorOwnedActive` 早退）时间轴照样要
@@ -6770,7 +6586,7 @@ namespace ADOFAIEditorStudio
             // 会话没活着时这里就走人了，而置脏的下一次重建可能发生在
             // 很久以后（比如用户回到预览面板），到时候必须还记得
             // "这次改动要不要重新烘焙"。
-            floorBakeRequired = floorBakeRequired || !IsFloorStateNeutral(editedEvent);
+            floorBakeRequired = floorBakeRequired || needsFloorBake;
 
             if (!evaluatorOwnedActive)
             {
@@ -6778,17 +6594,103 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
+            // **不烘焙的时候只重新分析，不销毁会话。**
+            //
+            // 原来这里无条件 `End()`：那会让每个域跑 `EndSession()`，
+            // 而颜色域在 `EndSession` 里**把格子还原成原版状态** ——
+            // 于是改个参数，轨道就闪一下原色，再等下一帧重新上色。
+            // 用户报的「一改参数轨道就重载、颜色掉回去、点一下才恢复」
+            // 就是这个。
+            //
+            // 只有格状态真的变了（`floorBakeRequired`）才需要整套重建：
+            // 那时格的烘焙也要重来，域状态本来就得推倒。
+            scnEditor reanalyzeEditor = scnEditor.instance;
+            if (!floorBakeRequired && reanalyzeEditor != null
+                && Preview.PreviewEvaluationEngine.TryReanalyze(reanalyzeEditor))
+            {
+                evaluatorRebuildPending = false;
+                floorBakeRequired = false;
+                if (Main.Settings != null && Main.Settings.VerboseDiagnostics)
+                {
+                    Main.Logger.Log("[EvaluatorOwned] reanalyzed in place by " + reason + ".");
+                }
+                return;
+            }
+
+            floorBakeRequired = false;
+
             // End() 会销毁各域的状态；之前活着的东西会在下面重建。
             //
             // 【临时探针·重建耗时】这一段跑在**松手那一帧**里（不是下一帧），
             // 而它不在 `Overlay.U` 的计时范围（OnEndDrag 由 EventSystem 驱动）。
             // 所以必须单独量，否则松手帧上那部分时间在报表里是隐形的。
             long endStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            evaluatorBackend.End();
+            // **告诉颜色域：这次 End 是重建，不是收工。**
+            //
+            // 收工时颜色域要把轨道颜色还原成原版（预览把格子的控制权还给
+            // 原生游戏）；重建时不能还原 —— 下一帧就有新会话接管同一批格，
+            // 中间这段时间没人驱动颜色，还原等于让轨道闪一下原色。
+            // 大谱面上烘焙要一两秒，那一下就是一两秒的「轨道颜色异常」。
+            Preview.PreviewEvaluationEngine.EndingForRebuild = true;
+            try
+            {
+                evaluatorBackend.End();
+            }
+            finally
+            {
+                Preview.PreviewEvaluationEngine.EndingForRebuild = false;
+            }
             Main.Logger.Log("[RebuildCost] 松手销毁域=" + MsSince(endStart).ToString("0.0") + "ms");
             evaluatorOwnedActive = false;
             evaluatorRebuildPending = true;
             Main.Logger.Log("[EvaluatorOwned] rebuild requested by " + reason + ".");
+        }
+
+        /// <summary>
+        /// 剪贴板里有图片时的粘贴（按指针位置分流）。
+        ///
+        /// 返回 false = "这条不归我管"（剪贴板里没有图片，或者指针既不在
+        /// 时间轴上也不在媒体页上），调用方要接着走原来的事件块粘贴。
+        /// </summary>
+        internal static bool TryPasteClipboardImage(out string status)
+        {
+            status = null;
+            if (EditorClipboardImage.Detect() == EditorClipboardImage.ClipboardKind.None)
+            {
+                return false;
+            }
+            EditorStudioOverlay overlay = Main.Overlay;
+            if (overlay == null)
+            {
+                return false;
+            }
+
+            bool overMedia = overlay.IsPointerOverMediaPage();
+            bool overTimeline = !overMedia
+                && overlay.Timeline != null
+                && overlay.Timeline.ContainsScreenPoint(Input.mousePosition);
+            if (!overMedia && !overTimeline)
+            {
+                return false;
+            }
+
+            // **时间轴上：事件剪贴板和系统剪贴板只能选一个。**
+            //
+            // 这两本是各自独立的（事件那份是工作台内部的 `EditorTimelineClipboard`，
+            // 根本不走系统剪贴板），所以"复制了事件、剪贴板里还留着之前复制的图"
+            // 这种状态是常态 —— 一次 Ctrl+V 会把两样都粘出去（事件 + 一张图）。
+            //
+            // 判据：**刚复制过事件就粘事件**，这是作者明确要的；
+            // 想粘图就先复制图，那时事件那份会被清掉（见
+            // `EditorStudioOverlay.TickClipboardHint` 里的"新的压旧的"）。
+            if (overTimeline && EditorTimelineClipboard.HasContent)
+            {
+                return false;
+            }
+
+            // 时间轴上：连装饰物一起建（落在播放头那一格）。
+            // 媒体页上：只把图片存进谱面目录。
+            return EditorSceneInteraction.PasteClipboardImage(overTimeline, out status);
         }
 
         private static bool evaluatorRebuildPending;
@@ -6807,26 +6709,6 @@ namespace ADOFAIEditorStudio
             // 结论记在知识库的问题清单里。
             bool profile = VerboseDiagnostics;
             long t0 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-
-            // 诊断门控。**这一条原先没有门控**，于是对一个公开发布的 mod，
-            // 玩家正常播放时每 60 帧就会同步往控制台写一条长字符串
-            // （UMM 的 Logger 内部第一句就是 Console.WriteLine）。
-            // 实测这一条单独占掉一整帧 176ms。
-            if (VerboseDiagnostics && Time.frameCount - lastTrackCTrace > 60)
-            {
-                lastTrackCTrace = Time.frameCount;
-                scrConductor traceConductor = scrConductor.instance;
-                Main.Logger.Log("[TrackC] tick running=" + previewClockRunning
-                    + " owned=" + evaluatorOwnedActive
-                    + " active=" + evaluatorBackend.IsActive
-                    + " time=" + FormatTimelineTime(previewClockTime)
-                    + " songpos=" + (traceConductor == null
-                        ? "?" : traceConductor.songposition_minusi.ToString("0.000"))
-                    + " pending=" + audioStartPending
-                    + " listening=" + !AudioListener.pause
-                    + " tScale=" + Time.timeScale.ToString("0.##")
-                    + TraceBallState() + ".");
-            }
 
             if (previewClockRunning)
             {
@@ -7019,18 +6901,6 @@ namespace ADOFAIEditorStudio
                     }
                     // 其余（0 ≤ 领先 ≤ 上限）什么都不做：那正是「阶梯还没跳、
                     // 我们已经推进到真实位置」的正常状态，也正是要保留的。
-
-                    // 画面时钟相对阶梯读数的领先量。这一条是"时钟重建是否跟得住"
-                    // 的客观指标 —— 期望始终非负、且不超过 MaxClockLeadSeconds
-                    // （改之前它是阶梯、后面还藏着最多一个缓冲区）。
-                    // 走 VerboseDiagnostics 门后：每秒两条，属于诊断噪声。
-                    if (Main.Settings != null && Main.Settings.VerboseDiagnostics
-                        && Time.frameCount - lastClockLeadLogFrame >= 30)
-                    {
-                        lastClockLeadLogFrame = Time.frameCount;
-                        Main.Logger.Log("[ClockLead] "
-                            + ((previewClockTime - audio) * 1000f).ToString("0.0") + "ms");
-                    }
                     }
 
                 }
@@ -7055,17 +6925,6 @@ namespace ADOFAIEditorStudio
             EditorSceneInteraction.Tick(viewport, ReadSnapshot());
             long t4 = profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
-            // 格的颜色动画跑在 Time.time 上，而它在 timeScale
-            // 为 0 时不推进，所以暂停的场景会把 Glow/Pulse 轨道冻成一片平
-            // 色，而其他东西看起来都正常。报得稀疏，因为它只在
-            // 出错时才有意义。
-            if (profile && Time.timeScale != 1f
-                && Time.frameCount - lastTimeScaleDiagnosticFrame >= 120)
-            {
-                lastTimeScaleDiagnosticFrame = Time.frameCount;
-                Main.Logger.Log("[TimeScale] " + Time.timeScale.ToString("0.00")
-                    + " while evaluator-owned; floor colour animation is frozen unless this is 1.");
-            }
 
             if (profile && Time.frameCount - lastTickCostFrame >= 60)
             {
@@ -7327,6 +7186,14 @@ namespace ADOFAIEditorStudio
 
             if (playing)
             {
+                // **开播就把装饰物的选中框收掉。**
+                //
+                // 原版的 `scnEditor.Play()` 里本来会 `DeselectAllDecorations`，
+                // 但空格现在走的是求值器播放，根本不调 `Play()` —— 于是那条
+                // 清理永远跑不到，选中框会一直挂在画面上跟着播。
+                // 和收起工作台走同一个收口（见 `ClearNativeDecorationSelection`）。
+                ClearNativeDecorationSelection();
+
                 // 不要把拖动留下的定位请求带进播放。
                 //
                 // 拖动结束时会留一个 lastTimelineScrubTime，时间轴的
@@ -7373,13 +7240,11 @@ namespace ADOFAIEditorStudio
                 StartEvaluatorPreviewAudio(previewClockTime);
                 desiredPaused = false;
                 status = "播放中";
-                Main.Logger.Log("[TrackC] playing from " + FormatTimelineTime(previewClockTime) + ".");
                 return true;
             }
 
             previewClockRunning = false;
             StopEvaluatorPreviewAudio();
-            Main.Logger.Log("[TrackC] pause; time=" + FormatTimelineTime(previewClockTime) + ".");
             // 之后每帧追一次，看冻结的那一帧有没有被别的写入者改动。
             // 保持时间就保持那一帧，下一次播放从同一瞬间恢复。
             if (evaluatorOwnedActive)
@@ -7701,12 +7566,68 @@ namespace ADOFAIEditorStudio
                 Main.Logger.Error(message);
             }
         }
+
+        /// <summary>
+        /// 把原版的装饰物选中和它自带的那圈白框一起收掉。
+        ///
+        /// 两步缺一不可：`DeselectAllDecorations` 只管"列表非空"的情况
+        /// （它第一句就是列表空则 return），而框挂在装饰物对象上，
+        /// 只有 `ClearDecorationBorders` 能无条件关掉它。我们这边
+        /// 曾经直接把 `selectedDecorations` 清空，于是那条 API 永久失效，
+        /// 框就留成了谁都清不掉的孤儿 —— 退出工作台、播放都去不掉。
+        /// </summary>
+        internal static void ClearNativeDecorationSelection()
+        {
+            scnEditor editor = scnEditor.instance;
+            if (editor != null && editor.selectedDecorations != null
+                && editor.selectedDecorations.Count > 0)
+            {
+                editor.DeselectAllDecorations();
+            }
+
+            scrDecorationManager manager = scrDecorationManager.instance;
+            if (manager != null)
+            {
+                manager.ClearDecorationBorders();
+            }
+        }
     }
 
     internal static class EditorUpdateInputPatch
     {
         /// <summary>功能快捷键探针已输出几次（上限 20，避免按住按键时刷屏）。</summary>
         private static int featureProbeCount;
+
+        /// <summary>
+        /// 「UITK 输入框占着键盘，原生键盘动作被跳过」这条探针打过几次。
+        ///
+        /// 只在 <see cref="Main.VerboseLog"/> 打开时输出，上限 12 行 —— 按住退格
+        /// 会每帧来一次，不封顶会把日志刷掉。
+        /// </summary>
+        private static int keyProbeCount;
+
+        /// <summary>
+        /// 这一帧有没有**键盘**输入（鼠标键不算）。
+        ///
+        /// 直接拿 `Input.anyKeyDown` 不行 —— 它把鼠标左右中键也算进去，
+        /// 用它来决定「整帧跳过原生」会把点击一起吃掉。
+        /// 反过来逐键列也不行：修饰键 + 字母那一片是原生的一大族快捷键
+        /// （Ctrl+Z / Ctrl+S / Shift+C …），列不全就会漏。
+        ///
+        /// 所以取差集：`anyKeyDown` 为真、且这一帧没有任何鼠标键按下 → 键盘。
+        /// </summary>
+        private static bool HasTypingInput()
+        {
+            if (!Input.anyKeyDown)
+            {
+                return false;
+            }
+            bool mouseDown = Input.GetMouseButtonDown(0)
+                || Input.GetMouseButtonDown(1)
+                || Input.GetMouseButtonDown(2);
+            return !mouseDown;
+        }
+
         /// <summary>
         /// 清除所有选中：游戏侧的格与装饰物，以及工作台自己维护的
         /// 时间轴事件和媒体卡片。
@@ -7778,6 +7699,36 @@ namespace ADOFAIEditorStudio
             if (overlay.IsLoadingScreenShowing)
             {
                 return !Input.anyKeyDown;
+            }
+
+            // **UI Toolkit 输入框占着键盘时，原生那一帧的键盘动作整帧跳过。**
+            //
+            // 原生那道门 `scnEditor.HandleKeyboardActions` 里写的是
+            // `!userIsEditingAnInputField`，而那个属性读的是
+            // `EventSystem.currentSelectedGameObject` 上的 `TMP_InputField` ——
+            // 只认 uGUI。UI Toolkit 的焦点归它自己的 `FocusController` 管，
+            // EventSystem 那边是空的，于是原生认为「没人在打字」。
+            //
+            // 后果就是参数栏（已迁 UI Toolkit）的数字框里按退格：原生照样跑
+            // `keybindManager.ExecutePressedActions()`，命中
+            // `Backspace → DeleteFloorsEditorAction(backwards: true)` 与
+            // `Backspace → DeleteDecorationsEditorAction` —— 格 / 装饰物被删，
+            // 选中集跟着变、参数栏重建，新框里的字从数据里重新读，
+            // 就是旧值。「退格清空会回弹」的真正来源在这里。
+            //
+            // 只吞**真有键盘输入**的那一帧（和上面加载遮罩同一个做法）：
+            // 没有键盘输入的帧照常放行，编辑器每帧该做的事不停。
+            if (UiToolkitHost.HasFocusedTextField() && HasTypingInput())
+            {
+                if (Main.VerboseLog && keyProbeCount < 12)
+                {
+                    keyProbeCount++;
+                    Main.Logger.Log("[KeyProbe] UITK 输入框占着键盘，原生键盘动作跳过"
+                        + " back=" + Input.GetKeyDown(KeyCode.Backspace)
+                        + " delete=" + Input.GetKeyDown(KeyCode.Delete)
+                        + " input=\"" + Input.inputString + "\"");
+                }
+                return false;
             }
 
             bool togglePlayback = Input.GetKeyDown(KeyCode.Space);
@@ -8022,7 +7973,20 @@ namespace ADOFAIEditorStudio
                     }
                     else if (pasteSelection)
                     {
-                        handled = selectionTimeline.PasteAtPlayhead(out selectionStatus);
+                        // **剪贴板里有图片时，粘贴按指针位置分流。**
+                        //
+                        //   · 指针在**时间轴**上 → 在播放头那一格建一个装饰物事件，
+                        //     并自动绑上这张图；
+                        //   · 指针在**媒体页**（左栏）上 → 只把图片存进谱面目录，
+                        //     媒体库里就能看到它；
+                        //   · 别的位置（参数栏等）→ 仍旧走原来的"粘贴事件块"。
+                        //
+                        // 剪贴板里没有图片时也走原来的那条 —— 事件块粘贴不能丢。
+                        handled = EditorPlaybackBridge.TryPasteClipboardImage(out selectionStatus);
+                        if (!handled)
+                        {
+                            handled = selectionTimeline.PasteAtPlayhead(out selectionStatus);
+                        }
                     }
                 }
 
@@ -8176,8 +8140,7 @@ namespace ADOFAIEditorStudio
         }
     }
 
-    internal static class EditorExitPatch
-    {
+    internal static class EditorExitPatch    {
         private static bool Prefix(bool clsToEditor)
         {
             return !EditorPlaybackBridge.ShouldBlockNativeExit(clsToEditor);
@@ -8279,11 +8242,24 @@ namespace ADOFAIEditorStudio
     internal static class EditorSwirlIconPatch
     {
         /// <summary>
-        /// 挂在 `scrFloor.SetIconSprite(Sprite)` 之后。
+        /// 这一格上一次真的写下去的 `_IconColor` alpha。
         ///
-        /// 只在预览接管期间、且这一格的图标确实是「方向变化」判出来的时撤。
-        /// 没开工作台时不介入——那时候游戏自己的 `gameworld` 是 false，
-        /// 本来就不会画。
+        /// **键用 `GetInstanceID` 而不是引用。** 重建关卡会新建一批
+        /// `scrFloor`，拿引用做键的话旧键永远留在表里，字典只涨不落。
+        /// </summary>
+        private static readonly Dictionary<int, float> appliedIconAlpha =
+            new Dictionary<int, float>();
+
+        /// <summary>
+        /// 表的软上限。超过就整表清空重来 —— 代价只是下一帧多写一轮
+        /// `_IconColor`，而漏清会让这张表随着关卡重建无限增长。
+        /// </summary>
+        private const int AppliedIconAlphaLimit = 8192;
+
+        /// <summary>
+        /// 挂在 `scrFloor.LateUpdate` 之后（每帧都跑）。
+        ///
+        /// 只在预览接管期间介入。没开工作台时游戏自己会写，不需要我们。
         /// </summary>
         internal static void Postfix(scrFloor __instance)
         {
@@ -8303,19 +8279,87 @@ namespace ADOFAIEditorStudio
             // 图标却一直是全不透明，看上去就是「图标悬在已经看不见的轨道外面」。
             // 旋转、蜗牛、兔子、所有格图标都是这一个原因。
             //
-            // 这里补上被跳过的那一句。只补透明度，不动别的：
-            // 颜色恒为白色是游戏自己的写法（图标靠贴图着色，不靠 tint）。
+            // **这一句写的就是原版会写的那个表达式**，不另外发明。
+            //
+            // ── 去重必须按「上次写下去的值」，不能按「opacity 是不是 1」 ──
+            //
+            // 原来是
+            //     if (Mathf.Approximately(opacity, 1f)) { return; }
+            // 它的假设是「opacity 等于 1 时 `_IconColor` 本来就是对的」。
+            // 这个假设让通道**单向冻结**：只要它曾被写成过非 1，之后回到
+            // 1 就再也不会被改回来。
+            //
+            // 而预览期间**没有第二个写入者**能兜底：
+            //   · 加载时那次 `SetIconColor(Color.white)`（scrFloor.cs:832）
+            //     早跑完了；
+            //   · 游戏 `LateUpdate` 那一行被 `paused` 挡住；
+            //   · `UpdateIconSprite` 的其它触发点（球撞格、选中事件、
+            //     ffxCheckpoint）预览都不走。
+            //
+            // 于是冻结的值会一直留着。本谱（Chroma）实测：
+            //   2556~2651 格 `MoveTrack(opacity: 400)` → 写出 alpha 4.0；
+            //   2652 格 `MoveTrack(opacity: 100)` 降回 1.0 → 早退，不写；
+            //   图标从此停在 alpha 4.0，而原版在同一帧写回 1.0。
+            // 用户报的「2655 格后旋转图标全部变黑」就是这个。
+            //
+            // 同一条通道也会被写成 alpha 0（大量 `opacity: 0` 的隐藏段），
+            // 之后回到 1 同样冻住 —— 那就是「图标经常不显示」。
+            //
+            // 根治就是让这一帧的状态成为唯一真相：**opacity 变了就写**，
+            // 不管变到的是 1 还是 4。
             if (__instance == null || Main.Overlay == null || !Main.Overlay.IsVisible)
             {
                 return;
             }
 
             float opacity = __instance.opacity;
-            if (Mathf.Approximately(opacity, 1f))
+            int id = __instance.GetInstanceID();
+            float previous;
+            if (appliedIconAlpha.TryGetValue(id, out previous)
+                && Mathf.Approximately(previous, opacity))
             {
                 return;
             }
+
+            if (appliedIconAlpha.Count >= AppliedIconAlphaLimit)
+            {
+                appliedIconAlpha.Clear();
+            }
+            appliedIconAlpha[id] = opacity;
             __instance.SetIconColor(new Color(1f, 1f, 1f, opacity));
+        }
+
+        /// <summary>
+        /// 退出预览：把预演期间写下的 `_IconColor` 还回加载态。
+        ///
+        /// 不还的话，预览停在 `opacity: 0` 或 `opacity: 400` 段上时，
+        /// 关掉工作台之后那批图标会一直不可见 / 停在异常值上 —— 因为
+        /// 编辑器里 `paused` 恒为真，游戏自己那行永远不跑。
+        ///
+        /// 还原值是 `Color.white`，也就是 `UpdateIconSprite` 在加载时
+        /// 写下的那个初值（`scrFloor.cs:832`），不是「按当前 opacity 再算
+        /// 一遍」—— 编辑器里原版根本不写这一通道，等价于「没跑过预览」。
+        /// </summary>
+        internal static void RestoreAll()
+        {
+            appliedIconAlpha.Clear();
+
+            scrLevelMaker maker = ADOBase.lm;
+            if (maker == null || maker.listFloors == null)
+            {
+                return;
+            }
+
+            List<scrFloor> floors = maker.listFloors;
+            for (int i = 0; i < floors.Count; i++)
+            {
+                scrFloor floor = floors[i];
+                if (floor == null)
+                {
+                    continue;
+                }
+                floor.SetIconColor(Color.white);
+            }
         }
     }
 

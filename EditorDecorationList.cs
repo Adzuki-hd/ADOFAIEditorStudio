@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 using ADOFAI;
@@ -28,6 +28,8 @@ namespace ADOFAIEditorStudio
         internal bool Visible;
         internal bool Locked;
         internal bool Selected;
+        /// <summary>行首缩略图。null = 这一类没有静态贴图（文本 / 粒子 / 对象）。</summary>
+        internal Sprite Thumbnail;
     }
 
     /// <summary>
@@ -66,6 +68,18 @@ namespace ADOFAIEditorStudio
         /// 面板本身不高（跟时间轴走），每一行都得算着用。
         /// </summary>
         private const float HeaderHeight = 96f;
+
+        /// <summary>
+        /// 行首缩略图的边长。
+        ///
+        /// 图片来源是**装饰物对象自己的** `spriteRenderer.sprite` ——
+        /// 也就是游戏此刻在画面上画的那张图（含作者设的裁切/图集帧），
+        /// 不是我们另读一次文件。所以它和预览里看到的一定一致。
+        /// </summary>
+        private const float ThumbSize = 26f;
+
+        /// <summary>缩略图和名字之间的缝。</summary>
+        private const float ThumbGap = 6f;
 
         private const float IconButtonSize = 18f;
         /// <summary>图标的点击区宽度。比图标大一圈，好点中。</summary>
@@ -137,6 +151,115 @@ namespace ADOFAIEditorStudio
         /// scrDecoration.decorationTag 去绑定关键帧（松手才还原），
         /// 回读运行时对象会在拖动期间读到假的 tag。
         /// </summary>
+        /// <summary>
+        /// 按名字 / 标签找装饰物条目。**AI 用这个** —— 它只能看到字符串。
+        ///
+        /// 匹配顺序：显示名全等 → 标签全等 → 显示名或标签包含（忽略大小写）。
+        /// 找不到返回 null。
+        /// </summary>
+        /// <summary>
+        /// 最后一个条目。**AI 新建完装饰物用它拿回新条目** ——
+        /// `AddDecoration` 是追加到末尾，所以最后一个就是新建的那个。
+        /// </summary>
+        internal DecoEntry LastEntryFromAi()
+        {
+            return entries.Count == 0 ? null : entries[entries.Count - 1];
+        }
+
+        /// <summary>
+        /// 全部装饰物的一段文字描述，给 AI 看。**只给前 limit 条** ——
+        /// 大谱面上百个装饰物全列出来会把上下文吃光。
+        /// </summary>
+        internal string DescribeAllFromAi(int limit)
+        {
+            if (entries.Count == 0)
+            {
+                return "没有任何装饰物。";
+            }
+
+            StringBuilder builder = new StringBuilder();
+            builder.Append("共 ").Append(entries.Count).Append(" 个装饰物");
+            if (entries.Count > limit)
+            {
+                builder.Append("（只列前 ").Append(limit).Append(" 个）");
+            }
+            builder.AppendLine("：");
+
+            for (int i = 0; i < entries.Count && i < limit; i++)
+            {
+                DecoEntry entry = entries[i];
+                builder.Append("- ").Append(entry.DisplayName ?? "(无名)")
+                    .Append("  类型=").Append(entry.Type)
+                    .Append("  格=").Append(entry.Floor)
+                    .Append(entry.Visible ? "  可见" : "  隐藏")
+                    .Append(entry.Locked ? "  锁定" : "")
+                    .AppendLine();
+                if (!string.IsNullOrEmpty(entry.Tag))
+                {
+                    builder.Append("    标签=").Append(entry.Tag).AppendLine();
+                }
+                Dictionary<string, object> data = entry.Source == null ? null : entry.Source.GetData();
+                if (data != null && data.Count > 0)
+                {
+                    builder.Append("    参数: ");
+                    int n = 0;
+                    foreach (KeyValuePair<string, object> pair in data)
+                    {
+                        if (n++ > 0)
+                        {
+                            builder.Append(", ");
+                        }
+                        string text = pair.Value == null ? "null" : pair.Value.ToString();
+                        if (text != null && text.Length > 30)
+                        {
+                            text = text.Substring(0, 30) + "…";
+                        }
+                        builder.Append(pair.Key).Append("=").Append(text);
+                        if (n >= 6)
+                        {
+                            builder.Append(", …");
+                            break;
+                        }
+                    }
+                    builder.AppendLine();
+                }
+            }
+            return builder.ToString();
+        }
+
+        internal DecoEntry FindEntryFromAi(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                return null;
+            }
+            string want = name.Trim();
+
+            // 先精确找，两种字段都试。
+            for (int i = 0; i < entries.Count; i++)
+            {
+                DecoEntry entry = entries[i];
+                if (string.Equals(entry.DisplayName, want, StringComparison.Ordinal)
+                    || string.Equals(entry.Tag, want, StringComparison.Ordinal))
+                {
+                    return entry;
+                }
+            }
+            // 再模糊。
+            for (int i = 0; i < entries.Count; i++)
+            {
+                DecoEntry entry = entries[i];
+                if ((entry.DisplayName != null
+                        && entry.DisplayName.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0)
+                    || (entry.Tag != null
+                        && entry.Tag.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    return entry;
+                }
+            }
+            return null;
+        }
+
         internal sealed class DecoEntry
         {
             internal LevelEvent Source;
@@ -146,6 +269,8 @@ namespace ADOFAIEditorStudio
             internal int Floor;
             internal bool Visible;
             internal bool Locked;
+            /// <summary>行首缩略图，重建条目时算一次（见 RefreshThumbnails）。</summary>
+            internal Sprite Thumbnail;
         }
 
         private sealed class DecoRow
@@ -153,6 +278,8 @@ namespace ADOFAIEditorStudio
             internal GameObject GameObject;
             internal RectTransform Rect;
             internal Image Background;
+            /// <summary>行首缩略图。拿不到图时整块藏起来，名字左移补位。</summary>
+            internal Image Thumb;
                 internal TextMeshProUGUI Name;
             internal TextMeshProUGUI Tag;
             internal Button Eye;
@@ -244,6 +371,14 @@ namespace ADOFAIEditorStudio
             long fingerprint = ComputeDataFingerprint();
             if (fingerprint == dataFingerprint)
             {
+                // **数据没变，但缩略图可能刚到。**
+                //
+                // 装饰物对象是游戏那一侧异步建出来的：条目重建时它还不存在，
+                // `ResolveThumbnail` 返回 null，那几行就一直光秃秃的 ——
+                // 而指纹里没有"对象建好了没"这一项，所以永远等不到重建。
+                //
+                // 这里只在**确实还有条目缺缩略图**时才扫一次，补上就停。
+                RefreshMissingThumbnails();
                 return;
             }
 
@@ -254,6 +389,49 @@ namespace ADOFAIEditorStudio
             RetryIconsIfNeeded();
             UpdateRows();
         }
+
+        /// <summary>
+        /// 给还缺缩略图的条目补一次。
+        ///
+        /// 装饰物对象由游戏异步创建，条目首次重建时往往还没有，缩略图就是空。
+        /// 全都补上之后这个方法立刻变成一次 `allThumbnailsResolved` 判等，不再扫。
+        ///
+        /// 用 `return` 而不是 `break` 在补满后停下：装饰物被删掉时目录会缩，
+        /// 那时也会重置标记（见 `RebuildEntries`）。
+        /// </summary>
+        private void RefreshMissingThumbnails()
+        {
+            if (allThumbnailsResolved || entries.Count == 0)
+            {
+                return;
+            }
+            bool allResolved = true;
+            bool anyAdded = false;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                DecoEntry entry = entries[i];
+                if (entry.Thumbnail != null)
+                {
+                    continue;
+                }
+                Sprite thumb = ResolveThumbnail(entry.Source);
+                if (thumb == null)
+                {
+                    allResolved = false;
+                    continue;
+                }
+                entry.Thumbnail = thumb;
+                anyAdded = true;
+            }
+            allThumbnailsResolved = allResolved;
+            if (anyAdded)
+            {
+                rowsDirty = true;
+            }
+        }
+
+        /// <summary>条目里的缩略图是不是已经全部拿到。全拿到就不必再扫。</summary>
+        private bool allThumbnailsResolved;
 
         /// <summary>选中集可能变了。由时间轴的 0.12 秒节拍驱动。</summary>
         internal void MarkSelectionDirty()
@@ -528,6 +706,7 @@ namespace ADOFAIEditorStudio
         private void RebuildEntries()
         {
             entries.Clear();
+            allThumbnailsResolved = false;
             scnEditor editor = Editor;
             if (editor == null || editor.decorations == null)
             {
@@ -556,7 +735,8 @@ namespace ADOFAIEditorStudio
                     Type = source.eventType,
                     Floor = source.floor,
                     Visible = source.visible,
-                    Locked = source.locked
+                    Locked = source.locked,
+                    Thumbnail = ResolveThumbnail(source)
                 });
             }
 
@@ -601,6 +781,43 @@ namespace ADOFAIEditorStudio
             }
 
             return GetTypeName(source.eventType);
+        }
+
+        /// <summary>
+        /// 取这一条装饰物的缩略图。
+        ///
+        /// **从装饰物对象自己身上取**（`scrVisualDecoration.spriteRenderer.sprite`），
+        /// 不去另读文件、也不自己建图集：
+        ///   · 那是游戏此刻真正在画的那张贴图，含作者设的裁切、图集帧、镜像，
+        ///     所以缩略图和预览里看到的**一定是同一张**；
+        ///   · 不拷像素、不新建纹理，符合"不把游戏资源打进去"那条硬约束。
+        ///
+        /// 只有图片类（`AddDecoration` 且落到 `scrVisualDecoration`）才有静态
+        /// sprite。文本、粒子、对象、prefab 这几种返回 null，调用方把缩略图藏掉。
+        ///
+        /// **找不到装饰物对象是正常情况**，不是错误：装饰物被隐藏 / 尚未创建时
+        /// `GetDecoration` 就是 null。那时也只是不显示缩略图。
+        /// </summary>
+        private static Sprite ResolveThumbnail(LevelEvent source)
+        {
+            if (source == null)
+            {
+                return null;
+            }
+            try
+            {
+                scrDecoration decoration = scrDecorationManager.GetDecoration(source);
+                scrVisualDecoration visual = decoration as scrVisualDecoration;
+                if (visual == null || visual.spriteRenderer == null)
+                {
+                    return null;
+                }
+                return visual.spriteRenderer.sprite;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
         private static string GetTypeName(LevelEventType type)
@@ -666,7 +883,13 @@ namespace ADOFAIEditorStudio
                     Floor = entry.Floor,
                     Visible = entry.Visible,
                     Locked = entry.Locked,
-                    Selected = IsSelected(entry.Source)
+                    Selected = IsSelected(entry.Source),
+                    // **拷引用，不在这里现查。** 这个方法每帧都跑（见
+                    // `UiBrowserPane.SyncDecorations`），而 `ResolveThumbnail`
+                    // 内部是 `allDecorations.Find(...)` —— 一条线性扫描。
+                    // 几百个装饰物每帧各扫一遍就是几万次比较。
+                    // 缩略图在 `RebuildEntries` 时算好存进条目里。
+                    Thumbnail = entry.Thumbnail
                 });
             }
         }
@@ -874,6 +1097,21 @@ namespace ADOFAIEditorStudio
                     hash = hash * 31L + source.floor;
                     hash = hash * 31L + (source.visible ? 1 : 0);
                     hash = hash * 31L + (source.locked ? 2 : 0);
+
+                    // **`tag` 也要进指纹。**
+                    //
+                    // 列表显示的就是 tag（或它反查出来的图片名），而这里原来
+                    // 只哈希了引用/格号/可见/锁定 —— 改 tag 之后指纹不变，
+                    // `MarkDataDirty` 直接早退，列表压根不重建，
+                    // 表现出来就是「改了标签，标签栏没刷新」。
+                    //
+                    // 和「时间轴块名不刷新」是同一类：决定**显示内容**的字段
+                    // 必须进指纹，否则刷新判据永远认为"没变"。
+                    string tag;
+                    if (source.TryGet<string>("tag", out tag) && tag != null)
+                    {
+                        hash = hash * 31L + tag.GetHashCode();
+                    }
                 }
                 return hash;
             }
@@ -940,8 +1178,10 @@ namespace ADOFAIEditorStudio
                 GameObject = rowObject,
                 Rect = rect,
                 Background = background,
-                // **行首不放任何装饰**：色标和类型图标都去掉了（用户要求）。
-                // 图标是一张纯白贴图，在深色行上就是一块白方块，反而抢眼。
+                // 行首放缩略图。拿到真图才显示，拿不到就整块藏起来。
+                Thumb = CreateImage("Thumb", rect,
+                    RowInset + 2f, (RowBodyHeight - ThumbSize) * 0.5f, ThumbSize, ThumbSize,
+                    Color.white),
                 Name = CreateText("Name", rect, RowInset + 4f, 0f, 100f, RowBodyHeight,
                     string.Empty, UiType.Body,
                     UiTheme.Current.TextPrimary, TextAlignmentOptions.MidlineLeft, false),
@@ -956,6 +1196,9 @@ namespace ADOFAIEditorStudio
                 delegate { DeleteEntry(EntryOf(row)); }, out row.DeleteIcon);
             row.Name.overflowMode = TextOverflowModes.Ellipsis;
             row.Tag.overflowMode = TextOverflowModes.Ellipsis;
+            row.Thumb.preserveAspect = true;
+            row.Thumb.raycastTarget = false;
+            row.Thumb.enabled = false;
 
             // 悬停时才把眼睛/锁/删除露出来。常驻的话一行五个可点目标，
             // 点错删除的代价又不可逆，不如让它们等着鼠标过来。
@@ -1060,6 +1303,15 @@ namespace ADOFAIEditorStudio
 
         private void BindRow(DecoRow row, int index, DecoEntry entry)
         {
+            BindRow(row, index, entry, entry == null ? null : entry.Thumbnail);
+        }
+
+        /// <summary>
+        /// 带缩略图参数的版本。ImGui 那条路用快照里的图（`ImGuiDecorationEntry.Thumbnail`），
+        /// 不走这里 —— 它有自己的行壳子。
+        /// </summary>
+        private void BindRow(DecoRow row, int index, DecoEntry entry, Sprite thumb)
+        {
             float width = rowContent.rect.width;
             if (width < 40f)
             {
@@ -1087,8 +1339,20 @@ namespace ADOFAIEditorStudio
             // （vni、s1 这种），多数只有几个字符；而名字是文件名，
             // 长得多。按比例分会让 tag 白占掉一截该给名字的地方。
             float buttonsWidth = EyeWidth + LockWidth + DeleteWidth;
-            // 行首不再有色标 / 图标，名字直接从行左缘内缩一点点开始。
+
+            // 行首缩略图。**拿不到图就整块藏起来，名字左移补上那一段** ——
+            // 文本类、粒子类这些没有静态 sprite 的装饰物要是留个空框，
+            // 一行里空出 26 像素比不画更难看。
+            row.Thumb.enabled = thumb != null;
+            if (row.Thumb.sprite != thumb)
+            {
+                row.Thumb.sprite = thumb;
+            }
             float textLeft = RowInset + 4f;
+            if (thumb != null)
+            {
+                textLeft += ThumbSize + ThumbGap;
+            }
             float textRight = width - RowInset - buttonsWidth - 8f;
             float textHeight = RowBodyHeight;
             if (string.IsNullOrEmpty(entry.Tag))
@@ -1477,15 +1741,16 @@ namespace ADOFAIEditorStudio
                 editor.SelectDecoration(created, jumpToDecoration: false, showPanel: false,
                     ignoreDeselection: true, ignoreAdjustRect: true);
 
-                // **让时间轴立刻收下新块、并滚到它那儿。**
+                // **让时间轴立刻收下新块。**
                 //
-                // 时间轴本来靠轮询＋指纹比对刷新（最坏等半个周期），而且新块是补到
-                // **最下面一行**的 —— 不催不滚的话，用户点完按钮在时间轴上什么也
-                // 看不到，表现就是"文本 / 粒子 / 对象 / 图片都添加不进时间轴"。
+                // 时间轴本来靠轮询＋指纹比对刷新（最坏等半个周期），
+                // 不催一下的话用户点完按钮在时间轴上什么也看不到，
+                // 表现就是"文本 / 粒子 / 对象 / 图片都添加不进时间轴"。
+                // 只重读数据，**不滚动** —— 新块是就近填空放下的，
+                // 抢视口反而把用户正在看的地方挪走了。
                 if (timeline != null)
                 {
                     timeline.RefreshDataNow();
-                    timeline.ScrollToNewestBlock();
                 }
             }
         }
@@ -1509,25 +1774,108 @@ namespace ADOFAIEditorStudio
         {
             iconsResolved = TryLoadNativeIcons();
 
-            if (eyeOpen == null)
+            // **只用原生图标。** 自绘那套（12×12 像素字形）已经删干净 ——
+            // 用户要求三颗一律用游戏自己的图。原生的三张本来就不是同一批，
+            // 尺寸 / 线宽 / 留白各不相同，这是「大小不一」的来源；
+            // 能做的是把显示方框统一，做不到把源图改一致。
+            if (!iconsResolved)
             {
-                eyeOpen = BuildGlyph("DecoEyeOpen", EyeGlyph(true));
+                Main.Logger.Log("[DecoIcon] 原生图标没读到，行上不会显示操作按钮");
             }
-            if (eyeClosed == null)
+        }
+
+        /// <summary>探针：一张 sprite 的名字、原始像素尺寸、真实占比。</summary>
+        private void LogIconProbe(string label, Sprite sprite)
+        {
+            if (sprite == null)
             {
-                eyeClosed = BuildGlyph("DecoEyeClosed", EyeGlyph(false));
+                Main.Logger.Log("[DecoIcon] " + label + " = null");
+                return;
             }
-            if (lockOpen == null)
+            Texture2D texture = sprite.texture;
+            Rect rect = sprite.textureRect;
+            Main.Logger.Log("[DecoIcon] " + label
+                + " name=" + sprite.name
+                + " rect=" + rect.width.ToString("0") + "x" + rect.height.ToString("0")
+                + " tex=" + (texture == null
+                    ? "null"
+                    : texture.width + "x" + texture.height
+                        + " readable=" + texture.isReadable)
+                + " pixelsPerUnit=" + sprite.pixelsPerUnit.ToString("0"));
+        }
+
+        /// <summary>
+        /// 把一张贴图「白化」：保留形状（alpha），RGB 全部涂成白。
+        ///
+        /// 为什么要这一步：原生删除图标本身是黑的，而 UITK 的染色是
+        /// **乘法**（`tint × 贴图RGB`），黑乘任何颜色都还是黑。
+        /// 只有先把 RGB 换成白，tint 才真的生效。
+        ///
+        /// 两条路径：
+        /// - 贴图可读就直接读像素写一张新的；
+        /// - 不可读（游戏资源常见）就走 RenderTexture 复制一次。
+        /// </summary>
+        private static Sprite WhitenSprite(Sprite source)
+        {
+            if (source == null)
             {
-                lockOpen = BuildGlyph("DecoLockOpen", LockGlyph(false));
+                return null;
             }
-            if (lockClosed == null)
+            Texture2D texture = source.texture;
+            if (texture == null)
             {
-                lockClosed = BuildGlyph("DecoLockClosed", LockGlyph(true));
+                return null;
             }
-            if (deleteIcon == null)
+            Rect rect = source.textureRect;
+            int width = Mathf.Max(1, Mathf.RoundToInt(rect.width));
+            int height = Mathf.Max(1, Mathf.RoundToInt(rect.height));
+
+            try
             {
-                deleteIcon = BuildGlyph("DecoDelete", CrossGlyph());
+                Color[] pixels;
+                if (texture.isReadable)
+                {
+                    pixels = texture.GetPixels(
+                        Mathf.RoundToInt(rect.x), Mathf.RoundToInt(rect.y), width, height);
+                }
+                else
+                {
+                    // 不可读：渲染到一张临时 RT 再读回来。
+                    RenderTexture rt = RenderTexture.GetTemporary(width, height, 0);
+                    RenderTexture previous = RenderTexture.active;
+                    Graphics.Blit(texture, rt);
+                    RenderTexture.active = rt;
+                    Texture2D copy = new Texture2D(width, height, TextureFormat.RGBA32, false);
+                    copy.ReadPixels(new Rect(0f, 0f, width, height), 0, 0);
+                    copy.Apply();
+                    RenderTexture.active = previous;
+                    RenderTexture.ReleaseTemporary(rt);
+                    pixels = copy.GetPixels();
+                    UnityEngine.Object.Destroy(copy);
+                }
+
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    // 保留 alpha，RGB 拉满。原始 alpha 决定了形状。
+                    pixels[i] = new Color(1f, 1f, 1f, pixels[i].a);
+                }
+
+                Texture2D whitened = new Texture2D(width, height, TextureFormat.RGBA32, false);
+                whitened.name = "DecoDeleteWhite";
+                whitened.filterMode = FilterMode.Bilinear;
+                whitened.wrapMode = TextureWrapMode.Clamp;
+                whitened.SetPixels(pixels);
+                whitened.Apply();
+
+                Sprite sprite = Sprite.Create(whitened, new Rect(0f, 0f, width, height),
+                    new Vector2(0.5f, 0.5f), source.pixelsPerUnit);
+                sprite.name = "DecoDeleteWhiteSprite";
+                return sprite;
+            }
+            catch (Exception exception)
+            {
+                Main.Logger.Log("[DecoIcon] 删除图标白化失败：" + exception.Message);
+                return null;
             }
         }
 
@@ -1609,8 +1957,21 @@ namespace ADOFAIEditorStudio
             Sprite removeSprite = ResolveRemoveSprite(native);
             if (removeSprite != null)
             {
-                deleteIcon = removeSprite;
+                // **原生那张删除图标是黑的。** tint 是乘法：黑 × 任何色还是黑，
+                // 所以必须在像素层面把它换成白 —— 保留 alpha、RGB 全涂白，
+                // 之后 `unityBackgroundImageTintColor` 才染得上。
+                Sprite whitened = WhitenSprite(removeSprite);
+                deleteIcon = whitened != null ? whitened : removeSprite;
                 any = true;
+            }
+
+            // 一次性探针：三张原生图标到底长什么样。**故意留着** ——
+            // 再出「大小不一」时先看这条，别猜。
+            if (Main.VerboseLog)
+            {
+                LogIconProbe("eyeOpen", eyeOpen);
+                LogIconProbe("lockOpen", lockOpen);
+                LogIconProbe("delete", deleteIcon);
             }
 
             return any;
@@ -1644,146 +2005,6 @@ namespace ADOFAIEditorStudio
             }
 
             return null;
-        }
-
-        private Sprite BuildGlyph(string name, bool[] pixels)
-        {
-            const int size = 12;
-            Texture2D texture = BuildGlyphTexture(name, pixels);
-            Sprite sprite = Sprite.Create(texture, new Rect(0f, 0f, size, size), new Vector2(0.5f, 0.5f), 100f);
-            sprite.name = name;
-            return sprite;
-        }
-
-        /// <summary>
-        /// 手绘位图 → 贴图。`BuildGlyph` 包成 Sprite 用，这里单独留着，
-        /// 方便别处直接拿贴图（渲染路径换成 uGUI 之前 ImGui 那版就是这么用的）。
-        /// </summary>
-        internal static Texture2D BuildGlyphTexture(string name, bool[] pixels)
-        {
-            const int size = 12;
-            Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
-            texture.name = name + "Texture";
-            texture.filterMode = FilterMode.Bilinear;
-            texture.wrapMode = TextureWrapMode.Clamp;
-
-            Color32[] colors = new Color32[size * size];
-            Color32 on = new Color32(255, 255, 255, 255);
-            Color32 off = new Color32(255, 255, 255, 0);
-            for (int y = 0; y < size; y++)
-            {
-                for (int x = 0; x < size; x++)
-                {
-                    // 贴图坐标 y 向上，字形数组 y 向下，这里翻一下。
-                    colors[(size - 1 - y) * size + x] = pixels[y * size + x] ? on : off;
-                }
-            }
-            texture.SetPixels32(colors);
-            texture.Apply();
-            return texture;
-        }
-
-        /// <summary>眼睛：一个椭圆轮廓，闭眼时中间加一道斜杠。</summary>
-        internal static bool[] EyeGlyph(bool open)
-        {
-            const int size = 12;
-            bool[] pixels = new bool[size * size];
-            for (int y = 0; y < size; y++)
-            {
-                for (int x = 0; x < size; x++)
-                {
-                    float dx = (x - 5.5f) / 5.5f;
-                    float dy = (y - 5.5f) / 3.2f;
-                    float distance = dx * dx + dy * dy;
-                    bool outline = distance <= 1f && distance >= 0.42f;
-                    if (outline)
-                    {
-                        pixels[y * size + x] = true;
-                    }
-                }
-            }
-
-            if (open)
-            {
-                // 瞳孔
-                for (int y = 4; y <= 7; y++)
-                {
-                    for (int x = 4; x <= 7; x++)
-                    {
-                        pixels[y * size + x] = true;
-                    }
-                }
-            }
-            else
-            {
-                // 斜杠
-                for (int y = 1; y < size - 1; y++)
-                {
-                    int x = (size - 1) - y;
-                    for (int t = 0; t < 2; t++)
-                    {
-                        int xx = Mathf.Clamp(x + t, 0, size - 1);
-                        pixels[y * size + xx] = true;
-                    }
-                }
-            }
-
-            return pixels;
-        }
-
-        /// <summary>锁：一个方体加一道弧形的梁。</summary>
-        internal static bool[] LockGlyph(bool closed)
-        {
-            const int size = 12;
-            bool[] pixels = new bool[size * size];
-
-            // 锁体
-            for (int y = 5; y <= 10; y++)
-            {
-                for (int x = 2; x <= 9; x++)
-                {
-                    bool edge = y == 5 || y == 10 || x == 2 || x == 9;
-                    if (edge)
-                    {
-                        pixels[y * size + x] = true;
-                    }
-                }
-            }
-
-            // 锁梁。开着的时候往右偏出去，读起来就是「没扣上」。
-            int offset = closed ? 0 : 3;
-            for (int y = 1; y <= 5; y++)
-            {
-                float dx = (5.5f + offset - 5.5f) / 4.0f;
-                float dy = (y - 5.0f) / 4.5f;
-                float distance = dx * dx + dy * dy;
-                if (distance <= 1f && distance >= 0.5f)
-                {
-                    int left = Mathf.Clamp(3 + offset, 0, size - 1);
-                    int right = Mathf.Clamp(8 + offset, 0, size - 1);
-                    pixels[y * size + left] = true;
-                    pixels[y * size + right] = true;
-                }
-            }
-
-            return pixels;
-        }
-
-        /// <summary>删除：一个叉。</summary>
-        internal static bool[] CrossGlyph()
-        {
-            const int size = 12;
-            bool[] pixels = new bool[size * size];
-            for (int i = 2; i <= 9; i++)
-            {
-                for (int t = 0; t < 2; t++)
-                {
-                    int a = Mathf.Clamp(i + t, 0, size - 1);
-                    pixels[i * size + a] = true;
-                    pixels[i * size + (size - 1 - a)] = true;
-                }
-            }
-            return pixels;
         }
 
         // ---------------------------------------------------------------- UI 辅助

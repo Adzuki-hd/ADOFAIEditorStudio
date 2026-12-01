@@ -23,7 +23,17 @@ namespace ADOFAIEditorStudio
         internal const int PreviewWidth = 476;
         internal const int PreviewHeight = 476;
         private const int PreviewLayer = 31;
-        private static readonly Vector3 PreviewOrigin = new Vector3(10000f, 10000f, 10000f);
+        /// <summary>
+        /// 隔离点。
+        ///
+        /// **原来是 (10000,10000,10000)，太远了。** float 在 10⁴ 量级的精度约 0.001；
+        /// 粒子本身尺寸是「方块」量级（`tileSize` 通常 1），而且 `shape.scale` 会再乘一次，
+        /// 位置/缩放的累积误差足以让粒子跑到相机 near/far 之外 —— 画面就只剩背景色。
+        ///
+        /// 挪到 (0, 500, 0)：离原点足够远（不会和关卡里任何东西重叠），
+        /// 又短到 float 精度绰绰有余。
+        /// </summary>
+        private static readonly Vector3 PreviewOrigin = new Vector3(0f, 500f, 0f);
 
         private GameObject root;
         private scrParticleDecoration decoration;
@@ -40,6 +50,10 @@ namespace ADOFAIEditorStudio
         private Quaternion originalRotation;
         private Vector3 originalScale;
         private bool originalActive;
+        /// <summary>借来的对象原本的 `isPreview`，归还时复原。</summary>
+        private bool originalIsPreview;
+        /// <summary>诊断是否已经打过一次（`Main.VerboseLog` 门控）。</summary>
+        private bool verboseLogged;
         private readonly System.Collections.Generic.List<GameObject> layerTargets
             = new System.Collections.Generic.List<GameObject>();
         private readonly System.Collections.Generic.List<int> layerValues
@@ -88,6 +102,8 @@ namespace ADOFAIEditorStudio
                     originalRotation = root.transform.rotation;
                     originalScale = root.transform.localScale;
                     originalActive = root.activeSelf;
+                    // 借来的对象原本的 isPreview，`RestoreOriginal` 要还回去。
+                    originalIsPreview = template.isPreview;
                     root.SetActive(true);
                     // 从原生面板的父级摘出来，否则它会跟着面板显隐。
                     root.transform.SetParent(null, true);
@@ -107,10 +123,29 @@ namespace ADOFAIEditorStudio
 
                 decoration.manager = scrDecorationManager.instance;
                 decoration.decType = DecorationType.Particle;
+                // **必须先标成预览态，再 Setup。**
+                //
+                // 反编译 `scrParticleDecoration` 看到两处看这个标志：
+                //   · `ResetParticle`：`main.useUnscaledTime = isPreview` ——
+                //     不标的话预览会被游戏时间缩放影响，调时间轴时粒子跟着卡；
+                //   · `SetDepth`：`if (!isPreview) { … particleSystem.gameObject.layer = layer; }`
+                //     —— **不标的话 Setup 会把这个对象的层改成 7 或 9**，
+                //     和我们刚铺的 31 层打架，相机 cullingMask 就拍不到了。
+                decoration.isPreview = true;
 
                 bool setupOk;
                 decoration.Setup(levelEvent, out setupOk);
                 ApplyPreviewLayer();
+
+                // **Setup 里最后一步是 `SetVisible(ev.visible && !forceHide)`。**
+                // 谱面里这个事件没勾「可见」时，它会 `SetActive(false)` 掉粒子物体 ——
+                // 物体一停，`Play()` 不生效、相机也拍不到任何东西（RT 全透明）。
+                // 预览必须无条件可见，否则用户看到的就是「黑的」。
+                if (decoration.particleSystem != null
+                    && !decoration.particleSystem.gameObject.activeSelf)
+                {
+                    decoration.particleSystem.gameObject.SetActive(true);
+                }
 
                 // 面板改的是 `previewDec` 上的模块；复制体要手工同步一遍，
                 // 否则颜色/大小这些永远停在事件里的旧值。
@@ -136,8 +171,12 @@ namespace ADOFAIEditorStudio
                 camera.cullingMask = 1 << PreviewLayer;
                 camera.targetTexture = texture;
                 camera.fieldOfView = 40f;
-                camera.nearClipPlane = 0.05f;
-                camera.farClipPlane = 40f;
+                // **裁剪面按粒子实际尺度放宽。** 原来 near 0.05 / far 40，
+                // 而粒子在 shape.scale 乘过 tileSize 之后直径可能到几十，
+                // 稍微一调参数就整团落到视野外。粒子预览不需要精细深度，
+                // 放宽到 0.01 / 200 是安全的。
+                camera.nearClipPlane = 0.01f;
+                camera.farClipPlane = 200f;
                 camera.enabled = true;
 
                 ParticleSystem system = decoration.particleSystem;
@@ -147,6 +186,44 @@ namespace ADOFAIEditorStudio
                     main.useUnscaledTime = true;
                     decoration.ResetParticle(levelEvent, true);
                     system.Play();
+
+                // **诊断收进 VerboseLog。** 它已经完成使命（查清了 isPreview / 层级 / 
+                // SetVisible 三处真因），现在只在开诊断时打一次，平时不刷日志。
+                if (system != null && verboseLogged == false && Main.VerboseLog)
+                {
+                    verboseLogged = true;
+                    System.Text.StringBuilder layers = new System.Text.StringBuilder();
+                    CollectLayers(root.transform, layers);
+                    Main.Logger.Log("[粒子预览诊断] 相机=" + (camera != null && camera.enabled)
+                        + " cullingMask=" + (camera != null ? camera.cullingMask : 0)
+                        + " origin=" + root.transform.position
+                        + " near/far=" + (camera != null ? camera.nearClipPlane : 0f)
+                        + "/" + (camera != null ? camera.farClipPlane : 0f)
+                        + " 层分布=" + layers
+                        + " isPreview=" + decoration.isPreview
+                        + " 粒子物体active=" + (system.gameObject.activeSelf)
+                        + " isPlaying=" + system.isPlaying
+                        + " 粒子数=" + system.particleCount
+                        + " 系统层=" + system.gameObject.layer
+                        + " 世界坐标=" + system.transform.position
+                        + " rate=" + system.emission.rateOverTime.constant.ToString("0.00")
+                        + " 发射启用=" + system.emission.enabled
+                        + " duration=" + system.main.duration.ToString("0.000")
+                        + " loop=" + system.main.loop
+                        + " simSpeed=" + system.main.simulationSpeed.ToString("0.000")
+                        + " maxParticles=" + system.main.maxParticles
+                        + " playOnAwake=" + system.main.playOnAwake
+                        + " startLifetime=" + system.main.startLifetime.constant.ToString("0.000")
+                        + " shapeArc=" + system.shape.arc.ToString("0.0")
+                        + " shapeScale=" + system.shape.scale
+                        + " 子物体数=" + root.transform.childCount
+                        + " isPaused=" + system.isPaused
+                        + " isStopped=" + system.isStopped
+                        + " time=" + system.time.ToString("0.000")
+                        + " 世界缩放=" + system.transform.lossyScale
+                        + " RT=" + (texture != null ? texture.width + "x" + texture.height : "null"));
+                }
+
                 }
             }
             catch (System.Exception exception)
@@ -252,28 +329,65 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>设置预览层，第一次调用时记录原始层级。</summary>
+        /// <summary>
+        /// 把整棵树铺到预览层，**并且把这次新出现的节点也记进还原表**。
+        ///
+        /// 原来的写法只在第一次调用时 `CaptureLayers`，之后 `SetLayerRecursive`
+        /// 会把 `Setup` / `ResetParticle` 新建出来的子物体也设成 31 层 ——
+        /// **但它们没进 `layerTargets`**，`RestoreOriginal` 还原不到。
+        ///
+        /// 后果是那些节点**永久留在 31 层**：这个对象是借来的
+        /// （`ownsRoot = false`，还回去给原生粒子编辑器用），
+        /// 而原生相机 `cullingMask` 里没有 31 层 —— 于是原生那扇窗也看不见粒子了。
+        /// **这很可能就是「原生预览也是黑」的根因之一。**
+        /// </summary>
         private void ApplyPreviewLayer()
         {
             if (root == null)
             {
                 return;
             }
-            if (layerTargets.Count == 0)
-            {
-                CaptureLayers(root.transform);
-            }
+            // 每次都重新扫一遍：新节点补进还原表，老节点不重复记。
+            CaptureNewLayers(root.transform);
             SetLayerRecursive(root.transform, PreviewLayer);
         }
 
-        private void CaptureLayers(Transform node)
+        /// <summary>统计这棵树上各层各有多少对象 —— 诊断用。</summary>
+        private static void CollectLayers(Transform node, System.Text.StringBuilder builder)
         {
-            layerTargets.Add(node.gameObject);
-            layerValues.Add(node.gameObject.layer);
+            if (node == null)
+            {
+                return;
+            }
+            builder.Append(node.gameObject.layer).Append(',');
             for (int i = 0; i < node.childCount; i++)
             {
-                CaptureLayers(node.GetChild(i));
+                CollectLayers(node.GetChild(i), builder);
             }
         }
+        /// <summary>把还没记录过的节点补进还原表（按引用去重）。</summary>
+        private void CaptureNewLayers(Transform node)
+        {
+            if (node == null)
+            {
+                return;
+            }
+            if (!layerRecorded.Contains(node.gameObject))
+            {
+                layerRecorded.Add(node.gameObject);
+                layerTargets.Add(node.gameObject);
+                layerValues.Add(node.gameObject.layer);
+            }
+            for (int i = 0; i < node.childCount; i++)
+            {
+                CaptureNewLayers(node.GetChild(i));
+            }
+        }
+
+        /// <summary>已经记进还原表的对象，用来去重。</summary>
+        private readonly System.Collections.Generic.HashSet<GameObject> layerRecorded
+            = new System.Collections.Generic.HashSet<GameObject>();
+
 
         /// <summary>把借来的预览对象恢复到借用前的状态。</summary>
         private void RestoreOriginal()
@@ -292,6 +406,7 @@ namespace ADOFAIEditorStudio
             }
             layerTargets.Clear();
             layerValues.Clear();
+            layerRecorded.Clear();
 
             target.SetParent(originalParent, true);
             target.position = originalPosition;

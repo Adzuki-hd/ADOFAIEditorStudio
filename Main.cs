@@ -27,6 +27,16 @@ namespace ADOFAIEditorStudio
             get { return Logger != null && Settings != null && Settings.VerboseDiagnostics; }
         }
 
+        /// <summary>
+        /// AI 模块总开关。**2026-11-30 用户要求「暂时关闭」。**
+        ///
+        /// 关掉之后不建左栏 AI 窗、设置页也不出 AI 页签；其余 AI 代码
+        /// 原样留着（`Ai/` 那一整套），要恢复就把这一个字改成 true。
+        /// 之所以用编译期常量而不是设置项：关掉期间它不该有任何入口，
+        /// 留个开关反而会让人以为能用。
+        /// </summary>
+        internal static readonly bool AiModuleEnabled = false;
+
         public static void Load(ModEntry modEntry)
         {
             Mod = modEntry;
@@ -34,7 +44,7 @@ namespace ADOFAIEditorStudio
             Settings = ModSettings.Load<Settings>(modEntry);
             // **主题必须在建任何 UI 之前定下来。** 颜色是建控件那一刻读进去的，
             // 之后改 `UiTheme.Current` 不会让已经建好的控件变色。
-            Ui.UiTheme.Select(Ui.UiTheme.ById(Settings.UiThemeId) ?? Ui.UiTheme.Mono);
+            Ui.UiTheme.Select(Ui.UiTheme.ById(Settings.UiThemeId) ?? Ui.UiTheme.Studio);
             modEntry.OnToggle = OnToggle;
             modEntry.OnUnload = OnUnload;
             EditorPlaybackBridge.InstallInputPatch();
@@ -143,6 +153,11 @@ namespace ADOFAIEditorStudio
                     UnityEngine.Object.Destroy(Overlay.gameObject);
                     Overlay = null;
                 }
+
+                // **UI Toolkit 那层是自己 `DontDestroyOnLoad` 的 GameObject，
+                // 销毁 Overlay 带不走它。** 不拆的话它连着一整块参数栏留在屏幕上，
+                // 挡住游戏本体（实测：退出工作台后参数栏还印着）。
+                UiToolkitHost.Shutdown();
             }
 
             return true;
@@ -342,6 +357,15 @@ namespace ADOFAIEditorStudio
         public bool SnapTimelineDrag = true;
         public float TimelineHeight = 292f;
         public float TimelineRowHeight = 30f;
+        // 滚轮调装饰物的灵敏度乘数。1 = 原手感。
+        //
+        // 乘在「格数」上（`Input.GetAxis("Mouse ScrollWheel")` 原始值
+        // × 放大系数 × 本值），媒体拖放和拖动已有装饰物两条路径共用，
+        // 见 `EditorSceneInteraction.ScrollNotches()`。
+        //
+        // **它只在读滚轮那一瞬用**，没有缓存也没有派生值，改完下一格就生效，
+        // 不需要重建任何东西。
+        public float DecorationScrollSensitivity = 1f;
 
         /// <summary>
         /// 界面主题 Id。空 = 默认（黑白）。
@@ -376,6 +400,37 @@ namespace ADOFAIEditorStudio
         // 换行而不是逗号 —— 滤镜类名里将来冒出一个 `,` 也不会把一条拆成两条。
         public string FavoriteEases = string.Empty;
         public string FavoriteFilters = string.Empty;
+        /// <summary>媒体页收藏的图片（换行分隔的**绝对路径**，见 `EditorFavoriteStore`）。</summary>
+        public string FavoriteMedia = string.Empty;
+        /// <summary>媒体页排序：0 = 按时间（默认，最新在上），1 = 按名称。</summary>
+        public int MediaSortMode = 0;
+        /// <summary>媒体页是否反序（把当前排序的结果整体倒过来）。</summary>
+        public bool MediaSortReversed = false;
+
+        // ------------------------------------------------------ AI 对话窗
+        //
+        // 三样都得能改：端点、key、模型。**第一版接 DeepSeek**，但端点
+        // 写成可配置的 —— 以后接本地 ollama / 别的兼容服务只改这一行字符串。
+        //
+        // key 存在 Settings.xml 里、和谱面目录无关：谱面目录只读打开
+        // 不许产生文件那条规矩管的是谱面那边，配置本来就归 mod 目录。
+        /// <summary>OpenAI 兼容的 chat/completions 端点。空 = 用内置的 DeepSeek 默认值。</summary>
+        public string AiBaseUrl = string.Empty;
+        /// <summary>API key。空 = 没配，AI 窗会提示去填。</summary>
+        public string AiApiKey = string.Empty;
+        /// <summary>模型名。空 = 用内置的 DeepSeek 默认值。</summary>
+        public string AiModel = string.Empty;
+        /// <summary>
+        /// 思考强度。官方只有 low / high / max 三档，空 = 用服务端默认（high）。
+        /// </summary>
+        public string AiEffort = string.Empty;
+        /// <summary>
+        /// 是否把「当前谱面摘要」随每条消息一起发出去。
+        ///
+        /// **默认开** —— 那是 AI 能看懂你在做什么的唯一途径。
+        /// 关掉之后它只能纯聊天，答不出任何和谱面有关的问题。
+        /// </summary>
+        public bool AiSendChartSummary = true;
     }
 
     internal static class EditorBridge

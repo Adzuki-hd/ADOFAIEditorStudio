@@ -40,6 +40,7 @@ namespace ADOFAIEditorStudio.Tests
             TestZeroDurationAppliesImmediately();
             TestNegativeInfinityIsScatterState();
             TestLaterEventWinsOnSameStart();
+            TestOverlappingEventStartsFromPreviousTerminal();
             TestEvaluationIsOrderIndependent();
         }
 
@@ -149,6 +150,46 @@ namespace ADOFAIEditorStudio.Tests
             float value;
             timeline.TryEvaluate(1.0, 0f, out value);
             Program.CheckEqual(0.9f, value, "同一时刻两条事件：后加的那条应当赢");
+        }
+
+        /// <summary>
+        /// **重叠的事件：后一条从前一条的终值起步。**
+        ///
+        /// 原生在建新 tween 前先 `Kill(complete: true)`，那是同步地把旧 tween
+        /// 拽到终点再回调，所以下一条读到的变量已经是终点值。也就是说
+        /// A（0–2s，0→10）还没跑完时 B（1–3s，目标 20）就已经从 10 起算。
+        ///
+        /// 旧写法要求前一条「已经跑完」才肯当起点，于是 B 退回去接
+        /// 更早那条留下的值 —— 杪夏 `p2.2` 三重重叠旋转上与原版差 150°。
+        /// </summary>
+        private static void TestOverlappingEventStartsFromPreviousTerminal()
+        {
+            ChannelTimeline timeline = new ChannelTimeline();
+            timeline.Add(0.0, 2f, 10f, Linear);   // 0 → 10
+            timeline.Add(1.0, 2f, 20f, Linear);   // 从 10 起，1s 后到 20（3s 跑完）
+            timeline.Sort();
+
+            float value;
+            // t=1.5：B 走了四分之一，起点必须是 A 的终值 10 → 10 + (20-10)*0.25 = 12.5
+            timeline.TryEvaluate(1.5, 0f, out value);
+            Program.CheckNear(12.5f, value, 0.001f, "重叠事件：应从「前一条的终值」起步");
+
+            // t=1.0：B 刚开始，值正是 A 的终值 10（A 同时被立刻拽到终点）
+            timeline.TryEvaluate(1.0, 0f, out value);
+            Program.CheckNear(10f, value, 0.001f, "重叠事件：B 起点等于 A 的终值");
+
+            // t=2.5：B 走了 1.5/2，10 + 10*0.75 = 17.5
+            timeline.TryEvaluate(2.5, 0f, out value);
+            Program.CheckNear(17.5f, value, 0.001f, "重叠事件：B 半程之后继续往上走");
+
+            // 三重重叠（杪夏 p2.2 的形状）：每条都接前一条的终值。
+            ChannelTimeline chain = new ChannelTimeline();
+            chain.Add(0.0, 1f, -45f, Linear);
+            chain.Add(0.0, 1f, -90f, Linear);
+            chain.Add(1.0, 2f, 60f, Linear);
+            chain.Sort();
+            chain.TryEvaluate(1.0, 0f, out value);
+            Program.CheckNear(-90f, value, 0.001f, "三重重叠：最后一条的起点等于它前一条的终值");
         }
 
         private static void TestEvaluationIsOrderIndependent()

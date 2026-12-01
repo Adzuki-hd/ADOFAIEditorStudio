@@ -136,6 +136,41 @@ namespace ADOFAIEditorStudio
         private const float DropParallaxPerNotch = 1f;
 
         /// <summary>
+        /// 滚轮格数：原始轴值 × 放大系数 × 设置里的灵敏度。
+        ///
+        /// 两条施加路径（媒体拖放 / 拖动已有装饰物）都只从这里取 ——
+        /// 它们是逐行对称的两份代码，各自乘一遍迟早漏一处，表现成
+        /// 「拖进来的能调、拖已有的调不动」。
+        ///
+        /// 灵敏度收紧在 0.1~5：设置是从 XML 读进来的，写个 0 会把滚轮
+        /// 整条关掉，而且现象看起来像坏了。
+        /// </summary>
+        private static float ScrollNotches(float scroll)
+        {
+            float sensitivity = Main.Settings == null
+                ? 1f : Main.Settings.DecorationScrollSensitivity;
+            return scroll * ScrollNotchesPerUnit * Mathf.Clamp(sensitivity, 0.1f, 5f);
+        }
+
+        /// <summary>
+        /// 深度那一档要推几整步。
+        ///
+        /// 深度是整数属性，原先直接 `Mathf.RoundToInt(notches)`。灵敏度调到
+        /// 1 以下时单格 notches 不到 0.5，取整成 0 —— 滚一整圈深度一动不动，
+        /// 而且没有任何提示，看起来像「深度坏了」。这里改成不足一格也按一格
+        /// 算，方向跟着滚轮走。
+        /// </summary>
+        private static int DepthSteps(float notches)
+        {
+            int steps = Mathf.RoundToInt(notches);
+            if (steps != 0)
+            {
+                return steps;
+            }
+            return notches > 0f ? 1 : -1;
+        }
+
+        /// <summary>
         /// 工作台在媒体缩略图上开始拖动时调用。此时什么都不
         /// 创建；指针到达预览区后装饰物才出现。
         ///
@@ -174,6 +209,156 @@ namespace ADOFAIEditorStudio
             get { return mediaDropArmed || mediaDropActive; }
         }
 
+        // ------------------------------------------------------------------ 剪贴板粘贴
+        //
+        // 把剪贴板里的图片落到谱面目录；`createDecoration` 为真时，
+        // 再在播放头那一格建一个装饰物事件并绑上这张图。
+
+        /// <summary>
+        /// 粘剪贴板里的图片。
+        ///
+        /// `createDecoration = false` 时只把图片存进谱面目录（媒体页那一条路）。
+        /// </summary>
+        internal static bool PasteClipboardImage(bool createDecoration, out string status)
+        {
+            status = null;
+            EditorStudioOverlay overlay = Main.Overlay;
+            if (overlay != null && !overlay.AllowEdit())
+            {
+                // 只读模式：连文件都不落地 —— 往作者的谱面目录里写文件
+                // 本身就是改他的东西，不该绕过只读闸。
+                status = "只读模式不能粘贴";
+                return false;
+            }
+            string directory = overlay == null ? null : overlay.ChartMediaDirectory;
+            string relativeName;
+            string error;
+            if (!EditorClipboardImage.SaveToDirectory(directory, out relativeName, out error))
+            {
+                status = "剪贴板里没有可粘贴的图片"
+                    + (string.IsNullOrEmpty(error) ? string.Empty : "：" + error);
+                return false;
+            }
+
+            bool created = false;
+            if (createDecoration)
+            {
+                int floorSeqID = FloorSeqIdAtPlayhead();
+                created = CreateDecorationFromImage(relativeName, floorSeqID, out error);
+            }
+
+            // 媒体库要重扫一遍，新图才会出现在媒体页里。
+            if (overlay != null)
+            {
+                overlay.RefreshMedia();
+            }
+
+            if (!createDecoration)
+            {
+                status = "已把图片存进谱面目录：" + relativeName;
+            }
+            else if (created)
+            {
+                status = "已粘贴图片到播放头所在格（" + relativeName + "）";
+            }
+            else
+            {
+                status = "图片已存进谱面目录，但建装饰物失败：" + error;
+            }
+
+            EditorPlaybackBridge.RequestEvaluatorRebuild("clipboard-paste");
+            return true;
+        }
+
+        /// <summary>播放头现在停在哪一格（返回格号）。谱面为空时返回 0。</summary>
+        private static int FloorSeqIdAtPlayhead()
+        {
+            scnEditor editor = scnEditor.instance;
+            if (editor == null || editor.floors == null || editor.floors.Count == 0)
+            {
+                return 0;
+            }
+            float time = EditorPlaybackBridge.ReadSnapshot().CurrentTime;
+            int index = 0;
+            for (int i = 0; i < editor.floors.Count; i++)
+            {
+                if (editor.floors[i].entryTime <= time)
+                {
+                    index = i;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            scrFloor floor = editor.floors[index];
+            return floor == null ? 0 : floor.seqID;
+        }
+
+        /// <summary>
+        /// 在指定格上建一个装饰物事件，并绑上刚粘进来的图。
+        ///
+        /// 字段和拖放建的那一套（`TryCreateMediaDrop`）保持一致 ——
+        /// 两条路建出来的装饰物不该有差别。
+        /// </summary>
+        internal static bool CreateDecorationFromImage(string relativeImage, int floorSeqID,
+            out string error)
+        {
+            error = null;
+            scnEditor editor = scnEditor.instance;
+            if (editor == null)
+            {
+                error = "编辑器未就绪";
+                return false;
+            }
+            if (!CanCreateDecorationCommand())
+            {
+                error = "只读模式不能改谱面";
+                return false;
+            }
+            scrDecorationManager manager = scrDecorationManager.instance;
+            if (manager == null)
+            {
+                error = "装饰物管理器没就绪";
+                return false;
+            }
+
+            LevelEvent decoration = new LevelEvent(floorSeqID, LevelEventType.AddDecoration);
+            SetEnabled(decoration, "decorationImage", relativeImage);
+            SetEnabled(decoration, "tag", CreateUniqueDecorationTag(manager));
+            SetEnabled(decoration, "relativeTo", DecPlacementType.Tile);
+            // 落点：播放头那一格的正中（position 是相对格原点的格单位）。
+            SetEnabled(decoration, "position", Vector2.zero);
+            SetEnabled(decoration, "scale", new Vector2(100f, 100f));
+            SetEnabled(decoration, "rotation", 0f);
+            SetEnabled(decoration, "opacity", 100f);
+            SetEnabled(decoration, "depth", 0);
+            SetEnabled(decoration, "parallax", Vector2.zero);
+            SetEnabled(decoration, "syncFloorDepth", false);
+
+            editor.AddDecoration(decoration);
+            if (!ContainsDecoration(editor, decoration))
+            {
+                error = "创建失败";
+                return false;
+            }
+            EditorCommandHistory.RecordDecorationCreate(editor, decoration,
+                editor.decorations.IndexOf(decoration));
+            return true;
+        }
+
+        /// <summary>
+        /// 这次媒体拖动**已经真的把装饰物建出来了**（指针进过画面）。
+        ///
+        /// 和 `IsMediaDropActive` 差一个"只是武装了、还没建"。
+        /// 媒体页要靠它决定还画不画吸附指针的缩略图幻影：
+        /// 建出来之后画面上已经有真图在跟着指针动，幻影再出来就是重影。
+        /// </summary>
+        internal static bool HasActiveMediaDrop
+        {
+            get { return mediaDropActive; }
+        }
+
         /// <summary>
         /// 驱动媒体拖放手势。从 Tick 驱动，这样它与现有的场景拖动
         /// 共用同一套 viewport 几何和指针状态。
@@ -185,16 +370,20 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
-            // 松开按键即提交或丢弃：在 viewport 内装饰物
-            // 留下，在别处则被移除。
+            // 松开按键即提交或丢弃（判据见下面那段说明）。
             if (Input.GetMouseButtonUp(0))
             {
-                bool kept = mediaDropActive && IsScreenPointInside(viewport, Input.mousePosition);
-                if (mediaDropActive && !kept)
-                {
-                    RemoveMediaDrop();
-                }
-                else if (kept)
+                // **建出来之后，在哪儿松手都算落下。**
+                //
+                // 原来是「松手时不在视口里就丢弃」。可这个手势建出来的装饰物
+                // 经常要摆到画面边缘之外（一张大背景图只露一角就是常见写法），
+                // 那时指针必须能拖出视口 —— 旧规则等于一拖出去就把刚摆好的东西删了，
+                // 用户只能改参数去凑。
+                //
+                // 现在"丢弃"只剩一条路：**从没进过视口**（那时压根没建）。
+                // 建出来之后想反悔用 Ctrl+Z —— 提交时记了撤销记录。
+                bool kept = mediaDropActive;
+                if (kept)
                 {
                     // 已提交：记下这次创建，好让 Ctrl+Z 能再把它删掉。记在这里
                     // 而不是创建时记，这样被放弃的拖动不留记录。
@@ -205,6 +394,23 @@ namespace ADOFAIEditorStudio
                             dropEditor,
                             mediaDropEvent,
                             dropEditor.decorations.IndexOf(mediaDropEvent));
+                    }
+
+                    // **探针：松手那一刻，事件的 position、组件的 startPos、
+                    // 组件的 pivotPosVec 各自在哪。**
+                    //
+                    // 这三者只要不一致，「松手后位置变了」就一定会出现：
+                    // 松手会触发求值器重建，重建的起点读的是 `startPos`，
+                    // 而不是拖动时写进去的 `pivotPosVec`。
+                    if (Main.VerboseLog && mediaDropEvent != null && mediaDropDecoration != null)
+                    {
+                        object rawPosition;
+                        mediaDropEvent.TryGet<object>("position", out rawPosition);
+                        Main.Logger.Log("[MediaDrop] 松手：event.floor=" + mediaDropEvent.floor
+                            + " event.position=" + rawPosition
+                            + " startPos=" + mediaDropDecoration.startPos
+                            + " pivotPosVec=" + mediaDropDecoration.pivotPosVec
+                            + " placement=" + mediaDropDecoration.placementType);
                     }
                 }
 
@@ -230,24 +436,21 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
-            bool inside = IsScreenPointInside(viewport, Input.mousePosition);
-            if (!inside)
+            // **建出来之前：只有指针真的进了画面才开始。**
+            //
+            // 这一步同时是"从缩略图起手、到时间轴上松手不该留下东西"的保证。
+            // 建出来之后（`mediaDropActive`）就再也不看 inside 了 ——
+            // 摆到画面边缘之外正是这个手势要支持的动作，见上面松手那段。
+            if (!mediaDropActive)
             {
-                // 松开前离开 viewport 就丢弃它，这样从缩略图起手、
-                // 到时间轴上结束的拖动不会留下游离的装饰物。创建
-                // 时已经让快照失效了，所以这里也必须显式请求重建，
-                // 否则取消拖动后预览会一直冻住。
-                if (mediaDropActive)
+                if (!IsScreenPointInside(viewport, Input.mousePosition))
                 {
-                    RemoveMediaDrop();
-                    EditorPlaybackBridge.RequestEvaluatorRebuild("media-drop");
+                    return;
                 }
-                return;
-            }
-
-            if (!mediaDropActive && !TryCreateMediaDrop(viewport))
-            {
-                return;
+                if (!TryCreateMediaDrop(viewport))
+                {
+                    return;
+                }
             }
 
             ApplyDropAdjustments();
@@ -310,6 +513,18 @@ namespace ADOFAIEditorStudio
                 ReportSelection("无法创建装饰物");
                 mediaDropArmed = false;
                 return false;
+            }
+
+            // **让时间轴立刻重读谱面。**
+            //
+            // 媒体拖放时用户正看着预览画面，而时间轴的刷新是 0.5 秒一轮的轮询，
+            // 不催一下会以为"拖进来了但时间轴上没有"。
+            // 只重读数据，**不滚动** —— 新块就近填空落下，抢视口反而添乱。
+            EditorStudioOverlay dropOverlay = Main.Overlay;
+            EditorTimelineView dropTimeline = dropOverlay == null ? null : dropOverlay.Timeline;
+            if (dropTimeline != null)
+            {
+                dropTimeline.RefreshDataNow();
             }
 
             mediaDropEvent = decoration;
@@ -377,7 +592,7 @@ namespace ADOFAIEditorStudio
             float scroll = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(scroll) > 0.0001f)
             {
-                float notches = scroll * ScrollNotchesPerUnit;
+                float notches = ScrollNotches(scroll);
                 bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
                 bool control = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
                 if (Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt))
@@ -401,7 +616,7 @@ namespace ADOFAIEditorStudio
                 }
                 else if (shift)
                 {
-                    mediaDropDepth += Mathf.RoundToInt(notches) * DropDepthPerNotch;
+                    mediaDropDepth += DepthSteps(notches) * DropDepthPerNotch;
                     ReportAdjustment("深度  " + mediaDropDepth);
                 }
                 else
@@ -433,7 +648,10 @@ namespace ADOFAIEditorStudio
 
         private static void MoveMediaDropToPointer(RectTransform viewport)
         {
-            if (mediaDropEvent == null || !TryScreenToWorld(viewport, Input.mousePosition, out Vector2 world))
+            // **允许落点在视口外。** 见 `TryScreenToWorld` 的 `allowOutside`：
+            // 把图摆到画面边缘之外时指针会离开视口，这里不夹才有得摆。
+            if (mediaDropEvent == null
+                || !TryScreenToWorld(viewport, Input.mousePosition, out Vector2 world, true))
             {
                 return;
             }
@@ -499,15 +717,27 @@ namespace ADOFAIEditorStudio
                 }
             }
 
-            if (firstBind)
-            {
-                // 从事件的 floor 和 position 重算 startPos，
-                // 求值器的 Baseline 也从这里取。只在锁格那一帧做一遍。
-                decoration.SetPlacementType(DecPlacementType.Tile);
-                // 和事件一样用 seqID —— 它俩是同一个格号的两种表示。
-                decoration.parentFloorNum = floor.seqID;
-                decoration.parentFloor = floor;
-            }
+            // **锚点 `startPos` 每帧都要按当前的 `position` 重算一次。**
+            //
+            // 这是「拖进预览、松手之后位置不对」的根因。
+            //
+            // `startPos` 由 `SetPlacementType` 从
+            // `(Vector2)sourceLevelEvent["position"] * tileSize + 格世界坐标` 算出来，
+            // 原来**只在锁格那一帧算过一次**。之后整个拖动过程只改事件的
+            // `position` 和组件的 `pivotPosVec`，`startPos` 一直停在「指针刚进入
+            // 预览视口」那个位置。
+            //
+            // 而松手后 `RequestEvaluatorRebuild("media-drop")` 会让求值器重建，
+            // 重建的起点是按作者数据算的（`DecorationCorePreviewDomain.AuthorPosition`
+            // → `decoration.startPos`）。于是重建一跑，图就跳回入场点 ——
+            // 拖动时明明跟着指针，松手却跑到别处。
+            //
+            // 重算一次是廉价的（一次列表下标 + 两次向量运算），所以每帧都做，
+            // 不只在松手那一帧 —— 中途任何一次求值器重建都不会再让图跳走。
+            decoration.SetPlacementType(DecPlacementType.Tile);
+            // 和事件一样用 seqID —— 它俩是同一个格号的两种表示。
+            decoration.parentFloorNum = floor.seqID;
+            decoration.parentFloor = floor;
 
             // 与 DecorationCorePreviewDomain 施加的顺序一致，这样预览自己的写入器
             // 和这里对装饰物的位置看法一致。
@@ -1006,7 +1236,7 @@ namespace ADOFAIEditorStudio
             float scroll = Input.GetAxis("Mouse ScrollWheel");
             if (Mathf.Abs(scroll) > 0.0001f)
             {
-                float notches = scroll * ScrollNotchesPerUnit;
+                float notches = ScrollNotches(scroll);
                 bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
                 bool control = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
                 if (Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt))
@@ -1028,7 +1258,7 @@ namespace ADOFAIEditorStudio
                 }
                 else if (shift)
                 {
-                    decorationMoveDepth += Mathf.RoundToInt(notches) * DropDepthPerNotch;
+                    decorationMoveDepth += DepthSteps(notches) * DropDepthPerNotch;
                     ReportAdjustment("深度  " + decorationMoveDepth);
                 }
                 else
@@ -1381,6 +1611,27 @@ namespace ADOFAIEditorStudio
                         ? hit.collider.transform.parent.gameObject
                         : hit.collider.gameObject)
                     .OrderByDescending(GetSortingOrder);
+
+                // **已经选中的那件优先。**
+                //
+                // 原来只按 sortingOrder 取最上面那个，完全不管当前选中的是谁 ——
+                // 两件装饰物叠着（或其中一件命中框很大）时，选中 A 再按下去
+                // 拿到的是 B，拖起来就变成"拖到别的装饰物"。
+                //
+                // **按住 Ctrl 时不优先**：两件完全重叠时总得有个办法选到下面那件。
+                bool preferSelected = !Input.GetKey(KeyCode.LeftControl)
+                    && !Input.GetKey(KeyCode.RightControl);
+                if (preferSelected)
+                {
+                    foreach (GameObject candidate in candidates)
+                    {
+                        if (IsSelectedDecoration(candidate))
+                        {
+                            return candidate;
+                        }
+                    }
+                }
+
                 foreach (GameObject candidate in candidates)
                 {
                     scrDecoration decoration = candidate.GetComponentInParent<scrDecoration>();
@@ -1406,7 +1657,40 @@ namespace ADOFAIEditorStudio
             }
         }
 
-        private static bool TryScreenToWorld(RectTransform viewport, Vector2 screenPoint, out Vector2 world)
+        /// <summary>
+        /// 这个命中物是不是**当前已选中**的装饰物。
+        ///
+        /// 拾取时用它做优先级：选中的那件在指针下就先用它，
+        /// 免得两件叠着时按下拿到的是上面另一件。
+        /// </summary>
+        private static bool IsSelectedDecoration(GameObject candidate)
+        {
+            if (candidate == null)
+            {
+                return false;
+            }
+            scrDecoration decoration = candidate.GetComponentInParent<scrDecoration>();
+            if (decoration == null || decoration.sourceLevelEvent == null)
+            {
+                return false;
+            }
+            scnEditor editor = scnEditor.instance;
+            return editor != null && editor.selectedDecorations != null
+                && editor.selectedDecorations.Contains(decoration.sourceLevelEvent);
+        }
+
+        /// <summary>
+        /// 屏幕点 → 画面里的世界坐标。
+        ///
+        /// `allowOutside` 决定指针出了视口之后还跟不跟：
+        ///   · **false（默认）**：uv 夹在 [0,1]，指针在视口外时落点贴住边缘。
+        ///     装饰物拖动、创建等"必须落在画面里"的路径要这个。
+        ///   · **true**：不夹，线性外推。媒体拖放用它 —— 要把一张图摆到
+        ///     画面边缘之外（只露一角）时，指针本来就必须能拖到视口外面，
+        ///     夹住的话图会黏在边上不动。
+        /// </summary>
+        private static bool TryScreenToWorld(RectTransform viewport, Vector2 screenPoint,
+            out Vector2 world, bool allowOutside = false)
         {
             world = Vector2.zero;
             Camera camera = EditorBridge.GetEditorCamera();
@@ -1418,8 +1702,13 @@ namespace ADOFAIEditorStudio
             viewport.GetWorldCorners(viewportCorners);
             float width = Mathf.Max(1f, viewportCorners[2].x - viewportCorners[0].x);
             float height = Mathf.Max(1f, viewportCorners[2].y - viewportCorners[0].y);
-            float u = Mathf.Clamp01((screenPoint.x - viewportCorners[0].x) / width);
-            float v = Mathf.Clamp01((screenPoint.y - viewportCorners[0].y) / height);
+            float u = (screenPoint.x - viewportCorners[0].x) / width;
+            float v = (screenPoint.y - viewportCorners[0].y) / height;
+            if (!allowOutside)
+            {
+                u = Mathf.Clamp01(u);
+                v = Mathf.Clamp01(v);
+            }
             float depth = Mathf.Abs(camera.transform.position.z);
             world = camera.ViewportToWorldPoint(new Vector3(u, v, depth));
             return true;

@@ -58,6 +58,7 @@ namespace ADOFAIEditorStudio.Tests
                 ChannelTimelineTests.Run();
                 FloorTrackStateTests.Run();
                 AnimateTrackTranslatorTests.Run();
+                PreviewDeterminismTests.Run();
             }
             finally
             {

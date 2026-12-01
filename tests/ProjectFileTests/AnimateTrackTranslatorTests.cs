@@ -49,7 +49,7 @@ namespace ADOFAIEditorStudio.Tests
             // 第 1 格用 Assemble 出现，提前 3 拍。
             AnimateTrackTranslator translator = new AnimateTrackTranslator();
             translator.SetFloorCount(3);
-            translator.SetFloor(1, entryTime: 10.0, crotchet: 0.5f, baselineX: 100f, baselineY: 200f,
+            translator.SetFloor(1, entryTime: 10.0, crotchet: 0.5f, speed: 1f, baselineX: 100f, baselineY: 200f,
                 baselineRotation: 0f, baselineScaleX: 100f, baselineScaleY: 100f, baselineOpacity: 1f);
             translator.SetGlobalSettings(
                 AnimateTrackKind.Assemble, 3f, AnimateTrackKind.None, 0f);
@@ -87,7 +87,7 @@ namespace ADOFAIEditorStudio.Tests
             // 这种谱也必须产生动画——否则整张谱没有任何出现效果。
             AnimateTrackTranslator translator = new AnimateTrackTranslator();
             translator.SetFloorCount(2);
-            translator.SetFloor(1, entryTime: 10.0, crotchet: 0.5f, baselineX: 50f, baselineY: 60f,
+            translator.SetFloor(1, entryTime: 10.0, crotchet: 0.5f, speed: 1f, baselineX: 50f, baselineY: 60f,
                 baselineRotation: 0f, baselineScaleX: 100f, baselineScaleY: 100f, baselineOpacity: 1f);
             translator.SetGlobalSettings(
                 AnimateTrackKind.Assemble, 3f, AnimateTrackKind.None, 0f);
@@ -103,14 +103,15 @@ namespace ADOFAIEditorStudio.Tests
             // 第 2 格应当用 Fade（透明度从 0 淡入），不是 Assemble。
             AnimateTrackTranslator translator = new AnimateTrackTranslator();
             translator.SetFloorCount(3);
-            translator.SetFloor(1, entryTime: 10.0, crotchet: 0.5f, baselineX: 0f, baselineY: 0f,
+            translator.SetFloor(1, entryTime: 10.0, crotchet: 0.5f, speed: 1f, baselineX: 0f, baselineY: 0f,
                 baselineRotation: 0f, baselineScaleX: 100f, baselineScaleY: 100f, baselineOpacity: 1f);
-            translator.SetFloor(2, entryTime: 11.0, crotchet: 0.5f, baselineX: 0f, baselineY: 0f,
+            translator.SetFloor(2, entryTime: 11.0, crotchet: 0.5f, speed: 1f, baselineX: 0f, baselineY: 0f,
                 baselineRotation: 0f, baselineScaleX: 100f, baselineScaleY: 100f, baselineOpacity: 1f);
 
             translator.SetGlobalSettings(
                 AnimateTrackKind.Assemble, 3f, AnimateTrackKind.None, 0f);
-            translator.AddEvent(2, AnimateTrackKind.Fade, 3f, AnimateTrackKind.None, 0f);
+            translator.AddEvent(2, wroteAppear: true, appear: AnimateTrackKind.Fade, beatsAhead: 3f,
+                wroteDisappear: true, disappear: AnimateTrackKind.None, beatsBehind: 0f);
 
             List<MoveTrackFragment> fragments = translator.Translate();
 

@@ -56,9 +56,38 @@ namespace ADOFAIEditorStudio.Preview
                 : source.startRot.WithZ(source.startRot.z + source.rotationOffset);
             StartScale = source == null ? Vector3.one : source.startScale;
             BaseOpacity = source == null ? 1f : source.opacityVal;
+            // **球绕着的中心一律是 `startPos + offsetPos`，和 `stickToFloor` 无关。**
+            //
+            // 以前这里分了两支：粘住取 `startPos + offsetPos`，不粘只取 `startPos`。
+            // 那个「不粘取 startPos」是从原生 `ScrubToFloorNumber` 抄来的
+            // （`Assembly-CSharp.decompiled.cs:21800`），但那是**编辑器定位**
+            // 路径的语义，不是播放的：
+            //
+            //     if (scrFloor2.stickToFloor) transform.position = scrFloor2.transform.position;
+            //     else                        transform.position = scrFloor2.startPos;
+            //
+            // 播放时（`MoveToNextFloor` → `MoveOneUnitInDirection`）球是从自己
+            // 上一格的位置往前推的，跟 `scrFloor.startPos` 没有任何关系：
+            //
+            //     transform.position = lastMovedPlanet.transform.position + vector;
+            //
+            // 而格子在原生里真正的摆位是 `startPos + offsetPos`
+            // （`ApplyEventsToFloors` 里 `floor4.transform.position =
+            // floor4.startPos + vector2 + zero; floor4.offsetPos = vector2 + zero;`）。
+            //
+            // 丢掉 `offsetPos` 的后果（One Way Street，1123 格起
+            // `PositionTrack stickToFloors: false`）：
+            //
+            //     活 transform = 418.01   原始 startPos = 303.41   offsetPos = 114.60
+            //
+            // 球心取 303、轨道在 418，球就在虚空里飘，相机跟着球一路往左跑。
+            //
+            // 这里仍然用**快照的静态值**而不是活 transform：`stickToFloors: false`
+            // 的意义正是「球不跟轨道走」，而 1166 格之后那批 `MoveTrack` 只推
+            // 活 transform、不碰 `offsetPos` —— 读活的会让球又黏回轨道。
             BallPosition = source == null
                 ? Vector3.zero
-                : (StickToFloor ? source.startPos + source.offsetPos : source.startPos);
+                : source.startPos + source.offsetPos;
         }
 
         internal int Index { get; private set; }
@@ -324,6 +353,24 @@ namespace ADOFAIEditorStudio.Preview
                 if (targetType == typeof(string))
                 {
                     return (T)(object)value.ToString();
+                }
+                // **`Color` 必须走专线。**
+                //
+                // 谱面里的颜色存成 hex 字符串（`"ffffffff"`），而
+                // `Convert.ChangeType("ffffffff", typeof(Color))` 会抛
+                // `InvalidCastException`，被下面那个 `catch` 吞掉，
+                // 于是**静默返回 fallback**。调用方看到的永远是兜底色，
+                // 没有任何报错 —— 这类失败最难查。
+                //
+                // 实测（Chroma 1897~1925）：`RecolorTrackPreviewDomain` 读
+                // `ColorTrack` 的 `trackColor` 全读成 `debb7b`，逐格颜色基线
+                // 整批算错，拖回事件之前会退回默认色。
+                //
+                // `GetColor` 本来就是处理这件事的（它认 `Color` 和 hex 字符串），
+                // 这里只是让泛型入口也走它。
+                if (targetType == typeof(Color))
+                {
+                    return (T)(object)GetColor(key, (Color)(object)fallback);
                 }
                 return (T)Convert.ChangeType(value, targetType);
             }

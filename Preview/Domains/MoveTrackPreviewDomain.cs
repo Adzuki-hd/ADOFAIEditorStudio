@@ -1086,7 +1086,9 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
             Vector3 wantedPosition = new Vector3(position.x, position.y, floor.transform.position.z);
             Vector3 wantedScale = new Vector3(scale.x / 100f, scale.y / 100f, baseline.Scale.z);
-            float wantedOpacity = Mathf.Clamp01(opacity / 100f);
+            // 同上：`MoveTrack(opacity: 400)` 在原版是 `_Alpha = 4.0`，
+            // 没有上限。见 NativeBackedTrackDomain.Apply 那段说明。
+            float wantedOpacity = Mathf.Max(0f, opacity / 100f);
 
             // 用 default 起手：这段是逐字段赋值，而结构体新增字段后
             // 每处构造点都必须把它也赋上，否则编译器会报「使用了未赋值的

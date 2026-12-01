@@ -67,6 +67,11 @@ namespace ADOFAIEditorStudio.Preview.Domains
             internal Vector3 BasePosition;
             internal float BaseRotation;
             internal Vector3 BaseScale;
+            /// <summary>
+            /// 这一格的烘焙不透明度，即原生 `scrFloor.opacityVal`。
+            /// **可以大于 1** —— 谱面用 `opacity: 400` 让半透明颜色饱和成实心。
+            /// </summary>
+            internal float BaseOpacity;
             internal readonly List<Segment> Segments = new List<Segment>();
         }
 
@@ -98,7 +103,8 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 {
                     BasePosition = snapshot.StartPosition,
                     BaseRotation = snapshot.StartRotation.z,
-                    BaseScale = snapshot.StartScale
+                    BaseScale = snapshot.StartScale,
+                    BaseOpacity = snapshot.BaseOpacity
                 };
             }
 
@@ -340,8 +346,10 @@ namespace ADOFAIEditorStudio.Preview.Domains
             };
             if (appear == TrackAnimationType.Fade)
             {
+                // 淡入的终点是**这一格的烘焙值**，不是写死的 1。
+                // 原版 `ffxFloorAppearPlus` 的 tween 目标就是 opacityVal。
                 settle.HasOpacity = true;
-                settle.Opacity = 1f;
+                settle.Opacity = animation.BaseOpacity;
             }
             animation.Segments.Add(settle);
         }
@@ -586,7 +594,14 @@ namespace ADOFAIEditorStudio.Preview.Domains
             Vector3 position = animation.BasePosition;
             float rotation = animation.BaseRotation;
             Vector2 scale = new Vector2(animation.BaseScale.x, animation.BaseScale.y) * 100f;
-            float opacity = 100f;
+            // **起点取这一格的烘焙基线，不是写死的 100%。**
+            //
+            // 原来写死 100，等于假设「基线必然是 100%」。而基线是
+            // `floor.BaseOpacity`（= 原生 `scrFloor.opacityVal`），
+            // 可以被 PositionTrack / MoveTrack 设成任意值 —— 本谱
+            // 1947 段就是 `opacity: 400`。从 100 起跑，那段动画的淡入
+            // 会从 1.0 滑向 4.0，前半段比原版暗。
+            float opacity = animation.BaseOpacity * 100f;
             // 动画真正驱动哪些通道。它从不碰的通道
             // 绝不能被写回：本域跑在 MoveTrack 之后，是为了能在它
             // 动画的格属性上胜出，但把没管的通道也一起写
@@ -728,7 +743,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 // 否则会把那次隐藏撤销掉。
                 if (!touchedOpacity && !contestedWrite)
                 {
-                    opacity = 100f;
+                    opacity = animation.BaseOpacity * 100f;
                     touchedOpacity = true;
                 }
 
@@ -755,7 +770,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                         binding.transform.localScale = new Vector3(
                             scale.x / 100f, scale.y / 100f, animation.BaseScale.z);
                     }
-                    if (touchedOpacity) { binding.SetOpacity(Mathf.Clamp01(opacity / 100f)); }
+                    if (touchedOpacity) { binding.SetOpacity(Mathf.Max(0f, opacity / 100f)); }
                     // 直写了 Transform 就得登记物理同步需求（见 NoteTransformWritten）。
                     if (touchedPosition || touchedRotation || touchedScale)
                     {
@@ -776,7 +791,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // 本域的旋转就是 Euler(0,0,rotation)，所以 z 角就是 rotation 本身。
                     RotationZ = rotation,
                     Scale = new Vector3(scale.x / 100f, scale.y / 100f, animation.BaseScale.z),
-                    Opacity = Mathf.Clamp01(opacity / 100f)
+                    Opacity = Mathf.Max(0f, opacity / 100f)
                 });
         }
 

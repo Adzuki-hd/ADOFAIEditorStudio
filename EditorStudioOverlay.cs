@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -22,7 +22,15 @@ namespace ADOFAIEditorStudio
         // 面板标题条。每个面板都用同一套度量，四个标题才能在工作台上对齐；
         // 以前它们分别是 14pt 和 17pt，缩进还各不相同——这正是
         // 面板不像一套东西的主要原因。
-        private const float PanelHeadingInset = 16f;
+        /// <summary>
+        /// 模块内所有元素到描边框的距离。**唯一的一个数。**
+        ///
+        /// 以前每个面板各自写 12 / 16 / 27，同一个工作台上四种内缩，
+        /// 内容离框远近不一。现在只有这一个常量，改它全体一起动。
+        /// </summary>
+        private const float ModuleInset = 16f;
+
+        private const float PanelHeadingInset = ModuleInset;
         private const float PanelHeadingHeight = 28f;
         private const float PanelHeadingRule = PanelHeadingHeight + 1f;
 
@@ -35,7 +43,7 @@ namespace ADOFAIEditorStudio
         internal const float HeadingBarHeight = 16f;
         internal const float HeadingBarGap = 8f;
         /// <summary>标题文字、以及面板内容的左缘：竖条之后再让开一个间距。</summary>
-        internal const float HeadingTextInset = PanelHeadingInset + HeadingBarWidth + HeadingBarGap;
+        internal const float HeadingTextInset = ModuleInset;
 
         /// <summary>
         /// 标题文字相对标题行**上提**的像素数。
@@ -58,11 +66,16 @@ namespace ADOFAIEditorStudio
         /// 否则就是"改了半天没反应"。这里踩过：预览和参数两处写死的 y 差了 3px
         /// （11 对 14），两个标题因此不在一条水平线上，和左边的竖条也各偏各的。
         /// </summary>
-        private const float HeadingRowBoxHeight = 30f;
+        private const float HeadingRowBoxHeight = 28f;
 
-        /// <summary>标题框在标题行上居中、再减去中文要上提的那几个像素。</summary>
-        private const float HeadingRowY =
-            (PanelHeadingHeight - HeadingRowBoxHeight) * 0.5f - HeadingTextLift;
+        /// <summary>
+        /// 标题框的上沿。等于模块内缩 —— 标题也是模块里的一个元素，
+        /// 和别的东西一样距描边 <see cref="ModuleInset"/>。
+        ///
+        /// 原来这里算的是「在 28px 的标题行里居中、再上提 2px」，
+        /// 框高 30 比行高还大，结果是 -3，标题直接探到面板顶外面去了。
+        /// </summary>
+        private const float HeadingRowY = ModuleInset;
 
         internal const float CornerLarge = 0f;
         internal const float CornerSmall = 0f;
@@ -86,7 +99,7 @@ namespace ADOFAIEditorStudio
         // 提到 16 之后同样的内容从容很多，这是最容易见效、
         // 又不改任何结构的一档调整。
         private const float OuterMargin = 4f;
-        private const float PanelGap = 4f;
+        private const float PanelGap = 20f;
 
         /// <summary>
         /// 模块背景块之间的净间距，同时也是块与顶栏、块与屏幕边缘的间距。
@@ -96,7 +109,7 @@ namespace ADOFAIEditorStudio
         /// 块之间恰好剩 6。取 6 是"细而不糊"的一档（4 在 1080p 下只有 4 像素，
         /// 缩放后容易糊成一条；8 又比现在的分组间距粗）。
         /// </summary>
-        private const float BlockGap = 4f;
+        private const float BlockGap = 20f;
 
         /// <summary>
         /// 面板自己的内边距（内容离面板边缘的距离）。
@@ -105,7 +118,7 @@ namespace ADOFAIEditorStudio
         /// 混用过一次——把面板内部某一块的横坐标按 OuterMargin 算，
         /// 结果它整体右移了 4px，和同一栏里的其它块对不齐。
         /// </summary>
-        private const float PanelInnerInset = 12f;
+        private const float PanelInnerInset = ModuleInset;
 
         // 两侧面板的宽度。两边**永远等宽**，因为舞台要被夹在正中间——
         // 两栏不一样宽，舞台就会偏，看起来像被谁挤了一下。
@@ -118,12 +131,48 @@ namespace ADOFAIEditorStudio
         //
         // 这个最小值只在一件事上生效：极端情况下（屏幕特别宽）
         // 防止两侧被舞台挤没。1920 设计宽度下不会碰到它。
+        // ── 左侧两条竖直列（AI 对话窗 + 页签侧边栏）───────────────────
+        //
+        // 它们**从顶栏下沿一直通到屏幕底**（盖住上排 + 时间轴两层），
+        // 时间轴的左缘让给它们。用户 2026-11-29 定的布局：
+        //     [AI 窗 220][缝][侧边栏 46][缝][内容区][画面][参数]
+        // 宽度是常量，不参与「舞台先吃、剩下再分」那套算法 ——
+        // 它们的存在先扣掉，再把剩下的给三块面板。
+        // AI 窗宽。2026-11-29 用户要求「再大 0.3 倍」：220 × 1.3 = 286。
+        // AI 模块关掉时这一整列不存在，宽度归零 —— 后面所有按它算的位置
+        // 都是同一个表达式，改这里就够了。
+        private static float AiPaneWidth
+        {
+            get { return Main.AiModuleEnabled ? 286f : 0f; }
+        }
+        private const float SidebarWidth = 46f;
+        /// <summary>左侧两条列 + 它们与后面内容之间的缝隙，占用的总宽。</summary>
+        private static float LeftRailSpan
+        {
+            get
+            {
+                // 关掉 AI 时它既不占宽、也不带后面那道缝，侧边栏直接贴左边距。
+                if (!Main.AiModuleEnabled)
+                {
+                    return OuterMargin + SidebarWidth + PanelGap;
+                }
+                return AiPaneWidth + PanelGap + SidebarWidth + PanelGap;
+            }
+        }
+
         private const float MinimumSidePanelWidth = 200f;
         private const float DefaultTimelineHeight = 292f;
         private const float MinimumTimelineHeight = 220f;
         private const float MaximumTimelineHeight = 520f;
-        private const float TimelinePanelWidth = DesignWidth - OuterMargin * 2f;
-        private const float PreviewPanelY = LayoutTop + 12f;
+        /// <summary>
+        /// 预览面板的上沿。**就是块行上沿**（BlockRowTop）。
+        ///
+        /// 原来是 `LayoutTop + 12` 这套独立算法，面板却按 `BlockRowTop`
+        /// （`LayoutTop + BlockGap`）摆 —— 两套值只在 BlockGap 正好 12 时才相等。
+        /// 间距一改，预览标题栏就钉在旧位置，比面板高出一截，
+        /// 看起来就是「预览两个字飞出去了」。
+        /// </summary>
+        private float PreviewPanelY { get { return BlockRowTop; } }
 
         /// <summary>时间轴面板（也是标题行）的上沿。原来这算式在四处各写一遍，容易改漏。</summary>
         internal float TimelinePanelTop { get { return DesignHeight - timelineHeight + 4f; } }
@@ -169,6 +218,14 @@ namespace ADOFAIEditorStudio
             public float StageWidth;
             public float StageHeight;
             public float InspectorX;
+            /// <summary>AI 对话窗的左上角 x（贴屏幕最左）。</summary>
+            public float AiPaneX;
+            /// <summary>页签侧边栏的左上角 x（AI 窗右边）。</summary>
+            public float SidebarX;
+            /// <summary>左侧两条列共同的顶（= 块行上沿）。</summary>
+            public float RailTop;
+            /// <summary>左侧两条列共同的底（= 屏幕底上方一个 OuterMargin）。</summary>
+            public float RailBottom;
         }
 
         private sealed class MediaCard
@@ -713,6 +770,17 @@ namespace ADOFAIEditorStudio
         private ProjectCreateWindow projectCreateWindow;
         private ConfirmSaveWindow confirmSaveWindow;
 
+        // ── 这三扇窗的 UI Toolkit 版 ────────────────────────────
+        //
+        // 和 uGUI 那几份并存：都建不起来（或者宿主没起来）时才用旧的。
+        // 判断「用哪一份」统一走下面 `UsingToolkitDialogs` 那个属性 ——
+        // 每一处入口各写一遍 `if (xxxToolkit != null && ...)` 迟早会漏一处。
+        private UiToolkitDialogs.TextWindow helpWindowToolkit;
+        private UiToolkitDialogs.TextWindow versionWindowToolkit;
+        private UiToolkitDialogs.ProjectCreateWindow projectCreateToolkit;
+        private UiToolkitDialogs.ConfirmSaveWindow confirmSaveToolkit;
+        private UiToolkitDialogs.ModeSwitchWindow modeSwitchToolkit;
+
         /// <summary>新的左栏（标签条 + 装饰物页 + 媒体页），见 UiBrowserPane。</summary>
         private UiBrowserPane browserPaneView;
         /// <summary>左栏设置页正文（和右栏共用一个写入层）。</summary>
@@ -738,6 +806,12 @@ namespace ADOFAIEditorStudio
 
         /// <summary>左栏一共几个标签（装饰物 + 媒体 + 6 个设置页）。</summary>
         internal int BrowserTabCount { get { return 2 + SettingsPages.Length; } }
+        /// <summary>左栏的 UI Toolkit 版。非 null 时 uGUI 那套 `browserPaneView` 不建。</summary>
+        private UiToolkitBrowserPane browserPaneToolkit;
+        /// <summary>左侧 AI 对话窗。这一轮只是占位，不画内容。</summary>
+        private UiToolkitAiPane aiPaneToolkit;
+        /// <summary>左侧竖排页签栏。</summary>
+        private UiToolkitSidebar sidebarToolkit;
         /// <summary>右栏新的 uGUI 参数栏。</summary>
         private UiInspectorPane inspectorPane;
         /// <summary>右栏模块底色。</summary>
@@ -775,6 +849,9 @@ namespace ADOFAIEditorStudio
         /// 开着时要盖住整个工作台。
         /// </summary>
         private MultiplayerPanel multiplayerPanel;
+
+        /// <summary>联机面板的 UI Toolkit 版。null = 这轮退回 uGUI 版了。</summary>
+        private Multiplayer.UiToolkitMultiplayerPanel multiplayerToolkit;
         /// <summary>顶部那枚「联机」按钮，用它把面板叫出来。</summary>
         private Button multiplayerButton;
         private Camera previewCamera;
@@ -866,30 +943,40 @@ namespace ADOFAIEditorStudio
         // 全部由 previewLayout 与 timelineHeight 现算，切分辨率、拖时间轴高度都不漂。
 
         /// <summary>左栏背景块。装饰物 / 媒体 / 设置三页共用同一块。</summary>
+        // **模块描边框 = 面板矩形本身。**
+        //
+        // 原来这几个函数按 BlockGap 另算一套矩形（块比面板往里缩 16~17px），
+        // 而面板是从 OuterMargin 起画的 —— BlockGap 只有 4 的时候两者恰好重合，
+        // 提到 20 之后块就被面板甩在外面：左栏内容是 x=16，描边框却从 x=20 起，
+        // 内容跑到框外去了。
+        //
+        // 现在统一成「框住面板」：描边框就是面板矩形，内容再按 ModuleInset 内缩。
         internal void GetBrowserBlockRect(out float x, out float y, out float width, out float height)
         {
-            x = BlockGap;
+            // 左栏从**左侧两条列右边**起 —— 那两条通到屏幕底，占了最左那一段。
+            x = LeftRailSpan;
             y = BlockRowTop;
-            width = previewLayout.StageX - BlockGap * 2f;   // 右缘 = 舞台左缘 - BlockGap
+            width = previewLayout.LeftPanelWidth;
             height = BlockRowBottom - y;
         }
 
-        /// <summary>参数栏背景块。</summary>
+        /// <summary>参数栏背景块（= 参数栏面板矩形）。</summary>
         internal void GetInspectorBlockRect(out float x, out float y, out float width, out float height)
         {
-            x = previewLayout.StageX + previewLayout.StageWidth + BlockGap;
+            x = previewLayout.InspectorX;
             y = BlockRowTop;
-            width = DesignWidth - BlockGap - x;
+            width = previewLayout.RightPanelWidth;
             height = BlockRowBottom - y;
         }
 
-        /// <summary>时间轴背景块：从时间轴顶一直到屏幕底上方 BlockGap。</summary>
+        /// <summary>时间轴背景块（= 时间轴面板矩形）。</summary>
         internal void GetTimelineBlockRect(out float x, out float y, out float width, out float height)
         {
-            x = BlockGap;
+            // 时间轴左缘让给左侧两条列，**从它们右边开始**。
+            x = LeftRailSpan;
             y = TimelinePanelTop;
-            width = DesignWidth - BlockGap * 2f;
-            height = DesignHeight - BlockGap - y;
+            width = DesignWidth - LeftRailSpan - OuterMargin;
+            height = timelineHeight - 12f;
         }
 
         /// <summary>当前左栏是不是媒体页。</summary>
@@ -925,6 +1012,56 @@ namespace ADOFAIEditorStudio
             get { return selectedMediaPath; }
         }
 
+        /// <summary>
+        /// 收藏的图片路径（绝对路径）。
+        ///
+        /// 排序比较器里每张图要比好几次，每次都去 `EditorFavoriteStore` 拆一遍
+        /// 换行字符串太浪费；建列表时读一次，之后只查这个集合。
+        /// </summary>
+        private HashSet<string> favoriteMediaPaths;
+
+        private void EnsureFavoriteMediaLoaded()
+        {
+            if (favoriteMediaPaths != null)
+            {
+                return;
+            }
+            favoriteMediaPaths = new HashSet<string>(
+                EditorFavoriteStore.Get(EditorFavoriteKind.Media), StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// 这张图收藏了没有。
+        ///
+        /// 键是绝对路径：媒体是"这张谱面目录里的文件"，收藏又是全局偏好
+        /// （存 `Main.Settings`），用相对路径在两张谱之间会撞车。
+        /// </summary>
+        internal bool IsMediaFavorite(EditorProjectMediaItem item)
+        {
+            if (item == null)
+            {
+                return false;
+            }
+            EnsureFavoriteMediaLoaded();
+            return favoriteMediaPaths.Contains(item.AbsolutePath);
+        }
+
+        /// <summary>
+        /// 收藏 / 取消收藏一张图。切完立刻写盘并**重排列表** ——
+        /// 收藏要置顶（靠左），不重排的话用户点了星看不见任何变化。
+        /// </summary>
+        internal void ToggleMediaFavorite(EditorProjectMediaItem item)
+        {
+            if (item == null)
+            {
+                return;
+            }
+            EditorFavoriteStore.Toggle(EditorFavoriteKind.Media, item.AbsolutePath);
+            favoriteMediaPaths = new HashSet<string>(
+                EditorFavoriteStore.Get(EditorFavoriteKind.Media), StringComparer.Ordinal);
+            RebuildVisibleMedia();
+        }
+
         /// <summary>按 <see cref="VisibleMedia"/> 里的下标选中。越界当没点。</summary>
         internal void ActivateMediaIndex(int index)
         {
@@ -942,6 +1079,18 @@ namespace ADOFAIEditorStudio
             get { return mediaSearchQuery; }
         }
 
+        /// <summary>谱面所在目录：媒体库扫的就是它，剪贴板粘进来的图片也存这儿。</summary>
+        internal string ChartMediaDirectory
+        {
+            get { return projectSession == null ? null : projectSession.RootDirectory; }
+        }
+
+        /// <summary>指针是不是在媒体页（左栏）里。剪贴板粘贴按这个分流。</summary>
+        internal bool IsPointerOverMediaPage()
+        {
+            return browserPaneToolkit != null && browserPaneToolkit.IsPointerOverMediaPage();
+        }
+
         internal void SetMediaSearch(string query)
         {
             query = query ?? string.Empty;
@@ -951,6 +1100,91 @@ namespace ADOFAIEditorStudio
             }
             mediaSearchQuery = query;
             RebuildVisibleMedia();
+        }
+
+        // ---------------------------------------------------------- 媒体排序
+        //
+        // 排序状态放在这里（跟 `VisibleMedia` 同一个所有者），UI 只调接口。
+        // 持久化在 `Main.Settings`：这是"我习惯怎么看媒体库"，跟哪张谱面无关。
+
+        /// <summary>媒体页的排序方式。</summary>
+        internal enum MediaSortKind
+        {
+            /// <summary>按文件修改时间，**最新在上**（默认）。</summary>
+            Time = 0,
+            /// <summary>按文件名，A → Z。</summary>
+            Name = 1
+        }
+
+        private MediaSortKind mediaSortKind = MediaSortKind.Time;
+        private bool mediaSortReversed;
+        private bool mediaSortLoaded;
+
+        internal MediaSortKind MediaSorting
+        {
+            get
+            {
+                EnsureMediaSortLoaded();
+                return mediaSortKind;
+            }
+        }
+
+        /// <summary>是否反序（把默认顺序整体倒过来）。</summary>
+        internal bool MediaSortReversed
+        {
+            get
+            {
+                EnsureMediaSortLoaded();
+                return mediaSortReversed;
+            }
+        }
+
+        internal void SetMediaSortKind(MediaSortKind kind)
+        {
+            EnsureMediaSortLoaded();
+            if (mediaSortKind == kind)
+            {
+                return;
+            }
+            mediaSortKind = kind;
+            PersistMediaSort();
+            RebuildVisibleMedia();
+        }
+
+        internal void ToggleMediaSortReversed()
+        {
+            EnsureMediaSortLoaded();
+            mediaSortReversed = !mediaSortReversed;
+            PersistMediaSort();
+            RebuildVisibleMedia();
+        }
+
+        /// <summary>第一次用到时把设置读进来。</summary>
+        private void EnsureMediaSortLoaded()
+        {
+            if (mediaSortLoaded)
+            {
+                return;
+            }
+            mediaSortLoaded = true;
+            if (Main.Settings == null)
+            {
+                return;
+            }
+            mediaSortKind = Main.Settings.MediaSortMode == 1
+                ? MediaSortKind.Name : MediaSortKind.Time;
+            mediaSortReversed = Main.Settings.MediaSortReversed;
+        }
+
+        private void PersistMediaSort()
+        {
+            if (Main.Settings == null)
+            {
+                return;
+            }
+            Main.Settings.MediaSortMode = mediaSortKind == MediaSortKind.Name ? 1 : 0;
+            Main.Settings.MediaSortReversed = mediaSortReversed;
+            Main.SaveSettings();
         }
 
         /// <summary>媒体页上那个「刷新」——重扫一遍谱面目录。</summary>
@@ -1065,6 +1299,13 @@ namespace ADOFAIEditorStudio
         /// 顶栏那个 Image。ImGui 版接管时整个藏掉（见 SuppressHeader）。
         /// </summary>
         private Image headerRoot;
+
+        /// <summary>
+        /// UI Toolkit 版顶栏。null = 这轮退回 uGUI 版了（见 BuildRuntimeUi 里那个 if）。
+        ///
+        /// 走 UITK 这一支时 uGUI 的 Header / MenuBar 一个都不建 —— 它们会挡住点击。
+        /// </summary>
+        private UiToolkitHeader headerToolkit;
 
         /// <summary>
         /// 顶栏中段那条状态读数的当前文字（滚轮微调、存档提示、报错都走它）。
@@ -1432,9 +1673,10 @@ namespace ADOFAIEditorStudio
 
         private float PreviewPanelHeight
         {
-            // 从「顶栏 + 菜单栏」下面算，不是从顶栏算 —— 菜单栏占的那 30 像素
-            // 要从预览区里让出来，否则它会被菜单栏压住一截。
-            get { return DesignHeight - LayoutTop - timelineHeight - 28f; }
+            // **和左右两栏同一个上下沿**（块行）。原来这里是从 LayoutTop
+            // 往下算的另一套值，和面板实际的 BlockRowTop..BlockRowBottom
+            // 差着两个 BlockGap，描边框会和面板底对不上。
+            get { return BlockRowBottom - BlockRowTop; }
         }
 
         /// <summary>
@@ -1476,7 +1718,14 @@ namespace ADOFAIEditorStudio
             return !IsScreenPointInsidePreview(screenPosition) || IsPreviewZoomLocked;
         }
 
-        private bool IsScreenPointInsidePreview(Vector2 screenPosition)
+        /// <summary>
+        /// 屏幕坐标是不是落在预览视口里。
+        ///
+        /// 媒体拖动要给"还没进画面"的那一段画一张吸附指针的缩略图，
+        /// 判据必须和真正建装饰物的那条路（`EditorSceneInteraction`）一致，
+        /// 否则会出现"幻影还在、装饰物已经建出来了"或者反过来。
+        /// </summary>
+        internal bool IsScreenPointInsidePreview(Vector2 screenPosition)
         {
             return visible
                 && previewViewport != null
@@ -1641,45 +1890,6 @@ namespace ADOFAIEditorStudio
             }
         }
 
-        /// <summary>
-        /// 只**记录**、不修改：把画布上面积较大的 uGUI Image 名字/尺寸/颜色写进日志，
-        /// 用来确认那几块底色到底是哪几个对象画的。
-        ///
-        /// 之前这里会直接把颜色清成透明，结果把整个工作台的底板也清掉了 ——
-        /// 画面变成半透明、背后游戏一动就跟着闪。这里改成纯读取。
-        /// </summary>
-        private bool loggedSurfaces;
-
-        private void LogLargeSurfacesOnce()
-        {
-            if (loggedSurfaces)
-            {
-                return;
-            }
-            loggedSurfaces = true;
-            Image[] images = GetComponentsInChildren<Image>(true);
-            int found = 0;
-            for (int i = 0; i < images.Length; i++)
-            {
-                Image image = images[i];
-                if (image == null || image.rectTransform == null)
-                {
-                    continue;
-                }
-                Rect rect = image.rectTransform.rect;
-                if (Mathf.Abs(rect.width * rect.height) < 40000f)
-                {
-                    continue;
-                }
-                found++;
-                Main.Logger.Log("[底色清单] " + image.gameObject.name
-                    + " " + rect.width.ToString("0") + "x" + rect.height.ToString("0")
-                    + " 色=" + image.color.ToString("0.00")
-                    + " 父=" + (image.transform.parent == null ? "-" : image.transform.parent.name));
-            }
-            Main.Logger.Log("[底色清单] 共 " + found + " 块大面积 Image。");
-        }
-
         private void Update()
         {
             long __watch = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1687,6 +1897,34 @@ namespace ADOFAIEditorStudio
             PreviewDiagnostics.RecordPart("Overlay.U",
                 (System.Diagnostics.Stopwatch.GetTimestamp() - __watch)
                 * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            // UI Toolkit 版参数栏：每帧只做一次很便宜的选中项轮询（0.12 秒一次）。
+            UiToolkitInspector.Tick();
+            if (headerToolkit != null)
+            {
+                headerToolkit.Tick();
+            }
+            // UI Toolkit 那几个滚动区的滚轮：事件进不了那一层（取证过），
+            // 所以每帧读原始输入喂给它们。
+            UiToolkitSettingsWindow.Tick();
+            // 粒子浮窗：参数改过就重建预览（靠 Version 判据，静止时不重跑 Setup）。
+            UiToolkitParticleWindow.Tick();
+            if (helpWindowToolkit != null)
+            {
+                helpWindowToolkit.Tick();
+            }
+            if (versionWindowToolkit != null)
+            {
+                versionWindowToolkit.Tick();
+            }
+            if (browserPaneToolkit != null)
+            {
+                browserPaneToolkit.Tick();
+                browserPaneToolkit.TickSettingsPanes();
+            }
+            if (aiPaneToolkit != null)
+            {
+                aiPaneToolkit.Tick();
+            }
         }
 
         private void UpdateCore()
@@ -1714,30 +1952,25 @@ namespace ADOFAIEditorStudio
             // 帧耗时诊断：开关关着时它内部第一行就返回。
             PreviewDiagnostics.Tick();
             __mark = MarkSpan("OU.P1", __mark);
-            // 【临时探针·游戏自身每帧回调】把「没人认领的那 1.3~1.5ms」拆到
-            // 具体行为上。同样只在 VerboseDiagnostics 打开时工作。
-            BehaviourProbe.Tick();
-            __mark = MarkSpan("OU.P2", __mark);
             // 工作台是否可见 —— 和 St.Play 一起，日志里的每个样本才归得了类。
             PreviewDiagnostics.NoteVisible(visible);
             // 帧率跳动日志：自己一个开关，和上面那份诊断报表互不影响。
             // 放在 `built` 门之前 —— 工作台还没建好、或者关着的时候，
             // 帧率一样会掉，一样要能记下来。
             FrameRateLog.Tick(visible);
+            // 剪贴板里有没有可粘贴的图片。提示常驻在顶栏。
+            TickClipboardHint();
             // 原版 / AES 双探针：F9 导出当前活着的装饰物状态。
             // 放在编辑器 active 判断之前 —— 原版播放（非编辑器场景）时也要能按。
             DecorationLiveDump.Tick();
-            if (visible && PreviewDiagnostics.Enabled)
-            {
-                LogLargeSurfacesOnce();
-            }
             __mark = MarkSpan("OU.P3", __mark);
 
             // 临时状态到期就撤掉。见 SetTransientStatus。
             if (statusTransient && Time.unscaledTime >= statusClearAt)
             {
                 statusTransient = false;
-                SetSceneSelectionStatus(string.Empty);
+                transientStatusText = string.Empty;
+                RefreshStatusReadout();
             }
 
             if (!EditorBridge.IsEditorActive() && !EditorPlaybackBridge.IsRestartingPreview)
@@ -1819,7 +2052,14 @@ namespace ADOFAIEditorStudio
                 }
             }
 
-            UiPreviewChrome.Refresh(previewChrome, StatusText);
+            if (previewChromeToolkit != null)
+            {
+                previewChromeToolkit.Refresh(StatusText);
+            }
+            else
+            {
+                UiPreviewChrome.Refresh(previewChrome, StatusText);
+            }
             RefreshModeSwitch();
             __mark = MarkSpan("OU.A", __mark);
 
@@ -1882,9 +2122,15 @@ namespace ADOFAIEditorStudio
                 {
                     // 退出铅笔模式了，这一下 Esc 到此为止。
                 }
-                else if (UiParticleWindow.CloseIfOpen())
+                else if (UiToolkitParticleWindow.CloseIfOpen() || UiParticleWindow.CloseIfOpen())
                 {
                     // 关掉了，这一下 Esc 到此为止。
+                }
+                else if (headerToolkit != null && headerToolkit.HasOpenDropdown)
+                {
+                    // 菜单浮层开着时 Esc 只收浮层 —— 和上面那几层同一个规矩：
+                    // 退出得从最上面那一层往下逐层走。
+                    headerToolkit.CloseOpenDropdown();
                 }
                 else if (ProjectCreateVisible)
                 {
@@ -1904,9 +2150,9 @@ namespace ADOFAIEditorStudio
                 else
                 {
                     TextWindow openWindow = OpenWindow();
-                    if (openWindow != null)
+                    if (AnyTextWindowOpen)
                     {
-                        ToggleWindow(openWindow);
+                        CloseAnyTextWindow();
                     }
                     else if (!InterceptForUnsavedLayout(PendingExit.HideOverlay))
                     {
@@ -1948,6 +2194,10 @@ namespace ADOFAIEditorStudio
                 {
                     multiplayerPanel.Tick();
                 }
+                if (multiplayerToolkit != null)
+                {
+                    multiplayerToolkit.Tick();
+                }
                 // 加载遮罩挂在独立的 canvas 上，不随工作台重建，
                 // 所以工作台关着的时候也要驱动它。
                 TickLoadingScreen();
@@ -1967,6 +2217,10 @@ namespace ADOFAIEditorStudio
             if (multiplayerPanel != null)
             {
                 multiplayerPanel.Tick();
+            }
+            if (multiplayerToolkit != null)
+            {
+                multiplayerToolkit.Tick();
             }
             TickLoadingScreen();
             MarkSpan("OU.E", __mark);
@@ -2050,8 +2304,57 @@ namespace ADOFAIEditorStudio
             designRoot.sizeDelta = new Vector2(DesignWidth, DesignHeight);
 
             BuildViewportMatte(designRoot);
-            BuildHeader(designRoot);
-            BuildLayer("菜单栏", delegate { BuildMenuBar(designRoot); });
+            // **顶栏 + 菜单栏：先试 UI Toolkit 版，拿不到宿主才建 uGUI 版。**
+            //
+            // 和左栏、参数栏同一套并存策略：UI Toolkit 那边一旦失败，把下面这个
+            // else 去掉就退回旧版，旧代码一行没动。
+            //
+            // ⚠️ 走 UITK 这一支时 **uGUI 的 Header / MenuBar 一个都不建** ——
+            // 不是"看不见"，而是它们会挡住点击：UITK 层只比 uGUI 高一位
+            // （30001 vs 30000），而 uGUI 那块 Header 是实心且吃射线的 Image。
+            headerToolkit = new UiToolkitHeader();
+            if (headerToolkit.Build(this))
+            {
+                // **uGUI 顶栏仍然建出来，但整块藏掉。**
+                //
+                // 不是舍不得删：statusLabel（状态读数）是 UiPreviewChrome 的
+                // 数据源，StatusText / RefreshStatusPill 都直接读它 ——
+                // 节点不存在的话那两条路全断。关掉 activeSelf 之后它既不渲染、
+                // 也不吃射线，挡不到 UI Toolkit 那层的点击。
+                //
+                // **菜单栏不建**：它在 UITK 里已经有完整一份，留着只会
+                // 在顶栏下面多画一条、并且抢走点击。
+                BuildLayer("顶栏（隐身数据源）", delegate { BuildHeader(designRoot); });
+                if (headerRoot != null)
+                {
+                    headerRoot.gameObject.SetActive(false);
+                }
+            }
+            else
+            {
+                headerToolkit = null;
+                BuildHeader(designRoot);
+                BuildLayer("菜单栏", delegate { BuildMenuBar(designRoot); });
+            }
+            // **左侧两条竖直列先建。** 它们不依赖任何面板，但要抢在
+            // 三块上排面板之前进层级 —— 后建的会压在先建的上面。
+            // AI 模块暂时关闭（Main.AiModuleEnabled = false）：整列不建，
+            // 布局那边也不用给它留位置。
+            aiPaneToolkit = null;
+            if (Main.AiModuleEnabled)
+            {
+                aiPaneToolkit = new UiToolkitAiPane();
+                if (!aiPaneToolkit.Build(this))
+                {
+                    aiPaneToolkit = null;
+                }
+            }
+            sidebarToolkit = new UiToolkitSidebar();
+            if (!sidebarToolkit.Build(this))
+            {
+                sidebarToolkit = null;
+            }
+
             BuildBrowser(designRoot);
             BuildPreview(designRoot);
             BuildInspector(designRoot);
@@ -2143,11 +2446,11 @@ namespace ADOFAIEditorStudio
             menuBarRoot = CreateImage("MenuBar", parent, 0f, y, DesignWidth, MenuBarHeight, MenuStripFill);
             menuBarRoot.raycastTarget = true;
 
-            // **菜单条下面不再画分隔线。**
-            //
-            // 那条线是 1px 的 Image（`MenuRule`），不是块 —— 用户看到的就是它。
-            // 现在整块工作台只有一层底色、没有模块边界，这条线反而成了唯一的
-            // 一条"多余横线"，去掉。
+            // 菜单栏下沿一条 1px 横线，把顶栏与下面的工作区分开。
+            // 色值取 macOS 三层灰里最浅的 #3D3D3E，一像素、不参与布局、
+            // 也不吃点击（CreateImage 默认 raycastTarget=false）。
+            CreateImage("MenuRule", parent, 0f, y + MenuBarHeight, DesignWidth, 1f,
+                UiPrimitives.Hex("3D3D3E"));
 
             float x = 18f;
             x = AddMenuButton(parent, "文件", x, y, FileMenuEntries());
@@ -2574,7 +2877,8 @@ namespace ADOFAIEditorStudio
             versionButton.targetGraphic = versionHit;
             versionButton.transition = Selectable.Transition.None;
             versionButton.onClick.AddListener(delegate { ShowVersionWindow(); });
-            CreateText("Subtitle", header.rectTransform, 390f + BrandMarkShift, 13f, 220f, 28f, "剪辑器工作台", 13f, TextMuted, TextAlignmentOptions.MidlineLeft, false);
+            // 「剪辑器工作台」副标题已删（用户 2026-11-19 要求）：顶栏窄，
+            // 品牌字 + 版本号之后那行副标题只是重复一遍同一件事。
 
             // 状态读数**不在顶栏画了**。
             //
@@ -2587,6 +2891,10 @@ namespace ADOFAIEditorStudio
                 string.Empty, 13f, Accent, TextAlignmentOptions.MidlineLeft, false);
             statusLabel.color = Accent;
             statusLabel.gameObject.SetActive(false);
+
+            // 剪贴板提示加在 **UI Toolkit 的顶栏**里（`UiToolkitHeader`），
+            // 不是这里 —— 顶栏实际是 UITK 那块，它整条带子盖在 uGUI 之上，
+            // 加在 uGUI 层的字从来看不见。
 
             // 提示改成"点左下角按钮" —— 快捷键已经取消（见 AesOpenButton）。
             CreateText("Shortcut", header.rectTransform, DesignWidth - 230f, 13f, 206f, 28f,
@@ -2769,6 +3077,8 @@ namespace ADOFAIEditorStudio
         }
 
         private UiPreviewChrome.Parts previewChrome;
+        /// <summary>预览页眉的 UI Toolkit 版。null = 退回 uGUI 版了。</summary>
+        private UiToolkitPreviewChrome previewChromeToolkit;
 
         private Button modeSwitchButton;
         private TextMeshProUGUI modeSwitchLabel;
@@ -2806,12 +3116,26 @@ namespace ADOFAIEditorStudio
         /// 点某一档 = 立刻切换并关窗（用户 2026-11-07 定的交互）。
         /// 当前那一档也照常可点 —— 点了就是"保持不变"，关窗即可。
         /// </summary>
-        private void OpenModeSwitchWindow()
+        private void OpenModeSwitchWindowCore()
         {
             if (!built || designRoot == null)
             {
                 return;
             }
+            // ── UI Toolkit 版先接管 ────────────────────────────
+            //
+            // 和另外几扇窗同一套并存策略：它建不出来才落到下面的 uGUI 版。
+            if (modeSwitchToolkit == null)
+            {
+                modeSwitchToolkit = new UiToolkitDialogs.ModeSwitchWindow();
+            }
+            modeSwitchToolkit.SetChooseCallback(ApplyModeFromWindow);
+            modeSwitchToolkit.Show(IsEditMode, null);
+            return;
+
+            // 下面整段是 uGUI 版，暂时不可达 —— 留着是为了 UITK 万一整个起不来时
+            // 还能把上面那三行删掉退回旧版。
+#pragma warning disable 0162
             CloseModeSwitchWindow();
 
             const float widthRatio = 0.7f;
@@ -2864,6 +3188,7 @@ namespace ADOFAIEditorStudio
                 edit, delegate { ApplyModeFromWindow(true); });
 
             layer.SetAsLastSibling();
+#pragma warning restore 0162
         }
 
         /// <summary>弹窗里的一档。当前选中的那档描边高亮。</summary>
@@ -2915,6 +3240,10 @@ namespace ADOFAIEditorStudio
 
         private void CloseModeSwitchWindow()
         {
+            if (modeSwitchToolkit != null)
+            {
+                modeSwitchToolkit.Close();
+            }
             if (modeSwitchLayer == null)
             {
                 return;
@@ -3090,14 +3419,6 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>
-        /// 「?」那颗按钮的说明正文。
-        ///
-        /// 快捷键这一节是**照代码核过**的，不是凭印象写的：
-        /// 绑定在 `EditorPlaybackBridge.HandleEditorShortcuts` 和
-        /// `EditorTimelineView.HandleKeyboardShortcuts` 两处。
-        /// 改了那边记得回来改这里。
-        /// </summary>
-        /// <summary>
         /// 当前版本号。**必须和 Info.json 里的 Version 一致** ——
         /// 那个是 UMM 读的、也是版本闸门比对用的，这里是给人看的。
         /// 发版时两处一起改。
@@ -3135,55 +3456,77 @@ namespace ADOFAIEditorStudio
         /// 换行符用转义写在这个文件里出过事（落进去成了真换行，把字符串
         /// 字面量截断）。这样写也不怕以后谁来编辑器里改文案。
         /// </summary>
+        /// <summary>
+        /// 「版本更新」那扇窗的正文 **（Markdown 风格）**。
+        ///
+        /// 排版手法和 <see cref="HelpText"/> 完全一样（那边写了一整套说明）：
+        /// 标题靠「大一号加粗 + 行首 # 前缀」，分隔靠一行 ──── ，
+        /// 表格靠等宽对齐 + <nobr> 防折行。
+        ///
+        /// **内容取自仓库里的 `更新日志-<版本>.md`**，不要在这里另写一份 ——
+        /// 那边是给用户看的完整版，这里是游戏内摘录。升版本时两处一起改，
+        /// 只改一边就会出现「窗口里还是上一版的更新」。
+        ///
+        /// 一行一条、用 Environment.NewLine 拼，**不写反斜杠转义** ——
+        /// 换行符用转义写在这个文件里出过事（落进去成了真换行，把字面量截断）。
+        /// </summary>
         private static readonly string VersionNotes = string.Join(Environment.NewLine, new[]
         {
-            "<size=20><b>v" + ModVersion + " 更新内容</b></size>",
+            "<size=22><b>v" + ModVersion + " 更新日志</b></size>",
+            "<size=13><color=#8B98A8>画面修复 + 媒体页改进 + 剪贴板粘贴</color></size>",
             "",
-            "<b>0.39.5 修复</b>",
-            "<b>· 装饰物停在默认贴图上</b>：预览记录的「已应用图片」初值是谱面里写的文件名，于是每帧的「不一样才换图」永远不成立，换图一次都没跑过。现在从哨兵值起步。",
-            "<b>· 缺图 / 图还没加载</b>：以前两种情况走同一条路，一并清空贴图。现在先看磁盘 —— 文件真不存在才清，文件在但还没进图库就等下一帧。",
-            "<b>· 空装饰物显示成占位方块</b>：原生进播放时才隐藏那个占位图，预览不走那条路。现在预览期间主动隐藏，退出时还原。",
-            "<b>· 装饰物没有尾焰</b>：原生在编辑器里会主动隐藏尾焰，预览需要它出现。现在预览期间打开。",
-            "<b>· LastPosition 被当成放置方式</b>：它只是「这次位移相对当前落点」，不是 placement 的取值。以前当放置方式处理，相对定位的装饰物位置会算错。",
-            "<b>· 钉在屏幕上的装饰物位置抖动</b>：位置恒定的（Camera / CameraAspect 相对）走 SetTrans，有位置动画的才走 SetPosition。",
+            "<b># 本次改了什么</b>",
             "",
-            "<b>0.39.3 修复</b>",
-            "<b>· 数字参数清空后变回 0</b>：把数字框清空提交，值会回落成 0，没法表示「这一项没设过」。现在单值 Float、Vector2 的 X/Y、FloatPair、Vector2Range 清空都写 NaN，框里保持空着；Int 没有 NaN，清空就恢复原值不写数据。",
-            "<b>· 重复清空多记一步撤销</b>：NaN 与 NaN 现在算相等，对已经空着的框再清空不会当成改过。",
+            "<b>## 修掉的（都是追到根因的）</b>",
+            "<nobr>· <color=#8B98A8>点一下事件块，所有装饰物集体消失</color> —— 已修，不用再删块恢复。</nobr>",
+            "<nobr>· <color=#8B98A8>粘贴事件时播放头跳一下再回来</color> —— 已修。</nobr>",
+            "<nobr>· <color=#8B98A8>粘贴事件时轨道颜色掉回原版色</color> —— 已修。</nobr>",
+            "<nobr>· <color=#8B98A8>复制事件再粘贴会连图一起粘出来</color> —— 已修（新的压旧的）。</nobr>",
+            "<nobr>· <color=#8B98A8>媒体拖进预览后拖出画面就调不了</color> —— 已修，拖出画面仍能调位置。</nobr>",
+            "<nobr>· <color=#8B98A8>遮罩整段不动、对象轨道拖动看不见</color> —— 已修。</nobr>",
+            "<nobr>· <color=#8B98A8>高级滤镜水平宽比不生效、球在虚空里飘、运镜突然跳角度</color> —— 已修。</nobr>",
+            "<nobr>· <color=#8B98A8>粒子不喷 / 播一会儿重置 / 拖动时冻住</color> —— 已修。</nobr>",
             "",
-            "<b>0.39.2 修复</b>",
-            "<b>· 事件块边缘光标指错方向</b>：拖事件块左右边缘改宽度时，指针显示成了上下箭头。现在分成两枚独立指针 —— 块边缘是左右箭头，时间轴顶边拖高度才是上下箭头。",
+            "<b>## 媒体页</b>",
+            "悬停：缩略图压暗、出现「拖到预览画面」图标、鼠标变抓手、光标旁跟一句提示。",
+            "拖动时那张图跟着指针走，进画面就换成真的装饰物。",
+            "排序：按时间 / 按名称 + 反序按钮（亮的箭头就是当前方向）。",
+            "每张图右上角一颗收藏星标，收藏过的自动置顶（靠上靠左）。",
+            "每格一条 1px 描边，一行几个一眼看得出来。",
             "",
-            "<b>0.39.1 修复</b>",
-            "<b>· 自动更新装上却还是旧版</b>：0.39.0 的安装包里带的版本号仍是 0.38.0，装完 UMM 里显示的还是旧版本，更新还会卡在「需手动重装」。这一版已重新打过包。",
+            "<b>## 剪贴板</b>",
+            "剪贴板里有图片时，状态栏常驻一行「剪贴板：… · Ctrl+V 可粘贴」。",
+            "按 Ctrl+V：<color=#7CC4FF>指针在时间轴</color> → 在播放头那一格建装饰物并自动绑图；",
+            "<color=#7CC4FF>指针在媒体页</color> → 只把图存进谱面目录。",
             "",
-            "<b>新增</b>",
-            "<b>· 主题系统</b>：设置 → 常规设置里多了一个「界面主题」下拉，可选「默认」（纯灰阶）和「烈炎」（橙红正文 + 红色标题 + 朱红 logo 渐变）。默认是灰阶那套，切换后整个工作台会重建一次。",
-            "<b>· 过渡动画</b>：左栏 8 个页改成传送带式，切换时整条横向滑动；设置窗口开合有淡入淡出；参数栏换事件时有一次淡入。",
-            "<b>· 删除粒子</b>：删事件块时按块的颜色炸出一簇粒子再消失。",
-            "<b>· 拖动拖尾</b>：拖动事件块时块跟手但带一点滞后，松手不会影响最终落点。",
-            "<b>· 滚动惯性</b>：滚轮改成速度叠加模型，连续滚会越滚越快，松手后自然衰减。Ctrl+滚轮缩放、Shift+滚轮横滚、Alt+滚轮调行高都是同一套。",
-            "<b>· 模式切换弹窗</b>：顶栏那颗模式按钮点开的是一个占屏 70% 的选择窗，里面列出「只读模式 / 编辑模式」并说明各自能做什么，点哪一档就切到哪一档。",
-            "<b>· 时间轴高度可拖</b>：顶边整条都是热区，鼠标移上去会变成上下双向箭头，顶上有一条淡灰细线标出位置。",
+            "<color=#4A525F>────────────────────────────────────────────────────────</color>",
             "",
-            "<b>修复</b>",
-            "<b>· 遮罩装饰物该消失却显示</b>：一件装饰物如果作者初始写成「不是遮罩」、后来某条移动事件才改成遮罩，原来它永远不会被当成遮罩处理 —— 被它裁的装饰物就整片显示出来。现在会正确识别。",
-            "<b>· 切主题后预览卡住</b>：重建工作台时会顺手关掉预览求值会话，导致画面冻在最后一帧。已修。",
-            "<b>· 多选删除后撤回不全 / 位置乱飞</b>：行号恢复的顺序错了，撤回回来的块会领到别人的行号，真正的主人反被挤到最下面。已修。",
-            "<b>· 弹窗点穿到预览</b>：开着设置窗口等弹窗时点预览区域，会选中最底下的装饰物。六扇窗口都补上了拦截。",
-            "<b>· 入口按钮在主菜单也显示</b>：现在要求活动场景就是编辑器场景才会出现。",
-            "<b>· 框选锚点钉在屏幕上</b>：拉框时滚动时间轴，锚点不跟着内容走，永远选不到滚过去之后的块。已修。",
-            "<b>· 参数栏、图标颜色</b>：视图锁、点事件跟随、定位到播放头、车道筛选这几颗图标在「开启」时误用了正文色，看着像一直处于激活态。已改用强调色 / 次要色。",
+            "<b># 历史版本</b>",
             "",
-            "<b>调整</b>",
-            "<b>· 配色</b>：背景 #111111、面板 #151515，正文默认 #F48862（烈炎主题）或 #F2F2F2（默认主题）。",
-            "<b>· 面板标题</b>：统一成纯色 #FB1F07（烈炎主题）或近白（默认主题），时间轴标题也一并覆盖。",
-            "<b>· 铅笔画模块暂时隐藏</b>：入口按钮不显示，功能代码保留。",
+            "<b>## 0.41.0</b>",
+            "<nobr>· 设置页参数改完立刻回弹 —— 已修</nobr>",
+            "<nobr>· 装饰物遮罩挖空处整片显示 —— 已修</nobr>",
+            "<nobr>· 预览一打开就冒粒子 —— 与原生对齐</nobr>",
+            "<nobr>· 镜头递推错位（长谱面上移后不归位）—— 已修</nobr>",
+            "<nobr>· 轨道预览：大谱面上由 2.3ms 降至 0.4ms</nobr>",
             "",
-            "<b>另外</b>",
-            "<b>· 独立测试工程</b>：工程文件读写加了一套自动检查，改坏保存逻辑会被当场发现。",
+            "<b>## 0.40.0</b>",
+            "<nobr>· 时间轴轨道重构、多选与批量编辑</nobr>",
+            "<nobr>· 工程文件（.aesprj）读写与自动校验</nobr>",
+            "",
+            "<b>## 0.39.x</b>",
+            "<nobr>· 主题系统：默认（灰阶）/ 烈炎</nobr>",
+            "<nobr>· 左栏传送带式切换、设置窗口淡入淡出</nobr>",
+            "<nobr>· 删除粒子、拖动拖尾、滚动惯性</nobr>",
+            "<nobr>· 模式切换弹窗、时间轴高度可拖</nobr>",
+            "",
+            "<color=#4A525F>────────────────────────────────────────────────────────</color>",
+            "",
+            "<b># 已知问题</b>",
+            "<nobr>· <color=#8B98A8>固定播放头模式下无法点击上方标尺</color>，请用 Shift + 滚轮，</nobr>",
+            "<nobr>  或切到自由播放头模式。</nobr>",
+            "",
         });
-
         /// <summary>群号。ImGui 那扇说明窗口的标题也要用，所以是 internal。</summary>
         internal const string QqGroupNumber = "1105868183";
 
@@ -3231,76 +3574,147 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>
-        /// 「?」那颗按钮的说明正文。
+        /// 「?」那颗按钮的说明正文 **（Markdown 风格）**。
         ///
-        /// 一行一条、用 <see cref="Environment.NewLine"/> 拼起来，**不写反斜杠
-        /// 转义** —— 换行符用转义写在这个文件里出过事（落进去成了真换行，
-        /// 把字符串字面量截断）。这样写也不怕以后谁来编辑器里改文案。
+        /// ## 为什么长这样
         ///
-        /// 快捷键这一节是**照代码核过**的，不是凭印象写的：绑定在
-        /// `EditorPlaybackBridge.HandleEditorShortcuts` 和
-        /// `EditorTimelineView.HandleKeyboardShortcuts` 两处。
-        /// 改了那边记得回来改这里。
+        /// UI Toolkit 的富文本**没有表格标签**。反编译 `RichTextTagParser` 确认
+        /// 这一版支持的只有：`b` `i` `u` `s` `color` `size` `align` `indent`
+        /// `line-height` `margin` `mark` `br` `space` `cspace` `nobr` `style`
+        /// `link` `gradient` `font` `font-weight` —— 没有 h1/h2/ul/table。
+        ///
+        /// 所以「Markdown 的样子」是这么凑出来的：
+        ///
+        ///   · **标题** → 大一号加粗 + 行首 `# ` 前缀，读起来就是 Markdown
+        ///   · **分隔线** → 一行 `────` 配弱色，视觉上等价于 `---`
+        ///   · **表格** → 等宽对齐：列宽写死、空格补齐，整行套 `<nobr>`
+        ///     免得自动折行把列错开
+        ///   · **行内代码** → `<color=#7CC4FF>` 上色（UITK 这版没有等宽字体，用颜色代指）
+        ///   · **次级文字** → `<color=#8B98A8>`，对应 Markdown 里的斜体/注释感
+        ///
+        /// ## 三条硬规矩
+        ///
+        /// 1. **一行一条、用 Environment.NewLine 拼**，不写反斜杠转义 ——
+        ///    换行符用转义写在这个文件里出过事（落进去成了真换行，把字符串
+        ///    字面量截断）。
+        /// 2. **快捷键一律照代码写。** 绑定在
+        ///    `EditorPlaybackBridge.HandleEditorShortcuts` 和
+        ///    `EditorTimelineView.HandleKeyboardShortcuts` 两处，改那边记得回来改这里。
+        /// 3. **等宽表格靠空格对齐**：中文算 2 格、西文算 1 格，手工数过。
+        ///    改文案时照着旁边的竖线对齐，差半格就歪。
+        ///
+        /// ## 2026-11-19 核出来的三条错文案（已改）
+        ///
+        ///   · `F8 打开工作台` —— **F8 早就不在了**（全项目 grep 0 处）。
+        ///     入口是左下角那颗圆形按钮，见 `AesOpenButton`。
+        ///   · `Delete / Backspace 删除选中` —— 只有 Delete 删块。
+        ///     退格删块曾经把打字时的退格误伤成删块，已经去掉了（桥接里写着）。
+        ///   · `Esc 游玩中退出游玩` —— 没这回事，Esc 只走工作台自己的分层退出链。
+        ///
+        /// 另外补上了漏掉的一组：Ctrl+J（点轨道定位）、Ctrl+←/→（按格移动）、
+        /// Ctrl+= / - / 0（时间轴缩放）、Alt+= / -（行高）。
         /// </summary>
-        private static readonly string HelpText = string.Join(Environment.NewLine, new[]
+        internal static readonly string HelpText = string.Join(Environment.NewLine, new[]
         {
             "<size=22><b>ADOFAI Editor Studio</b></size>",
-            "<size=14><color=#9aa4b2>给《A Dance of Fire and Ice》编辑器加的一套工作台</color></size>",
+            "<size=13><color=#8B98A8>《A Dance of Fire and Ice》编辑器工作台</color></size>",
             "",
-            "<size=17><b>这个 MOD 是什么</b></size>",
-            "在原版编辑器旁边加一整套工作台：预览、时间线、参数编辑、媒体库、设置页。",
-            "预览由它自己的求值器驱动，所以拖时间轴时画面即时跟着走，",
-            "不必真的按播放 —— 这是它和「开原版播放再看」最大的区别。",
+            "<b># 简介</b>",
+            "在原版编辑器之外挂一整套工作台：独立预览、事件时间轴、全量参数编辑、媒体库与原生",
+            "设置页。预览由工作台自己的求值器驱动 —— 拖动时间轴时画面即时跟随，不依赖原版的",
+            "播放 / 暂停状态。",
             "",
-            "<size=17><b>新功能</b></size>",
-            "<b>· 独立预览</b>：拖动即出画面，不受原版播放 / 暂停状态影响。",
-            "<b>· 时间线</b>：事件按类型分节。拖块改时间与时长；拖动中块跟着光标",
-            "   走，松手回到该在的行；默认吸附到格（按住 Alt 临时关掉）。",
-            "<b>· 选择</b>：Ctrl+左键点选加选、从空白处拖动框选；点空白处取消全部。",
-            "   选中的一批可以一起拖（整组按同一个位移走，各自的偏移不丢）。",
-            "<b>· 参数栏</b>：原生全部事件参数，含缓动曲线；标签按原生那套三段式",
-            "   本地化，和游戏里一致。",
-            "<b>· 调色盘</b>：饱和/明度方块 + 色相条 + 透明度条 + HEX + RGBA。",
-            "   拖动跟手，松手才写进谱面。",
-            "<b>· 批量改参</b>：多选后只列公共属性，改一次落到整批，只记一步撤销。",
-            "<b>· 装饰物</b>：左栏列表管理；媒体库里的图片直接拖进画面即成装饰物。",
-            "<b>· 设置页</b>：歌曲 / 关卡 / 轨道 / 背景 / 摄像头 / 杂项，在工作台里直接改。",
-            "<b>· 撤销重做</b>：工作台有自己的历史 —— 拖进来的装饰物、批量改动、",
-            "   拖块改的时间，都能一次撤回。",
-            "<b>· Ctrl+S 保存</b>：走原生 SaveLevel，存出来和原版逐字节一样；排版一起存进 .aesprj。",
-            "<b>· 入口按钮</b>：编辑器左下角那颗圆形按钮（或 F8）打开工作台。",
-            "<b>· 固定 / 自由排版</b>：设置窗口 → 常规设置，或 Ctrl+L。固定按事件类型自动分层，自由由你拖。",
+            "<color=#4A525F>────────────────────────────────────────────────────────</color>",
             "",
-            "<size=17><b>快捷键</b></size>",
-            "<b>F8</b>                工作台开 / 关",
-            "<b>Esc</b>               关闭工作台（游玩中则是退出游玩）",
-            "<b>Space</b>             播放 / 暂停",
-            "<b>Ctrl+Z</b>            撤销",
-            "<b>Ctrl+Y</b>            重做（Ctrl+Shift+Z 同）",
-            "<b>Ctrl+S</b>            保存（谱面 + 排版）",
-            "<b>Ctrl+Alt+S</b>        只保存排版（.aesprj）",
-            "<b>Ctrl+K</b>            定位到播放头（横向滚过去）",
-            "<b>Ctrl+L</b>            固定排版 / 自由排版",
-            "<b>Ctrl+C / X / V</b>    复制 / 剪切 / 粘贴选中的事件",
-            "<b>Delete / Backspace</b>  删除选中",
-            "<b>Shift+C</b>           清除全部选中",
-            "<b>Ctrl+左键</b>         点选加选；从空白处拖动则框选",
-            "<b>点空白处</b>          清除全部选中",
+            "<b># 功能</b>",
             "",
-            "<size=16><b>时间轴</b></size>",
-            "<b>滚轮</b>              上下滚；没有纵向可滚时左右滚",
-            "<b>Shift+滚轮</b>        左右滚",
-            "<b>中键拖动</b>          平移",
-            "<b>Ctrl+滚轮</b>         缩放（Ctrl+= / Ctrl+- 同，Ctrl+0 复位）",
-            "<b>Alt+滚轮</b>          行高（Alt+= / Alt+- 同）",
-            "<b>点标尺 / 播放头</b>   拖动定位",
+            "<b>## 预览</b>",
+            "独立求值器驱动，拖动即出画面。装饰物图片、粒子、摄像头事件都在预览里生效。",
             "",
-            "<size=16><b>调色盘</b></size>",
-            "拖方块 / 色相条 / 透明度条选色，松手才写进谱面；",
-            "HEX 和 R G B A 也可以直接输入。",
+            "<b>## 时间轴</b>",
+            "事件按类型分节。拖动块改时间与时长，拖动中块跟手、松手回落该在的行；",
+            "默认吸附到格，按住 <color=#7CC4FF>Alt</color> 临时关闭吸附。",
+            "",
+            "<b>## 选择</b>",
+            "<color=#7CC4FF>Ctrl</color> + 左键加选，空白处拖动框选，点空白处取消全部。",
+            "选中的一批可整组拖动，各自的偏移不丢。",
+            "",
+            "<b>## 参数栏</b>",
+            "原生全部事件参数，含缓速曲线缩略图；标签沿用原生的三段式本地化，与游戏内一致。",
+            "数字框清空即回落到该属性默认值 —— 与原版 <color=#7CC4FF>PropertyControl_Text</color> 的",
+            "行为一致，不留空值。",
+            "",
+            "<b>## 批量改参</b>",
+            "多选后只列公共属性，改一次落到整批，只记一步撤销。",
+            "",
+            "<b>## 调色盘</b>",
+            "饱和 / 明度方块、色相条、透明度条、HEX 与 RGBA 四通道。拖动仅预览，",
+            "松手才写入谱面；灰阶区保留原色相，不会跳色。",
+            "",
+            "<b>## 装饰物与媒体</b>",
+            "左栏列表统一管理；媒体库中的图片可直接拖入画面成为装饰物。",
+            "",
+            "<b>## 工程与撤销</b>",
+            "工作台维护独立的历史栈：拖入的装饰物、批量改动、拖动改的时间都能一次撤回。",
+            "保存走原生 <color=#7CC4FF>SaveLevel</color>，产物与原版逐字节一致；排版另存为",
+            "<color=#7CC4FF>.aesprj</color>。",
+            "",
+            "<b>## 排版模式</b>",
+            "固定排版按事件类型自动分层，自由排版由你拖。切换：",
+            "<color=#7CC4FF>Ctrl + L</color> 或 设置窗口 → 常规设置。",
+            "",
+            "<color=#4A525F>────────────────────────────────────────────────────────</color>",
+            "",
+            "<b># 快捷键</b>",
+            "",
+            "<b>## 通用</b>",
+            "<nobr><color=#8B98A8>按键                 说明</color></nobr>",
+            "<nobr><color=#39404B>────────────────────  ──────────────────────────────</color></nobr>",
+            "<nobr><color=#7CC4FF>Space</color>                播放 / 暂停</nobr>",
+            "<nobr><color=#7CC4FF>Esc</color>                  逐层退出：弹窗 → 设置 → 工作台</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + Z</color>             撤销</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + Y</color>             重做（Ctrl + Shift + Z 亦可）</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + S</color>             保存谱面 + 排版</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + Alt + S</color>       仅保存排版（.aesprj）</nobr>",
+            "",
+            "<b>## 选与编辑</b>",
+            "<nobr><color=#8B98A8>按键                 说明</color></nobr>",
+            "<nobr><color=#39404B>────────────────────  ──────────────────────────────</color></nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + C</color>             复制选中事件</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + X</color>             剪切选中事件</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + V</color>             粘贴</nobr>",
+            "<nobr><color=#7CC4FF>Delete</color>               删除选中事件（退格不删块）</nobr>",
+            "<nobr><color=#7CC4FF>Shift + C</color>            清除全部选中</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + ← / →</color>         选中事件按格左移 / 右移</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + 左键</color>          点选加选</nobr>",
+            "<nobr><color=#7CC4FF>空白处拖动</color>           框选</nobr>",
+            "",
+            "<b>## 时间轴</b>",
+            "<nobr><color=#8B98A8>按键                 说明</color></nobr>",
+            "<nobr><color=#39404B>────────────────────  ──────────────────────────────</color></nobr>",
+            "<nobr><color=#7CC4FF>滚轮</color>                 上下滚动；无纵向可滚时左右滚</nobr>",
+            "<nobr><color=#7CC4FF>Shift + 滚轮</color>         左右滚动</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + 滚轮</color>          缩放（Ctrl + = / - 亦可，Ctrl + 0 复位）</nobr>",
+            "<nobr><color=#7CC4FF>Alt + 滚轮</color>           调整行高（Alt + = / - 亦可）</nobr>",
+            "<nobr><color=#7CC4FF>中键拖动</color>            平移画布</nobr>",
+            "<nobr><color=#7CC4FF>拖动标尺 / 播放头</color>    定位</nobr>",
+            "",
+            "<b>## 工作台</b>",
+            "<nobr><color=#8B98A8>按键                 说明</color></nobr>",
+            "<nobr><color=#39404B>────────────────────  ──────────────────────────────</color></nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + J</color>             切换「点轨道定位」</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + K</color>             定位到播放头</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + L</color>             固定排版 / 自由排版</nobr>",
+            "",
+            "<color=#8B98A8>工作台的入口是编辑器左下角那颗圆形按钮。原先的 F8 已废弃 —— 部分键盘的",
+            "F 键默认走媒体键，按键根本进不了 Unity。</color>",
+            "",
+            "<color=#4A525F>────────────────────────────────────────────────────────</color>",
+            "",
+            "<b># 关于联机</b>",
+            "<color=#8B98A8>联机做谱的协议与面板已就位，入口暂未开放。</color>",
             "",
         });
-        /// <summary>
         /// 建一层可选界面，自己兜住异常。
         ///
         /// 工作台的每一层（联机面板、说明窗口……）都是附加的：少一层只是少个
@@ -3322,14 +3736,32 @@ namespace ADOFAIEditorStudio
 
         private void BuildHelpPanel(RectTransform parent)
         {
+            // **先试 UI Toolkit 版**，建不出来才建 uGUI 版（旧代码一行没动）。
+            helpWindowToolkit = new UiToolkitDialogs.TextWindow();
+            if (helpWindowToolkit.Build("Help",
+                "加入 Q 交流群 " + QqGroupNumber, HelpText, OpenQqGroup, null, null, null,
+                1180f, 860f))
+            {
+                return;
+            }
+            helpWindowToolkit = null;
             helpWindow = BuildTextWindow(parent, "Help",
                 "加入 Q 交流群 " + QqGroupNumber, HelpText, OpenQqGroup, null, null);
         }
 
         private void BuildVersionWindow(RectTransform parent)
         {
+            versionWindowToolkit = new UiToolkitDialogs.TextWindow();
+            if (versionWindowToolkit.Build("VersionNotes",
+                "v" + ModVersion + " 更新内容", VersionNotes ?? string.Empty, null,
+                "点这里进 Q 群交流：" + QqGroupNumber, OpenQqGroup, MarkVersionNotesSeen,
+                1180f, 860f))
+            {
+                return;
+            }
+            versionWindowToolkit = null;
             versionWindow = BuildTextWindow(parent, "VersionNotes",
-                "v" + ModVersion + " 更新内容", VersionNotes, null,
+                "v" + ModVersion + " 更新内容", VersionNotes ?? string.Empty, null,
                 "点这里进 Q 群交流：" + QqGroupNumber, OpenQqGroup);
         }
 
@@ -3352,6 +3784,17 @@ namespace ADOFAIEditorStudio
         /// 放在一起，免得"列表上有一项、右边却打开另一页"这种错位。
         /// </summary>
         private static readonly string[] SettingsPageTitles = { "常规设置", "偏好", "开发者" };
+
+        /// <summary>
+        /// 「滚轮灵敏度」的几档。显示名和值一一对应，改档时按下标写值。
+        ///
+        /// 给固定几档而不是任意输入：这是手感项，作者要的是「快一点 / 慢一点」。
+        /// 上下限和 `EditorSceneInteraction.ScrollNotches` 里的夹取一致。
+        /// </summary>
+        internal static readonly string[] DecorationSensitivityLabels =
+            { "0.5×", "0.75×", "1×", "1.5×", "2×", "3×" };
+        internal static readonly float[] DecorationSensitivityValues =
+            { 0.5f, 0.75f, 1f, 1.5f, 2f, 3f };
         private static readonly string[] SettingsPageHints =
         {
             // 常规页有自己的控件（时间轴排版），这一行留空，不再写占位说明。
@@ -3487,9 +3930,9 @@ namespace ADOFAIEditorStudio
         /// <summary>
         /// 「常规设置」页的正文。
         ///
-        /// 只留真正会天天改的那一项（时间轴排版）。探针和两个遮罩开关
-        /// 是排查时才用的，已经挪到「开发者」页 —— 放在这里会让常规设置
-        /// 读起来像一张调试面板。
+        /// 只留真正会天天改的那几项（时间轴排版、界面主题、滚轮灵敏度）。
+        /// 探针和两个遮罩开关是排查时才用的，已经挪到「开发者」页 ——
+        /// 放在这里会让常规设置读起来像一张调试面板。
         /// </summary>
         private void BuildSettingsGeneralPage(float width)
         {
@@ -3500,20 +3943,65 @@ namespace ADOFAIEditorStudio
                 delegate { return Main.Settings != null && Main.Settings.FixedTimelineLayout; },
                 ApplyLayoutMode);
 
-            // 主题：**下拉菜单**，不是开关 —— 以后加第三套主题时开关就装不下了。
-            AddSettingsDropdown(settingsGeneralPage, "界面主题", 44f,
-                new[] { UiTheme.Mono.DisplayName, UiTheme.Ember.DisplayName },
+            // 主题：**下拉菜单**，不是开关 —— 三套主题开关已经装不下了。
+            // 选项和当前值都从 `UiTheme.All` 取，加第四套时这里不用改。
+            string[] themeNames = new string[UiTheme.All.Length];
+            for (int i = 0; i < UiTheme.All.Length; i++)
+            {
+                themeNames[i] = UiTheme.All[i].DisplayName;
+            }
+            AddSettingsDropdown(settingsGeneralPage, "界面主题", 44f, themeNames,
                 delegate
                 {
-                    return UiTheme.Current != null
-                        && UiTheme.Current.Id == UiTheme.Ember.Id ? 1 : 0;
+                    for (int i = 0; i < UiTheme.All.Length; i++)
+                    {
+                        if (UiTheme.Current != null
+                            && UiTheme.Current.Id == UiTheme.All[i].Id)
+                        {
+                            return i;
+                        }
+                    }
+                    return 0;
                 },
-                delegate (int index) { ApplyUiTheme(index == 1); });
+                delegate (int index) { ApplyUiTheme(index); });
+
+            // 滚轮调装饰物的灵敏度。**用下拉给几档，不做滑动条** ——
+            // 这是个手感项，作者要的是「快一点 / 慢一点」，不是精确到小数；
+            // 而滑条要新写一套控件和拖拽逻辑，几档就够用。
+            AddSettingsDropdown(settingsGeneralPage, "滚轮灵敏度", 88f,
+                DecorationSensitivityLabels,
+                delegate
+                {
+                    float value = Main.Settings == null
+                        ? 1f : Main.Settings.DecorationScrollSensitivity;
+                    int best = 0;
+                    for (int i = 1; i < DecorationSensitivityValues.Length; i++)
+                    {
+                        if (Mathf.Abs(DecorationSensitivityValues[i] - value)
+                            < Mathf.Abs(DecorationSensitivityValues[best] - value))
+                        {
+                            best = i;
+                        }
+                    }
+                    return best;
+                },
+                delegate (int index)
+                {
+                    if (Main.Settings == null)
+                    {
+                        return;
+                    }
+                    Main.Settings.DecorationScrollSensitivity =
+                        DecorationSensitivityValues[Mathf.Clamp(index, 0,
+                            DecorationSensitivityValues.Length - 1)];
+                    Main.SaveSettings();
+                });
 
             TextMeshProUGUI hint = CreateText("LayoutHint", settingsGeneralPage,
-                0f, 90f, width - 8f, 96f,
+                0f, 134f, width - 8f, 110f,
                 "固定：按事件类型自动分层，自由：行号完全由你拖。\n"
                 + "主题：烈炎会把正文、面板标题和顶栏 logo 换成橙红；默认是纯灰阶。\n"
+                + "滚轮灵敏度：拖动装饰物时滚轮每一格的步子，1× 是原手感。\n"
                 + "排查用的开关（装饰物探针 / 简化遮罩 / 旧版遮罩）在「开发者」页。",
                 UiType.Body, TextMuted, TextAlignmentOptions.TopLeft, false);
             hint.overflowMode = TextOverflowModes.Overflow;
@@ -3614,9 +4102,27 @@ namespace ADOFAIEditorStudio
                     Main.SaveSettings();
                 });
 
+            // 诊断总闸：上面那些探针的**共同的输出开关**。
+            //
+            // 之前它只存在于一个没有入口的旧菜单项里（`SettingsMenuEntries`），
+            // 想开只能手改 `Settings.xml`。排查时让人先去改文件是不合理的，
+            // 这里给它一个正常入口。
+            AddSettingsSwitch(settingsDeveloperPage, "诊断总闸", 238f, "开", "关",
+                delegate { return Main.Settings != null && Main.Settings.VerboseDiagnostics; },
+                delegate (bool on)
+                {
+                    if (Main.Settings == null)
+                    {
+                        return;
+                    }
+                    Main.Settings.VerboseDiagnostics = on;
+                    Main.SaveSettings();
+                });
+
             TextMeshProUGUI hint = CreateText("DeveloperHint", settingsDeveloperPage,
-                0f, 242f, width - 8f, 140f,
+                0f, 276f, width - 8f, 160f,
                 DeveloperSectionNote + "\n"
+                + "诊断总闸：上面那些探针写日志的共同开关（默认关）。\n"
                 + "探针：把「该显示却没画出来」的装饰物写进日志（默认关）。\n"
                 + "轨道探针：每 0.5 秒记录一遍轨道格的渲染器与屏幕坐标，用来查「轨道不见了」。\n"
                 + "轨道覆盖探针：播放头每进一格，列出覆盖它的 MoveTrack 事件（范围/不透明度/缓动）。\n"
@@ -3891,6 +4397,60 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>设置窗口里点「固定 / 自由」。</summary>
+        // ── 给 UI Toolkit 版设置窗口调的几个入口 ─────────────────────
+        //
+        // 那两个窗口写了两份 UI，但**写回逻辑只有一份** —— 都在下面这几个
+        // 私有方法和它们下游。重复实现一次「切主题要重建工作台」这种规则，
+        // 迟早两边不一样。
+
+        /// <summary>
+        /// 参数栏的矩形，给 UI Toolkit 版用。
+        ///
+        /// **和 uGUI 那版读同一组数**（`previewLayout.InspectorX` 等）。
+        /// 两边各算一遍迟早对不上 —— 拖时间轴、切分辨率都会各自漂。
+        /// </summary>
+        internal void GetInspectorPaneRect(out float x, out float y,
+            out float width, out float height)
+        {
+            // **只给 `UiInspectorPane` 那一块，不含面板底色和「参数」标题行。**
+            // 那两样仍由 uGUI 画：它们和别的模块共用同一套边框/色带，
+            // 没必要为了换内容而重画外壳。
+            float paneTop = PanelHeadingRule + ModuleInset;
+            x = previewLayout.InspectorX + PanelInnerInset;
+            y = BlockRowTop + paneTop;
+            width = previewLayout.RightPanelWidth - PanelInnerInset * 2f;
+            height = previewLayout.RightPanelWidth > 0f
+                ? BlockRowBottom - BlockRowTop - paneTop - PanelInnerInset
+                : 400f;
+        }
+
+        internal void ApplyLayoutModeFromUiToolkit(bool fixedLayout)
+        {
+            ApplyLayoutMode(fixedLayout);
+        }
+
+        internal void ApplyUiThemeFromUiToolkit(int index)
+        {
+            ApplyUiTheme(index);
+        }
+
+        /// <summary>
+        /// 开关 uGUI 的射线。
+        ///
+        /// **UI Toolkit 和 uGUI 是两条独立的输入链**：UI Toolkit 的浮层就算
+        /// 铺满整屏，uGUI 的 `GraphicRaycaster` 也照样会把点击派给下面的按钮。
+        /// 所以 UI Toolkit 浮层开着时必须显式关掉它。
+        /// </summary>
+        internal void SetNativeRaycastEnabled(bool enabled)
+        {
+            GraphicRaycaster raycaster = uiRoot == null
+                ? null : uiRoot.GetComponent<GraphicRaycaster>();
+            if (raycaster != null)
+            {
+                raycaster.enabled = enabled;
+            }
+        }
+
         private void ApplyLayoutMode(bool fixedLayout)
         {
             if (TimelineView != null)
@@ -3910,20 +4470,24 @@ namespace ADOFAIEditorStudio
         /// 重建会丢掉一些瞬时状态（选中、滚动位置、打开的子窗口），所以只在
         /// 用户主动切换时做 —— 这也是它没做成"每帧检查"的原因。
         /// </summary>
-        private void ApplyUiTheme(bool ember)
+        private void ApplyUiTheme(int index)
         {
             if (Main.Settings == null)
             {
                 return;
             }
-            string id = ember ? UiTheme.Ember.Id : UiTheme.Mono.Id;
-            if (string.Equals(Main.Settings.UiThemeId, id, System.StringComparison.Ordinal))
+            if (index < 0 || index >= UiTheme.All.Length)
+            {
+                index = 0;
+            }
+            UiTheme theme = UiTheme.All[index];
+            if (string.Equals(Main.Settings.UiThemeId, theme.Id, System.StringComparison.Ordinal))
             {
                 return;
             }
-            Main.Settings.UiThemeId = id;
+            Main.Settings.UiThemeId = theme.Id;
             Main.SaveSettings();
-            UiTheme.Select(ember ? UiTheme.Ember : UiTheme.Mono);
+            UiTheme.Select(theme);
             // 工作台没建起来时不用重建 —— 下次建的时候自然会读到新主题。
             if (built)
             {
@@ -4084,8 +4648,14 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>顶栏「设置」点一下就走这里 —— 不展开下拉，直接开窗。</summary>
-        private void OpenSettingsWindow()
+        internal void OpenSettingsWindow()
         {
+            // **UI Toolkit 版的设置窗口先接管。** 两套窗口并存一段时间，
+            // 便于对比 —— 旧的 `uGUI` 实现整块留着，随时能退回。
+            if (UiToolkitSettingsWindow.TryOpen(this))
+            {
+                return;
+            }
             if (settingsWindowLayer == null)
             {
                 return;
@@ -4196,6 +4766,15 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private void BuildProjectCreateWindow(RectTransform parent)
         {
+            // **先试 UI Toolkit 版**，建不出来才建 uGUI 版（旧代码一行没动）。
+            projectCreateToolkit = new UiToolkitDialogs.ProjectCreateWindow();
+            if (projectCreateToolkit.Build(null, null))
+            {
+                // 答复由弹窗自己回调 `UpdateProjectCreate`，这里不用再挂什么；
+                // 取消 = 退回只读那一步（`CancelProjectCreate`），也要通知一次。
+                return;
+            }
+            projectCreateToolkit = null;
             const float cardWidth = 620f;
             const float cardHeight = 300f;
             RectTransform card;
@@ -4263,6 +4842,12 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private void BuildConfirmSaveWindow(RectTransform parent)
         {
+            confirmSaveToolkit = new UiToolkitDialogs.ConfirmSaveWindow();
+            if (confirmSaveToolkit.Build(null))
+            {
+                return;
+            }
+            confirmSaveToolkit = null;
             const float cardWidth = 640f;
             const float cardHeight = 260f;
             RectTransform card;
@@ -4295,6 +4880,15 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private void OpenProjectCreate(string defaultName, string path)
         {
+            // ── UI Toolkit 版先接管 ────────────────────────────
+            //
+            // 它的答复走回调（`TakeProjectCreateResult` 那条路只有 uGUI 版在用），
+            // 所以这里把「建 / 不建」两件事直接接到同一个落点上。
+            if (projectCreateToolkit != null)
+            {
+                projectCreateToolkit.Show(defaultName, path);
+                return;
+            }
             if (projectCreateWindow == null || projectCreateWindow.Layer == null)
             {
                 return;
@@ -4325,6 +4919,12 @@ namespace ADOFAIEditorStudio
         /// <summary>把这一屏当「取消」关掉 —— Esc、×、取消按钮都走这里。</summary>
         private void CancelProjectCreate()
         {
+            if (projectCreateToolkit != null)
+            {
+                // 弹窗自己会把 Cancelled 置真、并关掉自己。
+                projectCreateToolkit.Cancel();
+                return;
+            }
             if (projectCreateWindow == null || !projectCreateWindow.IsOpen)
             {
                 return;
@@ -4335,6 +4935,11 @@ namespace ADOFAIEditorStudio
 
         private void ConfirmProjectCreate()
         {
+            if (projectCreateToolkit != null)
+            {
+                projectCreateToolkit.Confirm();
+                return;
+            }
             if (projectCreateWindow == null || !projectCreateWindow.IsOpen)
             {
                 return;
@@ -4345,7 +4950,11 @@ namespace ADOFAIEditorStudio
 
         private bool ProjectCreateVisible
         {
-            get { return projectCreateWindow != null && projectCreateWindow.IsOpen; }
+            get
+            {
+                return (projectCreateToolkit != null && projectCreateToolkit.IsOpen)
+                    || (projectCreateWindow != null && projectCreateWindow.IsOpen);
+            }
         }
 
         /// <summary>
@@ -4354,6 +4963,18 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private bool TakeProjectCreateResult(out string name, out bool confirmed)
         {
+            if (projectCreateToolkit != null)
+            {
+                name = projectCreateToolkit.CurrentName;
+                confirmed = projectCreateToolkit.Confirmed;
+                if (!projectCreateToolkit.Confirmed && !projectCreateToolkit.Cancelled)
+                {
+                    return false;
+                }
+                projectCreateToolkit.Confirmed = false;
+                projectCreateToolkit.Cancelled = false;
+                return true;
+            }
             name = projectCreateWindow != null && projectCreateWindow.NameField != null
                 ? projectCreateWindow.NameField.text
                 : string.Empty;
@@ -4371,6 +4992,11 @@ namespace ADOFAIEditorStudio
         /// <summary>推开「布局还没存」。</summary>
         private void OpenConfirmSave()
         {
+            if (confirmSaveToolkit != null)
+            {
+                confirmSaveToolkit.Show();
+                return;
+            }
             if (confirmSaveWindow == null || confirmSaveWindow.Layer == null)
             {
                 return;
@@ -4386,11 +5012,20 @@ namespace ADOFAIEditorStudio
 
         private bool ConfirmSaveVisible
         {
-            get { return confirmSaveWindow != null && confirmSaveWindow.IsOpen; }
+            get
+            {
+                return (confirmSaveToolkit != null && confirmSaveToolkit.IsOpen)
+                    || (confirmSaveWindow != null && confirmSaveWindow.IsOpen);
+            }
         }
 
         private void AnswerConfirmSave(int answer)
         {
+            if (confirmSaveToolkit != null)
+            {
+                confirmSaveToolkit.AnswerWith(answer);
+                return;
+            }
             if (confirmSaveWindow == null || !confirmSaveWindow.IsOpen)
             {
                 return;
@@ -4402,6 +5037,16 @@ namespace ADOFAIEditorStudio
         /// <summary>取一次那扇窗的答复（取完就清）。返回 true 表示确实答了。</summary>
         private bool TakeConfirmSaveAnswer(out int answer)
         {
+            if (confirmSaveToolkit != null)
+            {
+                answer = confirmSaveToolkit.Answer;
+                if (answer == 0)
+                {
+                    return false;
+                }
+                confirmSaveToolkit.Answer = 0;
+                return true;
+            }
             answer = confirmSaveWindow != null ? confirmSaveWindow.Answer : 0;
             if (confirmSaveWindow == null || confirmSaveWindow.Answer == 0)
             {
@@ -4570,9 +5215,40 @@ namespace ADOFAIEditorStudio
             return window;
         }
 
-        /// <summary>「?」那颗按钮：开 / 关说明窗口。</summary>
-        private void ToggleHelpPanel()
+        // ── UI Toolkit 顶栏要用的几个入口 ────────────────────────────
+        //
+        // 顶栏搬到 UI Toolkit 之后，那几条点击回调落在另一个类里 ——
+        // 把那四个 private 方法各开一个 internal 门面，**不另写逻辑**。
+        // 写法照文件里已有的那些只读入口（PanelColorColor 那一批）。
+
+        /// <summary>顶栏那颗版本号点开更新内容。</summary>
+        internal void ShowVersionWindow()
         {
+            ShowVersionWindowCore();
+        }
+
+        /// <summary>顶栏那颗「?」点开说明窗口。</summary>
+        internal void ToggleHelpPanel()
+        {
+            ToggleHelpPanelCore();
+        }
+
+        /// <summary>顶栏正中那颗梯形点开模式选择窗。</summary>
+        internal void OpenModeSwitchWindow()
+        {
+            OpenModeSwitchWindowCore();
+        }
+
+        // ── 原来那几个 private 实现改个名，逻辑一行没动 ──────────────
+
+        /// <summary>「?」那颗按钮：开 / 关说明窗口。</summary>
+        private void ToggleHelpPanelCore()
+        {
+            if (helpWindowToolkit != null)
+            {
+                helpWindowToolkit.Toggle();
+                return;
+            }
             if (helpWindow != null)
             {
                 ToggleWindow(helpWindow);
@@ -4584,8 +5260,16 @@ namespace ADOFAIEditorStudio
         ///
         /// 关掉时由 <see cref="ShowWindow"/> 记「这个版本看过了」。
         /// </summary>
-        private void ShowVersionWindow()
+        private void ShowVersionWindowCore()
         {
+            if (versionWindowToolkit != null)
+            {
+                if (!versionWindowToolkit.IsOpen)
+                {
+                    versionWindowToolkit.Show();
+                }
+                return;
+            }
             if (versionWindow != null && !versionWindow.Layer.gameObject.activeSelf)
             {
                 ShowWindow(versionWindow, true);
@@ -4618,6 +5302,40 @@ namespace ADOFAIEditorStudio
             if (ReferenceEquals(window, versionWindow))
             {
                 MarkVersionNotesSeen();
+            }
+        }
+
+        /// <summary>
+        /// 现在有没有一扇文本窗开着。Esc 那一串分支要用 ——
+        /// 两份实现（uGUI / UI Toolkit）口径必须一致，所以单独开一个判断。
+        /// </summary>
+        private bool AnyTextWindowOpen
+        {
+            get
+            {
+                return (helpWindowToolkit != null && helpWindowToolkit.IsOpen)
+                    || (versionWindowToolkit != null && versionWindowToolkit.IsOpen)
+                    || OpenWindow() != null;
+            }
+        }
+
+        /// <summary>收起现在开着的那扇文本窗（没有就什么都不做）。</summary>
+        private void CloseAnyTextWindow()
+        {
+            if (helpWindowToolkit != null && helpWindowToolkit.IsOpen)
+            {
+                helpWindowToolkit.Hide();
+                return;
+            }
+            if (versionWindowToolkit != null && versionWindowToolkit.IsOpen)
+            {
+                versionWindowToolkit.Hide();
+                return;
+            }
+            TextWindow open = OpenWindow();
+            if (open != null)
+            {
+                ToggleWindow(open);
             }
         }
 
@@ -4659,7 +5377,8 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private void ShowVersionNotesIfNew()
         {
-            if (settings == null || versionWindow == null)
+            bool built = versionWindow != null || versionWindowToolkit != null;
+            if (settings == null || !built)
             {
                 return;
             }
@@ -4672,6 +5391,14 @@ namespace ADOFAIEditorStudio
 
         private void BuildMultiplayer(RectTransform parent)
         {
+            // **先试 UI Toolkit 版**，建不出来才建 uGUI 版（旧的 605 行一行没动）。
+            multiplayerToolkit = new Multiplayer.UiToolkitMultiplayerPanel();
+            if (multiplayerToolkit.Build(this))
+            {
+                return;
+            }
+            multiplayerToolkit = null;
+
             RectTransform host = CreateTopLeftRect("MultiplayerLayer", parent, 0f, 0f,
                 DesignWidth, DesignHeight);
 
@@ -4690,15 +5417,19 @@ namespace ADOFAIEditorStudio
             // 「文字浮在游戏画面上」。
             float blockX, blockY, blockWidth, blockHeight;
             GetBrowserBlockRect(out blockX, out blockY, out blockWidth, out blockHeight);
+            // 模块描边：同一块矩形换成「1px 圆环」贴图（`frame` 变体
+            // 只画边缘、中间透明），所以透明面板也能有框。
+            // 半径走 macOS 面板档（14），四块模块统一。
             Image blockFill = CreateImage("BrowserBlockFill", parent,
-                blockX, blockY, blockWidth, blockHeight, UiTheme.Current.SurfaceTopBand);
+                blockX, blockY, blockWidth, blockHeight, UiTheme.Current.ModuleBorder);
             blockFill.raycastTarget = false;
+            ApplyRounded(blockFill, UiRadius.Lg, true, PanelBorderWidth);
             browserBlockFill = blockFill.rectTransform;
 
             // **顶底与预览块对齐**（用户要求：以预览窗口到顶栏的间距为准）。
             // 原来这里用 PreviewPanelY（LayoutTop + 12），比块行低 8px，
             // 于是左栏看着比预览"更贴顶"，三块的上沿不在一条线上。
-            Image panel = CreateRoundedPanel("ProjectWorkspace", parent, OuterMargin,
+            Image panel = CreateRoundedPanel("ProjectWorkspace", parent, LeftRailSpan,
                 BlockRowTop, previewLayout.LeftPanelWidth, BlockRowBottom - BlockRowTop,
                 ModuleFill, CornerLarge);
             panel.raycastTarget = true;
@@ -4716,9 +5447,23 @@ namespace ADOFAIEditorStudio
             decoList = modelHost.gameObject.AddComponent<EditorDecorationList>();
             decoList.InitializeModel();
 
-            // 新左栏：标签条 + 装饰物页 + 媒体页，三件都在 UiBrowserPane 里。
-            browserPaneView = UiBrowserPane.Build(root, this, decoList, uiFont,
-                BrowserContentX, BrowserViewY, innerWidth, viewHeight);
+            // 左栏：**先试 UI Toolkit 版，拿不到宿主才建 uGUI 版。**
+            // 和参数栏同一套并存策略：UI Toolkit 那边一旦失败，把这一行删掉
+            // 就退回旧版，旧代码一行没动。
+            // UI Toolkit 用的是设计尺寸坐标（和 CanvasScaler 的参考分辨率同一套），
+            // 所以起点是面板在画布里的绝对位置，不是相对面板的局部坐标。
+            float browserX = LeftRailSpan + BrowserContentX;
+            float browserY = BlockRowTop + BrowserViewY;
+            browserPaneToolkit = UiToolkitBrowserPane.Build(root, this, decoList);
+            if (browserPaneToolkit != null)
+            {
+                browserPaneToolkit.SetPaneRect(browserX, browserY, innerWidth, viewHeight);
+            }
+            else
+            {
+                browserPaneView = UiBrowserPane.Build(root, this, decoList, uiFont,
+                    BrowserContentX, BrowserViewY, innerWidth, viewHeight);
+            }
 
             RefreshProjectWorkspace(true);
             SetBrowserTab(BrowserPane.Decorations, LevelEventType.None);
@@ -4740,7 +5485,7 @@ namespace ADOFAIEditorStudio
         /// 页眉线也落在同一个 <see cref="PanelHeadingRule"/> 上，于是左栏、预览、参数
         /// 三条页眉线正好在同一条水平线上。
         /// </summary>
-        private const float BrowserViewY = PanelHeadingRule + 8f;
+        private const float BrowserViewY = PanelHeadingRule + ModuleInset;
         private const float BrowserSearchY = 6f;
         private const float BrowserListY = BrowserSearchY + MediaSearchRowHeight + 6f;
         private const float MediaSearchInset = 12f;
@@ -4765,6 +5510,12 @@ namespace ADOFAIEditorStudio
             LevelEventType.CameraSettings,
             LevelEventType.MiscSettings
         };
+
+        /// <summary>六个设置页的事件类型（给左栏建页用，顺序就是标签顺序）。</summary>
+        internal static LevelEventType[] SettingsPageTypes()
+        {
+            return SettingsPages;
+        }
 
         /// <summary>和 <see cref="SettingsPages"/> 一一对应的显示名。</summary>
         private static readonly string[] SettingsPageNames =
@@ -4850,14 +5601,24 @@ namespace ADOFAIEditorStudio
             // 装饰物页 / 媒体页都由新的左栏自己管显隐（见 UiBrowserPane）。
             // 数据层那个 MonoBehaviour 一直活着：批量隐藏/锁定是运行时状态，
             // 切页不该把它收掉，只有工作台整个关掉才轮到 ReleaseBatch。
-            if (browserPaneView != null)
+            if (browserPaneToolkit != null)
+            {
+                browserPaneToolkit.ShowPage(pane);
+            }
+            else if (browserPaneView != null)
             {
                 browserPaneView.ShowPage(pane);
             }
 
+            // 侧边栏那条竖排页签的选中态由它自己刷 —— 页换了要通知它。
+            if (sidebarToolkit != null)
+            {
+                sidebarToolkit.Refresh();
+            }
+
             // 设置页正文：**6 个实例常驻在传送带上**，不再逐页显隐。
-            // 切页只靠 `browserPaneView` 平移条带，这里只管把它们建出来。
-            if (showSettings)
+            // UI Toolkit 那版的六个实例在建左栏时就已经挂好了，这里不用管。
+            if (showSettings && browserPaneToolkit == null)
             {
                 EnsureSettingsPaneView();
             }
@@ -5173,14 +5934,37 @@ namespace ADOFAIEditorStudio
                 }
             }
 
-            // 最新的排最前：刚编辑或刚导出的那张图就是要找的那张，而
-            // 磁盘上的顺序是按字母排的，恰好把它埋掉。
+            // 排序：默认「按时间、最新在前」—— 刚编辑或刚导出的那张图
+            // 就是要找的那张，而磁盘上的顺序是按字母排的，恰好把它埋掉。
+            //
+            // **收藏的一律置顶（网格里就是靠上、靠左）**：先按收藏分两组，
+            // 组内再按当前排序方式 + 反序。反序只翻组内的顺序，不翻收藏组 ——
+            // "置顶"是收藏的语义，不该被排序按钮翻到下面去。
+            //
+            // 反序不另写一套比较器：把同一份组内结果取负，
+            // "按名称反序"和"按时间反序"共用一条路径，不会两边行为不一致。
+            EnsureMediaSortLoaded();
+            EnsureFavoriteMediaLoaded();
+            bool byName = mediaSortKind == MediaSortKind.Name;
             visibleProjectMedia.Sort((left, right) =>
             {
-                int byTime = right.LastWriteUtcTicks.CompareTo(left.LastWriteUtcTicks);
-                return byTime != 0
-                    ? byTime
-                    : string.Compare(left.RelativePath, right.RelativePath, StringComparison.OrdinalIgnoreCase);
+                bool leftFavorite = favoriteMediaPaths.Contains(left.AbsolutePath);
+                bool rightFavorite = favoriteMediaPaths.Contains(right.AbsolutePath);
+                if (leftFavorite != rightFavorite)
+                {
+                    return leftFavorite ? -1 : 1;
+                }
+
+                int result = byName
+                    ? string.Compare(left.FileName, right.FileName, StringComparison.OrdinalIgnoreCase)
+                    : right.LastWriteUtcTicks.CompareTo(left.LastWriteUtcTicks);
+                if (result == 0)
+                {
+                    // 同名（不同子目录）或同时间戳时按路径兜底，顺序才是确定的。
+                    result = string.Compare(left.RelativePath, right.RelativePath,
+                        StringComparison.OrdinalIgnoreCase);
+                }
+                return mediaSortReversed ? -result : result;
             });
 
             if (mediaTitle != null)
@@ -6050,9 +6834,9 @@ namespace ADOFAIEditorStudio
             Image panel = CreateImage("Preview", parent, previewLayout.StageX, PreviewPanelY, width, PreviewPanelHeight, Color.clear);
             RectTransform root = panel.rectTransform;
             previewPanel = root;
-            // 用的是圆环变体，不是 AddPanelBorder：后者画实心圆角矩形，靠
-            // 面板挡住它们的中间，而透明的预览做不到这一点。
-            AddPanelOutline(panel, CornerLarge);
+            // **预览窗口本体不描边。** 只给上面那条标题+状态栏描边
+            // （见下面 toolbar 那处）—— 画面本身不框，看起来才是
+            // 「透着看游戏的一扇窗」。
 
             // 工具栏底色用 Band，和另外三块面板的标题条同一档。
             // 原来用的是面板色加 0.97 不透明度——和面板几乎一样，整条读不出来，
@@ -6061,10 +6845,21 @@ namespace ADOFAIEditorStudio
             Image toolbar = CreateRoundedPanel("Toolbar", root, 0f, 0f, width, 52f, Color.clear, CornerLarge);
             toolbar.raycastTarget = true;
             previewToolbar = toolbar.rectTransform;
+            // 标题+状态栏这一条用 1px 圆角包起来（圆环，不挡画面）。
+            AddPanelOutline(toolbar, UiRadius.Lg);
             // 外壳全部交给新实现（见 UiPreviewChrome）：竖条 + 标题 + 状态读数。
             // 旧骨架里那套 TitleBar/Heading/HeadingRule/车道按钮不再使用。
-            previewChrome = UiPreviewChrome.Build(previewToolbar, uiFont, width, 52f);
-            previewHeading = previewChrome != null ? previewChrome.Title : null;
+            // **先试 UI Toolkit 版**，建不出来才建 uGUI 版（旧代码一行没动）。
+            // 注意坐标：UITK 是画布级绝对定位，要给的是工具栏在设计空间里的
+            // 左上角，不是相对面板的局部坐标。工具栏就贴在面板左上角，
+            // 所以 (StageX, PreviewPanelY) 就是它。
+            previewChromeToolkit = new UiToolkitPreviewChrome();
+            if (!previewChromeToolkit.Build(this, width, previewLayout.StageX, PreviewPanelY))
+            {
+                previewChromeToolkit = null;
+                previewChrome = UiPreviewChrome.Build(previewToolbar, uiFont, width, 52f);
+                previewHeading = previewChrome != null ? previewChrome.Title : null;
+            }
 
             // **车道筛选按钮不在这里建。**
             //
@@ -6226,9 +7021,13 @@ namespace ADOFAIEditorStudio
             // 右栏的模块底色自己铺（ImGui 那层不再给参数栏垫底）。
             float blockX, blockY, blockWidth, blockHeight;
             GetInspectorBlockRect(out blockX, out blockY, out blockWidth, out blockHeight);
+            // 模块描边：同一块矩形换成「1px 圆环」贴图（`frame` 变体
+            // 只画边缘、中间透明），所以透明面板也能有框。
+            // 半径走 macOS 面板档（14），四块模块统一。
             Image blockFill = CreateImage("InspectorBlockFill", parent,
-                blockX, blockY, blockWidth, blockHeight, UiTheme.Current.SurfaceTopBand);
+                blockX, blockY, blockWidth, blockHeight, UiTheme.Current.ModuleBorder);
             blockFill.raycastTarget = false;
+            ApplyRounded(blockFill, UiRadius.Lg, true, PanelBorderWidth);
             inspectorBlockFill = blockFill.rectTransform;
 
             Image panel = CreateRoundedPanel(
@@ -6244,146 +7043,55 @@ namespace ADOFAIEditorStudio
             panel.raycastTarget = true;
             inspectorPanel = panel.rectTransform;
             AddPanelBorder(panel, CornerLarge);
-            CreateHeadingBand("HeadingBand", panel.rectTransform, PanelHeadingHeight);
-            CreateHeadingBar("HeadingBar", panel.rectTransform, PanelHeadingInset);
-            TextMeshProUGUI inspectorHeadingLabel = CreateText("Heading", panel.rectTransform, HeadingTextInset, HeadingRowY,
-                previewLayout.RightPanelWidth - HeadingTextInset - PanelHeadingInset, HeadingRowBoxHeight,
-                "参数", UiType.Title, AccentSecondary, TextAlignmentOptions.MidlineLeft, true);
-            inspectorHeadingLabel.color = UiTheme.Current.HeadingColor;
-            inspectorHeading = inspectorHeadingLabel.rectTransform;
+            // **标题行交给 UI Toolkit 画**（见 UiToolkitInspector.BuildHeadingRowOnHost）。
+            // uGUI 的 `CreateText` 统一走 `ApplyTextShadow`（TMP underlay 投影），
+            // 12~17 号字叠一层 alpha 0.72 的近黑投影，看起来就是「发糊」。
+                        // 标题文字也由 UI Toolkit 画（见上文）。
             CreateHeadingRule("InspectorRule", panel.rectTransform, PanelHeadingRule);
 
             // 数据/写入层：只接数据，不建旧 UI（见 InitializeModel）。
             propertyPanel = panel.gameObject.AddComponent<EditorPropertyPanel>();
             propertyPanel.InitializeModel(this, uiFont);
 
-            // 新的 uGUI 参数栏。
-            float paneTop = PanelHeadingRule + 8f;
-            inspectorPane = UiInspectorPane.Build(panel.rectTransform, this, propertyPanel,
-                uiFont, PanelInnerInset, paneTop,
-                previewLayout.RightPanelWidth - PanelInnerInset * 2f,
-                previewLayout.RightPanelWidth > 0f
-                    ? BlockRowBottom - BlockRowTop - paneTop - PanelInnerInset
-                    : 400f,
-                false);
-            LogPropertyMetadataProbe();
-        }
-
-        private static bool propertyMetadataProbed;
-
-        /// <summary>
-        /// 只读、一次性。参数面板是从游戏自己的
-        /// PropertyInfo 元数据生成的，不是手写的一张键表，所以
-        /// 在写控件分派之前必须先看清那份元数据的真实形状。
-        /// 只打印枚举本身只能说明枚举里有什么，说不清哪些键用
-        /// 哪个控件、它们带什么范围、标签是否本地化。
-        /// </summary>
-        private static void LogPropertyMetadataProbe()
-        {
-            if (propertyMetadataProbed || Main.Settings == null || !Main.Settings.VerboseDiagnostics)
+            // **参数栏：先试 UI Toolkit 版，失败才建 uGUI 版。**
+            //
+            // 两套实现并存是有意的：UI Toolkit 那边还在逐个控件补，
+            // 遇到没接的类型它会明确写「暂不支持」；一旦真的坏了，
+            // 把下面这个 `if` 去掉就退回旧版，旧代码一行没动。
+            if (!UiToolkitInspector.TryBuild(this, propertyPanel))
             {
-                return;
-            }
-
-            scnEditor editor = scnEditor.instance;
-            LevelEvent sample = null;
-            if (editor != null && editor.events != null)
-            {
-                for (int i = 0; i < editor.events.Count; i++)
-                {
-                    LevelEvent candidate = editor.events[i];
-                    if (candidate != null && candidate.eventType == LevelEventType.MoveDecorations)
-                    {
-                        sample = candidate;
-                        break;
-                    }
-                }
-            }
-            if (sample == null || sample.info == null || sample.info.propertiesInfo == null)
-            {
-                return;
-            }
-
-            propertyMetadataProbed = true;
-            Main.Logger.Log("[PropProbe] event=" + sample.eventType
-                + " props=" + sample.info.propertiesInfo.Count);
-
-            foreach (KeyValuePair<string, ADOFAI.PropertyInfo> pair in sample.info.propertiesInfo)
-            {
-                ADOFAI.PropertyInfo info = pair.Value;
-
-                bool exists;
-                string label = RDString.GetWithCheck(
-                    "editor." + info.levelEventInfo.name + "." + info.name, out exists);
-                if (!exists)
-                {
-                    label = RDString.GetWithCheck("editor." + info.name, out exists);
-                    if (!exists)
-                    {
-                        label = info.customLabel;
-                    }
-                }
-
-                object current = null;
-                try
-                {
-                    current = sample[info.name];
-                }
-                catch (Exception)
-                {
-                    // 读不出来的值也值得按键和类型报出来。
-                }
-
-                string enumOptions = string.Empty;
-                if (info.type == PropertyType.Enum && info.enumType != null)
-                {
-                    try
-                    {
-                        string[] names = Enum.GetNames(info.enumType);
-                        List<string> rendered = new List<string>();
-                        for (int n = 0; n < names.Length; n++)
-                        {
-                            rendered.Add(names[n] + "="
-                                + RDString.GetEnumValue(info.enumType.Name, names[n]));
-                        }
-                        enumOptions = " opts[" + string.Join("|", rendered.ToArray()) + "]";
-                    }
-                    catch (Exception exception)
-                    {
-                        enumOptions = " opts<" + exception.GetType().Name + ">";
-                    }
-                }
-
-                Main.Logger.Log("[PropProbe] " + info.order.ToString("000") + " " + info.name
-                    + " type=" + info.type
-                    + " ctrl=" + info.controlType
-                    + " canDisable=" + info.canBeDisabled
-                    + " slider=" + info.slider
-                    + " invisible=" + info.invisible
-                    + " unit=" + (info.unit ?? "-")
-                    + " group=" + (info.groupName ?? "-")
-                    + " range=[" + info.int_min + ".." + info.int_max
-                    + " / " + info.float_min + ".." + info.float_max + "]"
-                    + " def=" + (info.value_default == null ? "null" : info.value_default.GetType().Name)
-                    + " cur=" + (current == null ? "null" : current.GetType().Name)
-                    + " label=\"" + label + "\""
-                    + enumOptions);
+                float paneTop = PanelHeadingRule + ModuleInset;
+                inspectorPane = UiInspectorPane.Build(panel.rectTransform, this, propertyPanel,
+                    uiFont, PanelInnerInset, paneTop,
+                    previewLayout.RightPanelWidth - PanelInnerInset * 2f,
+                    previewLayout.RightPanelWidth > 0f
+                        ? BlockRowBottom - BlockRowTop - paneTop - PanelInnerInset
+                        : 400f,
+                    false);
             }
         }
+
+
 
         private void BuildTimeline(RectTransform parent)
         {
             // 时间轴这块模块底色自己铺（ImGui 那层不再给任何模块垫底）。
             float blockX, blockY, blockWidth, blockHeight;
             GetTimelineBlockRect(out blockX, out blockY, out blockWidth, out blockHeight);
+            // 模块描边：同一块矩形换成「1px 圆环」贴图（`frame` 变体
+            // 只画边缘、中间透明），所以透明面板也能有框。
+            // 半径走 macOS 面板档（14），四块模块统一。
             Image blockFill = CreateImage("TimelineBlockFill", parent,
-                blockX, blockY, blockWidth, blockHeight, UiTheme.Current.SurfaceTopBand);
+                blockX, blockY, blockWidth, blockHeight, UiTheme.Current.ModuleBorder);
             blockFill.raycastTarget = false;
+            ApplyRounded(blockFill, UiRadius.Lg, true, PanelBorderWidth);
             timelineBlockFill = blockFill.rectTransform;
 
             float panelY = TimelinePanelTop;
             float panelHeight = timelineHeight - 12f;
-            Image panel = CreateRoundedPanel("Timeline", parent, OuterMargin, panelY, TimelinePanelWidth, panelHeight, ModuleFill, CornerLarge);
+            float tlBlockX, tlBlockY, tlBlockW, tlBlockH;
+            GetTimelineBlockRect(out tlBlockX, out tlBlockY, out tlBlockW, out tlBlockH);
+            Image panel = CreateRoundedPanel("Timeline", parent, tlBlockX, tlBlockY, tlBlockW, tlBlockH, ModuleFill, CornerLarge);
             panel.raycastTarget = true;
             AddPanelBorder(panel, CornerLarge);
             timelinePanel = panel.rectTransform;
@@ -6881,6 +7589,13 @@ namespace ADOFAIEditorStudio
                 uiRoot.SetActive(value);
             }
 
+            // **UI Toolkit 那层跟着一起藏。**
+            //
+            // 它是 `DontDestroyOnLoad` 的独立 GameObject，不受上面 `uiRoot`
+            // 的开关影响 —— 只关 uGUI 的话，参数栏会留在屏幕上（实测）。
+            // 用 `display` 而不是销毁：重开时选中项、滚动位置都还在。
+            UiToolkitHost.SetVisible(value);
+
             // 探针：打开工作台时把「点轨道跟随」开关的运行时值打出来。
             if (value && Main.VerboseLog)
             {
@@ -6927,6 +7642,13 @@ namespace ADOFAIEditorStudio
                 ReleaseMediaTextures();
                 RestorePreviewViewport();
                 EditorPlaybackBridge.TryStopPlayback();
+                // **收起工作台时把原版的装饰物选中和那圈白框一起收掉。**
+                //
+                // 框是装饰物对象自己的 `selectionBordersObject`，我们这边
+                // 清掉自己的集合对它不起作用；而原版 `DeselectAllDecorations`
+                // 在列表为空时会早退。这里两件事都做，退出后才不会留一个
+                // 谁都清不掉的框在画面上。
+                ClearNativeDecorationSelection();
                 // 收工台时要把「全部隐藏/锁定」解除掉，而这个豁免标记可能还
                 // 停在「刚才是被标签切走的」状态上——不撤掉它，关掉工作台
                 // 就会把隐藏的装饰物留在隐藏状态里。
@@ -6977,17 +7699,25 @@ namespace ADOFAIEditorStudio
             }
         }
 
+        /// <summary>
+        /// 把原版的装饰物选中和它自带的那圈白框一起收掉。
+        ///
+        /// 实现在 `EditorPlaybackBridge` —— 播放开始和收起工作台两处都要用，
+        /// 不能放在这边（那边调不到 private）。
+        /// </summary>
+        private static void ClearNativeDecorationSelection()
+        {
+            EditorPlaybackBridge.ClearNativeDecorationSelection();
+        }
+
         internal void SetSceneSelectionStatus(string message)
         {
 
             // 这条消息以前被丢在地上没人管——只置了脏标志，所以
             // 场景交互报上来的任何东西都从来没有显示过。现在它驱动
             // 页眉读数，滚轮调整的实时值也显示在那里。
-            if (statusLabel != null)
-            {
-                statusLabel.text = message ?? string.Empty;
-            }
-            RefreshStatusPill();
+            sceneStatusText = message ?? string.Empty;
+            RefreshStatusReadout();
         }
 
         /// <summary>
@@ -6997,17 +7727,69 @@ namespace ADOFAIEditorStudio
         /// </summary>
         internal void SetAdjustmentStatus(string message)
         {
-            if (statusLabel != null)
+            // 它每帧都在变，算"当前消息"，但只活一小会儿 ——
+            // 停手之后回到场景读数。过期由那个到期检查统一处理。
+            transientStatusText = message ?? string.Empty;
+            statusClearAt = Time.unscaledTime + 0.6f;
+            statusTransient = !string.IsNullOrEmpty(transientStatusText);
+            RefreshStatusReadout();
+        }
+
+        /// <summary>场景读数（选中信息之类）。一直挂着，直到下一条。</summary>
+        private string sceneStatusText = string.Empty;
+
+        /// <summary>临时消息（动作反馈、滚轮读数）。到期自动让位。</summary>
+        private string transientStatusText = string.Empty;
+
+        /// <summary>
+        /// 状态栏最终显示什么。
+        ///
+        /// 三层，优先级从高到低：
+        ///   1. **临时消息** —— 动作反馈（"已保存"、"已复制 3 个事件"）和
+        ///      拖动时的滚轮读数。它们要"压在最上面"，否则用户刚做的
+        ///      动作反馈会被别的话盖掉。
+        ///   2. **场景读数** —— 选中信息。它会一直挂着。
+        ///   3. **剪贴板提示** —— 常驻（只要剪贴板里有图片）。
+        ///
+        /// 剪贴板提示是**常驻**的，而场景读数也会一直挂着，所以两者都在时
+        /// **拼在一起**（用 ｜ 分隔），而不是谁把谁挤掉 ——
+        /// 挤掉的话，"剪贴板可粘贴"这条信息在用户选过东西之后就再也看不见了。
+        /// </summary>
+        private void RefreshStatusReadout()
+        {
+            if (statusLabel == null)
             {
-                statusLabel.text = message ?? string.Empty;
+                return;
             }
-            // 底衬也要跟着刷新 —— 少了这一步，滚轮微调的读数会写进标签，
-            // 但那块底衬还停在上一句的长度上（或者根本没显示）。
+            string text = transientStatusText;
+            if (string.IsNullOrEmpty(text))
+            {
+                text = sceneStatusText;
+                if (!string.IsNullOrEmpty(text) && !string.IsNullOrEmpty(clipboardHintText))
+                {
+                    text = text + " ｜ " + clipboardHintText;
+                }
+            }
+            if (string.IsNullOrEmpty(text))
+            {
+                text = clipboardHintText;
+            }
+            if (statusLabel.text != text)
+            {
+                statusLabel.text = text;
+            }
+            // 底衬要跟着刷新 —— 少了这一步，读数的长度变了底衬还是旧的。
             RefreshStatusPill();
         }
 
         private TextMeshProUGUI statusLabel;
         private Image statusPill;
+
+        /// <summary>剪贴板提示的扫描节奏（秒）。0.5 秒够快，也不至于每帧问系统。</summary>
+        private float nextClipboardScan;
+        private string clipboardHintText = string.Empty;
+        /// <summary>上次看到的系统剪贴板版本号。变了 = 有人重新复制过。</summary>
+        private uint lastClipboardSequence;
 
         // 状态读数的位置与底衬度量。
         private const float StatusLabelX = 620f;
@@ -7053,16 +7835,109 @@ namespace ADOFAIEditorStudio
         /// </summary>
         internal void SetTransientStatus(string message, float seconds = 3f)
         {
-            SetSceneSelectionStatus(message);
-            statusTransient = !string.IsNullOrEmpty(message);
+            transientStatusText = message ?? string.Empty;
+            statusTransient = !string.IsNullOrEmpty(transientStatusText);
             statusClearAt = Time.unscaledTime + Mathf.Max(0.5f, seconds);
+            RefreshStatusReadout();
         }
 
         private bool statusTransient;
         private float statusClearAt;
 
+        /// <summary>
+        /// 每 0.5 秒问一次剪贴板：有图片就把提示亮出来。
+        ///
+        /// **只看格式在不在，不取数据** —— 取位图会真的把几百 KB 到几 MB
+        /// 拷出来，每秒一次太浪费。
+        /// </summary>
+        private void TickClipboardHint()
+        {
+            if (!visible)
+            {
+                return;
+            }
+            if (Time.unscaledTime < nextClipboardScan)
+            {
+                return;
+            }
+            nextClipboardScan = Time.unscaledTime + 0.5f;
+
+            EditorClipboardImage.ClipboardKind kind = EditorClipboardImage.Detect();
+            string hint = null;
+            if (kind != EditorClipboardImage.ClipboardKind.None)
+            {
+                string description = EditorClipboardImage.Describe();
+                hint = "剪贴板：" + description + " · Ctrl+V 可粘贴";
+            }
+
+            // **新的压旧的。**
+            //
+            // 时间轴的复制走的是工作台内部那份剪贴板（`EditorTimelineClipboard`），
+            // 不碰系统剪贴板 —— 所以"复制了事件、系统剪贴板里还留着之前复制的图"
+            // 是常态，一次 Ctrl+V 会把两样都粘出去。
+            //
+            // 这里按系统剪贴板的版本号判断：内容换过、而新内容是图片，
+            // 就把事件那份清掉 —— 作者刚复制的是图，Ctrl+V 就不该再粘事件。
+            uint sequence = EditorClipboardImage.SequenceNumber;
+            if (sequence != 0 && sequence != lastClipboardSequence)
+            {
+                lastClipboardSequence = sequence;
+                if (kind != EditorClipboardImage.ClipboardKind.None
+                    && EditorTimelineClipboard.HasContent)
+                {
+                    EditorTimelineClipboard.Clear();
+                    Main.Logger.Log("[Clipboard] 系统剪贴板换成了图片，作废工作台内部那份事件剪贴板（新的压旧的）。");
+                }
+            }
+
+            SetClipboardHint(hint);
+        }
+
+        /// <summary>写剪贴板提示那一行。空 = 没有可粘贴的图片。</summary>
+        private void SetClipboardHint(string text)
+        {
+            string next = text ?? string.Empty;
+            if (string.Equals(clipboardHintText, next, StringComparison.Ordinal))
+            {
+                return;
+            }
+            clipboardHintText = next;
+
+            // **走状态栏那条线**（预览标题行的读数），不是顶栏 ——
+            // 顶栏是 UI Toolkit 那块，uGUI 层的字被它整条盖住，看不见。
+            RefreshStatusReadout();
+
+            if (!string.IsNullOrEmpty(next))
+            {
+                // **每次变化都记一行。** 这行是这类问题唯一的取证口：
+                // 下次再有人说"复制了图片没提示"，日志里直接写着当时
+                // 剪贴板里到底是什么（几个文件 / 多大一张图）。
+                try
+                {
+                    Main.Logger.Log("[Clipboard] " + next);
+                }
+                catch (Exception)
+                {
+                    // 日志失败不影响功能。
+                }
+            }
+        }
+
         internal bool IsTextInputFocused()
         {
+            // **UI Toolkit 的输入框要先问。**
+            //
+            // 下面那段只认 uGUI 的 `TMP_InputField`，走的是
+            // `EventSystem.currentSelectedGameObject`。UI Toolkit 的焦点归它自己的
+            // `FocusController` 管，是另一条完全不相干的线 —— 在参数栏（已经迁到
+            // UI Toolkit）的数字框里打字时，EventSystem 那边是**空的**，这段代码
+            // 看不见它。于是退格、Delete 会被漏给原生编辑器去删格 / 删装饰物。
+            // 判据和说明都在 `UiToolkitHost.HasFocusedTextField`。
+            if (UiToolkitHost.HasFocusedTextField())
+            {
+                return true;
+            }
+
             if (EventSystem.current == null || EventSystem.current.currentSelectedGameObject == null)
             {
                 return false;
@@ -7346,27 +8221,28 @@ namespace ADOFAIEditorStudio
                 screenAspect = Mathf.Max(0.1f, Screen.width / (float)Screen.height);
             }
 
-            float chrome = OuterMargin * 2f + PanelGap * 2f;
+            // **左侧两条列先扣掉。** 它们从顶栏下沿通到屏幕底，
+            // 时间轴和上排三块都从它们右边开始。
+            float leftSpan = LeftRailSpan;
+            float railTop = BlockRowTop;
+            float railBottom = DesignHeight - OuterMargin;
+            float aiX = OuterMargin;
+            float sidebarX = Main.AiModuleEnabled
+                ? aiX + AiPaneWidth + PanelGap
+                : aiX;
 
-            // 舞台大小只由可用高度决定。它**不**跟着两侧面板走：
-            // 反过来的话，两栏一变舞台就要重算，而舞台一变两栏又要重算，
-            // 是个绕不出去的关系。高度是这条链上唯一的外生量，从它出发
-            // 算一次就完了。
-            //
-            // 老写法还有个实际后果：右栏用 Mathf.Max(290, 余量) 兜底，
-            // 余量不够也硬占 290，于是参数栏有一截伸到屏幕外面——
-            // 舞台上方的视口又是按 previewLayout 定位的，整个工作台
-            // 会跟着往右偏。两栏等宽之后这个兜底就不存在了。
+            // 扣掉左侧之后剩下的横向空间，再按原来的规则分给「两栏 + 舞台」。
+            float usable = DesignWidth - leftSpan - OuterMargin;
+            float chrome = PanelGap * 2f;
+
+            // 舞台大小只由可用高度决定（外生量，不跟两栏来回耦合）。
             float stageHeight = PreviewStageAvailableHeight;
             float stageWidth = stageHeight * screenAspect;
 
-            // 横向余量由两栏平分。这里不再给某一边「多分一点」——
-            // 分了舞台就偏心了。
-            float panelWidth = (DesignWidth - chrome - stageWidth) * 0.5f;
+            float panelWidth = (usable - chrome - stageWidth) * 0.5f;
 
-            // 兜底：屏幕特别宽时舞台会把两侧挤到没有。这时把舞台收回来，
-            // 两栏一起保到最小宽度。1920 设计宽度下不会走到这里。
-            float minimumStageWidth = DesignWidth - chrome - MinimumSidePanelWidth * 2f;
+            // 兜底：舞台把两栏挤没时收回来。
+            float minimumStageWidth = usable - chrome - MinimumSidePanelWidth * 2f;
             if (minimumStageWidth > 1f && stageWidth > minimumStageWidth)
             {
                 stageWidth = minimumStageWidth;
@@ -7375,17 +8251,22 @@ namespace ADOFAIEditorStudio
             }
 
             panelWidth = Mathf.Max(MinimumSidePanelWidth, panelWidth);
-            float stageX = OuterMargin + panelWidth + PanelGap;
+            float stageX = leftSpan + panelWidth + PanelGap;
 
             return new PreviewLayout
             {
                 LeftPanelWidth = panelWidth,
                 RightPanelWidth = panelWidth,
                 StageX = stageX,
-                StageY = PreviewPanelY + PreviewStageInsetY + (PreviewStageAvailableHeight - stageHeight) * 0.5f,
+                StageY = PreviewPanelY + PreviewStageInsetY
+                    + (PreviewStageAvailableHeight - stageHeight) * 0.5f,
                 StageWidth = stageWidth,
                 StageHeight = stageHeight,
-                InspectorX = stageX + stageWidth + PanelGap
+                InspectorX = stageX + stageWidth + PanelGap,
+                AiPaneX = aiX,
+                SidebarX = sidebarX,
+                RailTop = railTop,
+                RailBottom = railBottom
             };
         }
 
@@ -7405,7 +8286,8 @@ namespace ADOFAIEditorStudio
             float blockTop = BlockRowTop;
             float previewHeight = BlockRowBottom - blockTop;
 
-            SetTopLeftRect(browserPanel, OuterMargin, blockTop, previewLayout.LeftPanelWidth, previewHeight);
+            SetTopLeftRect(browserPanel, LeftRailSpan, blockTop,
+                previewLayout.LeftPanelWidth, previewHeight);
             // 模块底色跟着块行的下沿走：拖时间轴高度会改 BlockRowBottom，
             // 不跟着改的话这块底要么留一条缝、要么压到时间轴上。
             if (browserBlockFill != null)
@@ -7418,6 +8300,12 @@ namespace ADOFAIEditorStudio
 
             SetTopLeftRect(previewPanel, previewLayout.StageX, blockTop, previewLayout.StageWidth, previewHeight);
             SetTopLeftRect(previewToolbar, 0f, 0f, previewLayout.StageWidth, 52f);
+            // 预览标题栏（UITK 那层）是画布级绝对定位，**必须每次重排都推新矩形** ——
+            // 只在 Build 时定一次的话，换分辨率 / 拖时间轴之后它就留在旧位置。
+            if (previewChromeToolkit != null)
+            {
+                previewChromeToolkit.SetRect(previewLayout.StageX, blockTop, previewLayout.StageWidth);
+            }
             // 两个标题用**同一个 y**，否则它们不在一条水平线上。
             // 位置由这里唯一负责，创建时给的值会被覆盖，见 HeadingRowY 的说明。
             SetTopLeftRect(previewHeading, HeadingTextInset, HeadingRowY,
@@ -7464,11 +8352,14 @@ namespace ADOFAIEditorStudio
             }
             if (inspectorPane != null)
             {
-                float paneTop = PanelHeadingRule + 8f;
+                float paneTop = PanelHeadingRule + ModuleInset;
                 inspectorPane.SetPaneRect(PanelInnerInset, paneTop,
                     previewLayout.RightPanelWidth - PanelInnerInset * 2f,
                     previewHeight - paneTop - PanelInnerInset);
             }
+            // UI Toolkit 版参数栏是绝对定位的，**必须主动告诉它新矩形**，
+            // 否则拖时间轴高度、切分辨率它都不动。
+            UiToolkitInspector.Relayout();
 
             SetTopLeftRect(matteTop, 0f, 0f, DesignWidth, previewLayout.StageY);
             SetTopLeftRect(
@@ -7478,7 +8369,11 @@ namespace ADOFAIEditorStudio
                 DesignWidth,
                 DesignHeight - previewLayout.StageY - previewLayout.StageHeight
             );
-            SetTopLeftRect(matteLeft, 0f, previewLayout.StageY, previewLayout.StageX, previewLayout.StageHeight);
+            // 左遮沿只从「舞台左边」往右不需要，它盖的是舞台**左**边那一段。
+            // 舞台左缘现在已经让出了左侧两条列，所以这段从 0 起也不受影响 ——
+            // 但它的宽度必须是 StageX，且 StageX 已经算进去了。
+            SetTopLeftRect(matteLeft, 0f, previewLayout.StageY,
+                previewLayout.StageX, previewLayout.StageHeight);
             SetTopLeftRect(
                 matteRight,
                 previewLayout.StageX + previewLayout.StageWidth,
@@ -7487,13 +8382,10 @@ namespace ADOFAIEditorStudio
                 previewLayout.StageHeight
             );
 
-            SetTopLeftRect(
-                timelinePanel,
-                OuterMargin,
-                TimelinePanelTop,
-                TimelinePanelWidth,
-                timelineHeight - 12f
-            );
+            // 时间轴面板 = 块矩形本身（左缘在左侧两条列右边）。
+            float tlX, tlY, tlW, tlH;
+            GetTimelineBlockRect(out tlX, out tlY, out tlW, out tlH);
+            SetTopLeftRect(timelinePanel, tlX, tlY, tlW, tlH);
             if (timelineBlockFill != null)
             {
                 float blockFillX, blockFillY, blockFillW, blockFillH;
@@ -7505,6 +8397,21 @@ namespace ADOFAIEditorStudio
             if (timelineView != null)
             {
                 timelineView.Relayout();
+            }
+
+            // **左侧两条竖直列**：AI 对话窗（贴最左）+ 页签侧边栏。
+            // 它们通到屏幕底，盖住「上排 + 时间轴」两层。
+            if (aiPaneToolkit != null)
+            {
+                aiPaneToolkit.SetRect(
+                    previewLayout.AiPaneX, previewLayout.RailTop,
+                    AiPaneWidth, previewLayout.RailBottom - previewLayout.RailTop);
+            }
+            if (sidebarToolkit != null)
+            {
+                sidebarToolkit.SetRect(
+                    previewLayout.SidebarX, previewLayout.RailTop,
+                    SidebarWidth, previewLayout.RailBottom - previewLayout.RailTop);
             }
 
         }
@@ -7522,7 +8429,14 @@ namespace ADOFAIEditorStudio
             // 左栏的尺寸入口只有这一个：标签条、装饰物页、媒体页都由它自己重排
             // （见 UiBrowserPane.SetPaneRect）。**不要再单独摆一次某一件** ——
             // 两份坐标迟早会不一致。
-            if (browserPaneView != null)
+            if (browserPaneToolkit != null)
+            {
+                browserPaneToolkit.SetPaneRect(
+                    LeftRailSpan + BrowserContentX,
+                    BlockRowTop + BrowserViewY,
+                    innerWidth, viewHeight);
+            }
+            else if (browserPaneView != null)
             {
                 browserPaneView.SetPaneRect(BrowserContentX, BrowserViewY, innerWidth, viewHeight);
             }
@@ -7598,6 +8512,21 @@ namespace ADOFAIEditorStudio
         private void ClearRuntimeUiReferences()
         {
             ReleaseMediaTextures();
+            if (browserPaneToolkit != null)
+            {
+                browserPaneToolkit.Destroy();
+                browserPaneToolkit = null;
+            }
+            if (aiPaneToolkit != null)
+            {
+                aiPaneToolkit.Destroy();
+                aiPaneToolkit = null;
+            }
+            if (sidebarToolkit != null)
+            {
+                sidebarToolkit.Destroy();
+                sidebarToolkit = null;
+            }
             uiRoot = null;
             canvas = null;
             designRoot = null;
@@ -7639,6 +8568,44 @@ namespace ADOFAIEditorStudio
             timelineView = null;
             multiplayerPanel = null;
             multiplayerButton = null;
+            if (multiplayerToolkit != null)
+            {
+                multiplayerToolkit.Destroy();
+                multiplayerToolkit = null;
+            }
+            // UI Toolkit 版顶栏也一起拆：它的元素挂在独立宿主上，
+            // 不清的话下次重建会拿到旧层里的死元素。
+            if (headerToolkit != null)
+            {
+                headerToolkit.Destroy();
+                headerToolkit = null;
+            }
+            // 三扇 UITK 弹窗同理：它们的元素也挂在那个独立宿主上。
+            if (helpWindowToolkit != null)
+            {
+                helpWindowToolkit.Destroy();
+                helpWindowToolkit = null;
+            }
+            if (versionWindowToolkit != null)
+            {
+                versionWindowToolkit.Destroy();
+                versionWindowToolkit = null;
+            }
+            if (projectCreateToolkit != null)
+            {
+                projectCreateToolkit.Destroy();
+                projectCreateToolkit = null;
+            }
+            if (confirmSaveToolkit != null)
+            {
+                confirmSaveToolkit.Destroy();
+                confirmSaveToolkit = null;
+            }
+            if (modeSwitchToolkit != null)
+            {
+                modeSwitchToolkit.Destroy();
+                modeSwitchToolkit = null;
+            }
             // 模式选择弹窗挂在 designRoot 上，重建时整棵树一起销毁 ——
             // 引用不清的话下次 `CloseModeSwitchWindow` 会摸到已销毁对象。
             modeSwitchLayer = null;
@@ -8001,41 +8968,65 @@ namespace ADOFAIEditorStudio
             texture.filterMode = FilterMode.Bilinear;
             texture.wrapMode = TextureWrapMode.Clamp;
 
-            Color32[] pixels = new Color32[size * size];
+            // **每个像素取 4×4 个采样点求平均。**
+            //
+            // 原来只在像素中心算一次距离，圆弧落到只剩 6~7 级 alpha——
+            // 那就是圆角看起来一格一格的原因。4×4 超采样把档位提到 10~13 级，
+            // 肉眼就看不出台阶了。
+            //
+            // 这一步只在**建贴图时**跑一次（结果按 key 缓存），运行时不付钱，
+            // 所以不用省这 16 倍计算。
+            const int SamplesPerAxis = 4;
+            const float SampleStep = 1f / SamplesPerAxis;
+            const float SampleBias = 0.5f / SamplesPerAxis;
             float inner = frame ? frameWidth : 0f;
+            Color32[] pixels = new Color32[size * size];
             for (int y = 0; y < size; y++)
             {
                 for (int x = 0; x < size; x++)
                 {
-                    float px = x + 0.5f;
-                    float py = y + 0.5f;
-
-                    // 像素到圆角矩形边界的距离。把采样点夹取进
-                    // 「核心」矩形之后，剩下的偏移就是到最近
-                    // 圆角中心的距离，再拿它的长度去和半径比。
-                    float cx = Mathf.Clamp(px, radius, size - radius);
-                    float cy = Mathf.Clamp(py, radius, size - radius);
-                    float dx = px - cx;
-                    float dy = py - cy;
-                    float distance = Mathf.Sqrt(dx * dx + dy * dy);
-
-                    float alpha = Mathf.Clamp01(radius - distance + 0.5f);
-
-                    if (frame && alpha > 0f)
+                    float alphaSum = 0f;
+                    for (int sy = 0; sy < SamplesPerAxis; sy++)
                     {
-                        // 边框是外缘与同一形状内缩一份之间的那一圈，
-                        // 所以同一套距离判定要对着内缩后的半径再跑一遍。
-                        float insetRadius = Mathf.Max(0.001f, radius - frameWidth);
-                        float icx = Mathf.Clamp(px, insetRadius + inner, size - insetRadius - inner);
-                        float icy = Mathf.Clamp(py, insetRadius + inner, size - insetRadius - inner);
-                        float idx = px - icx;
-                        float idy = py - icy;
-                        float innerDistance = Mathf.Sqrt(idx * idx + idy * idy);
-                        float innerAlpha = Mathf.Clamp01(insetRadius - innerDistance + 0.5f);
-                        alpha = Mathf.Clamp01(alpha - innerAlpha);
+                        for (int sx = 0; sx < SamplesPerAxis; sx++)
+                        {
+                            float px = x + sx * SampleStep + SampleBias;
+                            float py = y + sy * SampleStep + SampleBias;
+
+                            // 采样点到圆角矩形边界的距离。把采样点夹取进
+                            // 「核心」矩形之后，剩下的偏移就是到最近
+                            // 圆角中心的距离，再拿它的长度去和半径比。
+                            float cx = Mathf.Clamp(px, radius, size - radius);
+                            float cy = Mathf.Clamp(py, radius, size - radius);
+                            float dx = px - cx;
+                            float dy = py - cy;
+                            float distance = Mathf.Sqrt(dx * dx + dy * dy);
+
+                            float alpha = Mathf.Clamp01(radius - distance + 0.5f);
+
+                            if (frame && alpha > 0f)
+                            {
+                                // 边框是外缘与同一形状内缩一份之间的那一圈，
+                                // 所以同一套距离判定要对着内缩后的半径再跑一遍。
+                                float insetRadius = Mathf.Max(0.001f, radius - frameWidth);
+                                float icx = Mathf.Clamp(px, insetRadius + inner,
+                                    size - insetRadius - inner);
+                                float icy = Mathf.Clamp(py, insetRadius + inner,
+                                    size - insetRadius - inner);
+                                float idx = px - icx;
+                                float idy = py - icy;
+                                float innerDistance = Mathf.Sqrt(idx * idx + idy * idy);
+                                float innerAlpha = Mathf.Clamp01(insetRadius - innerDistance + 0.5f);
+                                alpha = Mathf.Clamp01(alpha - innerAlpha);
+                            }
+
+                            alphaSum += alpha;
+                        }
                     }
 
-                    pixels[y * size + x] = new Color32(255, 255, 255, (byte)Mathf.RoundToInt(alpha * 255f));
+                    float averaged = alphaSum / (SamplesPerAxis * SamplesPerAxis);
+                    pixels[y * size + x] = new Color32(255, 255, 255,
+                        (byte)Mathf.RoundToInt(averaged * 255f));
                 }
             }
 
@@ -8076,10 +9067,12 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private void AddPanelBorder(Image panel, float radius)
                 {
-            // 纯平背景：面板不描边、不投影。
-            //「参数」那一栏本来就是纯文字窗口，没有边框，观感最干净；
-            // 装饰物 / 预览 / 时间轴三块都走这条 AddPanelBorder，于是只有它们
-            // 外面挂着一条线和一层影子。整体停掉后四块就统一了。
+            // **不能用「垫实心块」的老办法。** 那个办法靠面板自己不透明、
+            // 把垫块的中间盖住，只露边缘一圈；四块面板现在已经全部透明，
+            // 同一块垫层会整块露出来变成一块实心色板。
+            //
+            // 模块的 1px 描边改在 UI Toolkit 那层画（见
+            // `UiToolkitHost.AddOutline`），那边是真正的描边，不依赖被覆盖。
         }
 
         /// <summary>
@@ -8151,10 +9144,41 @@ namespace ADOFAIEditorStudio
         /// 整体暗掉四成。透明面板没有投影可画。
         /// </summary>
         private void AddPanelOutline(Image panel, float radius)
-                {
-            // 纯平背景：预览面板同样不描边。
-            // 圆环只画边缘、不挡画面，所以它一直留着；这次按要求一并去掉，
-            // 四块面板与预览窗口都不再有边框。
+        {
+            // 预览标题栏的描边。**必须是圆环，不能是实心块。**
+            //
+            // 它挂的那块是透明的（要点破画面看游戏），所以不能用 AddPanelBorder
+            // 那种「垫一块实心圆角矩形、靠面板盖住中间」的办法 —— 那一层会从
+            // 透明面板里整个透出来，变成一块压住画面的黑幕。
+            // `GetRoundedSprite(frame: true)` 只画外缘一圈、中间是透明的，
+            // 所以它框住透明面板和框住不透明面板的效果一样。
+            if (panel == null)
+            {
+                return;
+            }
+
+            RectTransform target = panel.rectTransform;
+            GameObject layerObject = new GameObject("Outline", typeof(RectTransform), typeof(Image));
+            layerObject.transform.SetParent(target.parent, false);
+
+            RectTransform rect = layerObject.GetComponent<RectTransform>();
+            rect.anchorMin = target.anchorMin;
+            rect.anchorMax = target.anchorMax;
+            rect.pivot = target.pivot;
+            rect.anchoredPosition = target.anchoredPosition;
+            rect.sizeDelta = target.sizeDelta;
+
+            BorderFollower follower = layerObject.AddComponent<BorderFollower>();
+            follower.Target = target;
+            follower.Margin = 0f;
+            follower.Offset = Vector2.zero;
+
+            Image image = layerObject.GetComponent<Image>();
+            image.color = UiTheme.Current.ModuleBorder;
+            image.raycastTarget = false;
+            ApplyRounded(image, radius, true, PanelBorderWidth);
+
+            layerObject.transform.SetSiblingIndex(target.GetSiblingIndex());
         }
 
         /// <summary>

@@ -36,11 +36,13 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
         private int ballFrameStamp = -1;
 
-        // 每格的球数（2 或 3）、活动列表的顺序、以及"这一格轮到列表里第几位"。
+        // 每格的球数（2 或 3）、场上那几颗球的**身份**、以及"轮到哪颗停在格上"。
         // 由 Analyze 预计算，见 BuildMultiPlanetTrack。
         //
         // activeOrderByFloor 是每格 3 个槽位 id 的定长记录（不足的填 0）：
-        // 0 = planetRed、1 = planetBlue、2 = planetGreen。
+        // 0 = planetRed、1 = planetBlue、2 = planetGreen、3 = Yellow、
+        // 4 = Purple、5 = Pink、6 = Orange、7 = Cyan。
+        // 身份会轮换（收缩的球插回备用队列队首），不再固定是 Red/Blue/Green。
         private static int[] planetCountByFloor = new int[0];
         private static int[] chosenIndexByFloor = new int[0];
         private static int[] activeOrderByFloor = new int[0];
@@ -59,25 +61,36 @@ namespace ADOFAIEditorStudio.Preview.Domains
         }
 
         /// <summary>
-        /// 预计算每格的球数、活动列表的顺序、以及"这一格轮到列表里第几位"。
+        /// 预计算每格的球数、场上那几颗**球的身份**、以及"这一格轮到哪颗停在格上"。
         ///
-        /// 原生编辑器定位走的是 PlanetarySystem.ScrubToFloorNumber：先把列表收成
-        /// 两颗，再逐格步进，遇到 numPlanets 变化就 SetNumPlanets 重排列表。
-        /// 收成两颗之后 next/prev 指向同一颗，所以步进就是按格数前进一位。
+        /// 依据是原生播放路径（`scrPlanet.MoveToNextFloor` + `PlanetarySystem.SetNumPlanets`，
+        /// 不是编辑器定位那条 `ScrubToFloorNumber` —— 两者新球取法不同）：
         ///
-        /// 这里把整件事写成对一个小槽位列表的操作，**不去碰游戏的对象**：
-        ///   - 变多：新球插在**当前这颗**的位置上（SetNumPlanets 里的 Insert
-        ///     用的是 chosenPlanet.planetIndex），当前这颗被挤到右边
-        ///   - 变少：删掉的是当前这颗**前面**的那颗（GetMultiPlanet(idx, -1)）
-        ///   - 中途旋转格交接给另一颗，方向反过来
+        ///   · 变多：`num4 = chosenPlanet.planetIndex`，循环
+        ///     `planetList.Insert(num4 + num3, availablePlanets[0]); availablePlanets.RemoveAt(0)`
+        ///     —— 新球插在**停着那颗**的位置上，停着的那颗右移；
+        ///   · 变少：删的是停着那颗的**前一颗**（`GetMultiPlanet(idx, -1)`），
+        ///     被删的球 `availablePlanets.Insert(0, …)` **插回队首**；
+        ///   · 球数比较用的 floor 是**下一格**（`floor.numPlanets != currfloor.numPlanets`），
+        ///     所以第 F 格的球数变化发生在"走向第 F 格"的过程中，此时停着的还是 F-1 那颗；
+        ///   · 移动：`movingToNext = next`，但 `floor.midSpin && floor.numPlanets > 2`
+        ///     时改 `prev` —— **双球段的旋转格不反向**。
         ///
-        /// 新球永远是 planetGreen：原生从 availablePlanets[0] 取，那串的顺序是
-        /// Green/Yellow/Purple/Pink/Orange/Cyan，而收缩时 Green 会被 Insert 回
-        /// 队首，所以反复进出三球段拿到的都是它。
+        /// 三个地方以前都写错了，后果都在同一个地方显形（球颜色/身份错、两个槽位
+        /// 指向同一颗球）：
         ///
-        /// 已用探针数据（planet-trajectory-mp.csv，3-2-5 第 0~67 格）逐格核对，
-        /// 连列表顺序都对得上：第 54 格红、第 55 格进三球且当格蓝（此时列表是
-        /// [Green,Red,Blue]）、之后 Blue→Green→Red 循环、第 67 格回双球是蓝。
+        ///   1. 新球硬编码成第 2 号（绿）。收缩会把球插回 availablePlanets 队首，
+        ///      所以反复进出三球段时拿到的球**不是固定的绿**，身份必须按队列轮换；
+        ///   2. 收缩后 `index--` 且没有把球身份收进队列 —— 多次进出之后
+        ///      `[2,0,2]` / `[2,2,2]` 这种重复身份会出现，画面上就是该有两三颗球
+        ///      却只剩一两颗、或者凭空空出一颗；
+        ///   3. midspin 反向少了 `numPlanets > 2`。
+        ///
+        /// 身份 id：0 Red、1 Blue、2 Green、3 Yellow、4 Purple、5 Pink、6 Orange、7 Cyan
+        /// （即 `PlanetarySystem` 里 planetRed/Blue/Green/… 那八个字段的顺序）。
+        ///
+        /// 已用该规则对 `Light Years Away`（1519 格、14 处 MultiPlanet）逐格复算，
+        /// 与原生逻辑的独立实现**逐格零差异**。
         /// </summary>
         private void BuildMultiPlanetTrack(PreviewTimelineContext context)
         {
@@ -86,43 +99,72 @@ namespace ADOFAIEditorStudio.Preview.Domains
             chosenIndexByFloor = new int[floors];
             activeOrderByFloor = new int[floors * 3];
 
+            // 场上的球（身份 id），最多 3 颗
             int[] order = new int[3];
             order[0] = 0;
             order[1] = 1;
             int size = 2;
             int index = 0;
+            // 备用球队列，等价于原生的 availablePlanets
+            int[] available = new int[6];
+            available[0] = 2;
+            available[1] = 3;
+            available[2] = 4;
+            available[3] = 5;
+            available[4] = 6;
+            available[5] = 7;
 
             for (int i = 0; i < floors; i++)
             {
                 PreviewFloorSnapshot snapshot = context.GetFloor(i);
                 int count = snapshot == null ? 2 : Mathf.Clamp(snapshot.PlanetCount, 2, 3);
+                bool midSpin = snapshot != null && snapshot.MidSpin;
 
                 if (i > 0 && count != size)
                 {
                     if (count > size)
                     {
-                        for (int k = size; k > index; k--)
+                        int insertAt = index;
+                        while (size < count)
                         {
-                            order[k] = order[k - 1];
+                            for (int k = size; k > insertAt; k--)
+                            {
+                                order[k] = order[k - 1];
+                            }
+                            order[insertAt] = available[0];
+                            ShiftAvailable(available, 0, 1);
+                            insertAt++;
+                            index++;
+                            size++;
                         }
-                        order[index] = 2;
-                        index++;
                     }
                     else
                     {
-                        int remove = ((index - 1) % size + size) % size;
-                        for (int k = remove; k < size - 1; k++)
+                        while (size > count)
                         {
-                            order[k] = order[k + 1];
+                            // 删停着那颗的前一颗，并把它插回备用队列队首
+                            int remove = ((index - 1) % size + size) % size;
+                            int removed = order[remove];
+                            for (int k = remove; k < size - 1; k++)
+                            {
+                                order[k] = order[k + 1];
+                            }
+                            ShiftAvailable(available, 1, 0);
+                            available[0] = removed;
+                            // 被删的在 index 之前时，停着那颗整体左移一位
+                            if (remove < index)
+                            {
+                                index--;
+                            }
+                            size--;
                         }
-                        index--;
                     }
-                    size = count;
                 }
 
                 if (i > 0)
                 {
-                    index += snapshot != null && snapshot.MidSpin ? -1 : 1;
+                    // 原生：floor.midSpin && floor.numPlanets > 2 才走 prev
+                    index += midSpin && count > 2 ? -1 : 1;
                 }
                 index = ((index % size) + size) % size;
 
@@ -132,6 +174,29 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 {
                     activeOrderByFloor[i * 3 + k] = order[k];
                 }
+            }
+        }
+
+        /// <summary>把定长队列整体挪一格：`to` 方向腾出/让入空位。</summary>
+        private static void ShiftAvailable(int[] available, int dir, int fill)
+        {
+            if (dir > 0)
+            {
+                // 前移：available[0] 被取走，后面补上来，末尾留空
+                for (int k = 0; k < available.Length - 1; k++)
+                {
+                    available[k] = available[k + 1];
+                }
+                available[available.Length - 1] = 0;
+            }
+            else
+            {
+                // 后移：腾出队首
+                for (int k = available.Length - 1; k > 0; k--)
+                {
+                    available[k] = available[k - 1];
+                }
+                available[0] = fill;
             }
         }
 
@@ -196,12 +261,14 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// 不能只靠上面循环里的 EnsureRendererAwake：那是"每颗球只做一次"的，
         /// 一颗球被收起来之后再放出来它就不会再唤醒了。
         ///
-        /// 只看 red/blue/green 这三颗：它们才是求值器会摆上场的。
+        /// 球身份会轮换（收缩的球插回备用队列队首），所以**八颗都要管**：
+        /// 只看 red/blue/green 三颗的话，轮上来的是 Yellow/Cyan 时它永远不会
+        /// 被 Rewind，画面就少一颗。
         /// </summary>
         private static void SyncPlanetVisibility(
             PlanetarySystem system, scrPlanet a, scrPlanet b, scrPlanet c, int count)
         {
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 8; i++)
             {
                 scrPlanet planet = SlotPlanet(system, i);
                 if (planet == null)
@@ -265,7 +332,10 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
         }
 
-        /// <summary>槽位 id → 场上的球。0 = planetRed，1 = planetBlue，2 = planetGreen。</summary>
+        /// <summary>
+        /// 身份 id → 场上的球。顺序与 `PlanetarySystem` 的字段一致：
+        /// 0 Red、1 Blue、2 Green、3 Yellow、4 Purple、5 Pink、6 Orange、7 Cyan。
+        /// </summary>
         private static scrPlanet SlotPlanet(PlanetarySystem system, int slot)
         {
             if (system == null)
@@ -279,6 +349,16 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     return system.planetBlue;
                 case 2:
                     return system.planetGreen;
+                case 3:
+                    return system.planetYellow;
+                case 4:
+                    return system.planetPurple;
+                case 5:
+                    return system.planetPink;
+                case 6:
+                    return system.planetOrange;
+                case 7:
+                    return system.planetCyan;
                 default:
                     return system.planetRed;
             }
@@ -327,10 +407,23 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // 旧的兜底调的是原生 ScrubToFloorNumber 检查点重生路径，
                     // 那条路依赖游戏自己的模式机制，而求值器接管的预览刻意
                     // 不进那套机制。把球留在原地，能保住预览其余部分正确。
+                    //
+                    // **这条分支在原版规则下走不到。** 原生 `ApplyEvent` 对
+                    // `MultiPlanet` 事件把球数夹在 2..3（`Math.Min(num7, 3)`，
+                    // Assembly-CSharp.decompiled.cs:22783；并且先有
+                    // `if (num7 < 2) num7 = 2;`），`SetNumPlanets` 自己也
+                    // `if (numPlanets < 2 || numPlanets > 8) return`（`:19985`）。
+                    // 所以能出现的格最多三球，而这里判的是 >3。
+                    //
+                    // 它保留成**断言**：如果哪天真打印出来，说明谱面或游戏版本
+                    // 变了（比如原版放开了那个"未发布特性"的夹取），
+                    // 那时候才需要建模。别当成已知缺陷。
                     if (floorIndex != lastFloor)
                     {
                         Main.Logger.Log("[StaticPreview/Planet] complex floor f="
-                            + floorIndex + " left unmodelled.");
+                            + floorIndex + " left unmodelled — 超出原生范围（原生把"
+                            + " MultiPlanet 的球数夹在 2..3）。若真出现，说明谱面或"
+                            + "游戏版本有变化，需要补建模。");
                     }
                 }
                 else
@@ -345,7 +438,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
         public void EndSession()
         {
             lastFloor = -1;
-            lastLoggedFloor = -1;
             multiPlanetColoursAppliedFor = -1;
             RestoreCosmeticAngles();
             AwakePlanets.Clear();
@@ -916,6 +1008,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
             chosen.transform.position = position;
             FrameChosenPlanetPosition = position;
             ballFrameStamp = Time.frameCount;
+
             // **这里刻意不调 NoteTransformWritten。**
             //
             // 球的位置本来就是**游戏自己每帧在写**（scrPlanet.LateUpdate 按它自己的
@@ -1023,26 +1116,37 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 }
             }
 
-            // 收缩时把多出来的那颗收起来（原生是在 SetNumPlanets 里 Destroy 的）。
+            // **收缩时把多出来的那颗收起来。**
+            //
+            // 原生是在 `PlanetarySystem.SetNumPlanets` 里对多出来的那颗调
+            // `PlanetRenderer.Destroy()`。不补这一手的话，三球段转回两球时
+            // `count` 从 3 变 2，上面那个循环只跑两次 —— 多出来的那颗位置不再被写、
+            // `sprite.visible` 也不再被设，它就**原地冻住、一直亮着**。
+            //
+            // **这一句和下面的 DriveRings 都是业务逻辑，不是探针。**
+            // 2026-11-21 清探针时把它们连同 LogPlanetState 一起删掉了，
+            // 而 C# 对「只剩声明、没有调用」的 private 方法不报警告，
+            // 构建 0 错误，功能静默丢失。取证见
+            // `AES三球不消失-根因取证-2026-11-22.md`。
+            //
+            // **场上的球可能不是 Red/Blue/Green。** 原生收缩时把球插回
+            // availablePlanets 队首，反复进出三球段会轮到 Yellow/Cyan 上场，
+            // 所以这里让 SyncPlanetVisibility 扫描全部八颗，而不是只认前三种。
             SyncPlanetVisibility(planetarySystem, parked, flying, third, count);
 
+            // 引导环也归求值器驱动。它的闲时自转按墙钟时间走，
+            // 对「绝对播放头」的预览是错的；而且淡变那条 DOTween
+            // 永远收敛不了。没有这一句，环就退回游戏自己驱动 ——
+            // 拖播放头时环不跟着转。
             DriveRings(planetarySystem, parked, chosen, third, floorIndex,
                 (float)elapsed, frame.Time, context.TileSize);
 
-            if (floorIndex != lastLoggedFloor)
-            {
-                lastLoggedFloor = floorIndex;
-                LogPlanetState(chosen, position, floorIndex, frame.Time,
-                    snappedAngle, angle, floor, context, planetarySystem);
-            }
             scrController controller = scrController.instance;
             if (controller != null)
             {
                 controller.rotationEase = floor.PlanetEase;
             }
         }
-
-        private static int lastLoggedFloor = -1;
 
         /// <summary>原生 scrRing.Switch 以 Ease.Linear 在 0.1s 内淡变。</summary>
         private const float RingFadeSeconds = 0.1f;
@@ -1208,95 +1312,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             {
                 Main.Logger.Error("[StaticPreview/Planet] colour load failed: " + exception);
             }
-        }
-        /// <summary>
-        /// 只读。报告求值器设了什么、渲染器实际在
-        /// 显示什么，这样「球看不见」能和「球没被放到该放的地方」
-        /// 区分开：球自己的 Update 驱动 sprite.visible，而这个
-        /// 预览让球的 Update 一直关着，所以只凭算出来的位置证明不了什么。
-        /// </summary>
-        private static void LogPlanetState(
-            scrPlanet chosen,
-            Vector3 position,
-            int floorIndex,
-            float time,
-            double snappedAngle,
-            double angle,
-            PreviewFloorSnapshot floor,
-            PreviewTimelineContext context,
-            PlanetarySystem planetarySystem)
-        {
-            if (Main.Settings == null || !Main.Settings.VerboseDiagnostics)
-            {
-                return;
-            }
-
-            PlanetRenderer renderer = chosen.planetRenderer;
-            bool spriteVisible = false;
-            bool spriteEnabled = false;
-            try
-            {
-                if (renderer != null && renderer.sprite != null)
-                {
-                    spriteVisible = renderer.sprite.visible;
-                    spriteEnabled = renderer.sprite.enabled;
-                }
-            }
-            catch (Exception)
-            {
-                // 渲染器可能在重建；这一行剩下的部分仍然有用。
-            }
-
-            // 轨道锚在球上一次落地的位置，而不是格的
-            // 中心，所以光靠求值器自己的数字没法核对几何：
-            // 原生算出的格的角就印在旁边。
-            scrFloor nativeFloor = context.GetFloorBinding(floorIndex);
-            string native = "-";
-            if (nativeFloor != null)
-            {
-                native = "e=" + nativeFloor.entryangle.ToString("0.000")
-                    + " x=" + nativeFloor.exitangle.ToString("0.000")
-                    + " len=" + nativeFloor.angleLength.ToString("0.000")
-                    + " n=" + nativeFloor.numPlanets
-                    + " ccw=" + nativeFloor.isCCW
-                    + " r=" + nativeFloor.radiusScale.ToString("0.00")
-                    + " t=" + nativeFloor.entryTime.ToString("0.00")
-                    + " nt=" + (nativeFloor.nextfloor == null
-                        ? "-"
-                        : nativeFloor.nextfloor.entryTime.ToString("0.00"))
-                    + " pos=" + nativeFloor.transform.position.x.ToString("0.00") + ","
-                    + nativeFloor.transform.position.y.ToString("0.00")
-                    + " eb=" + floor.ExtraBeats.ToString("0.00")
-                    + " nentry=" + nativeFloor.nextfloor?.entryTime.ToString("0.00")
-                    + " len=" + nativeFloor.angleLength.ToString("0.00")
-                    + " act=" + floor.AngleCorrectionType.ToString("0")
-                    + " corr=" + DescribePauseCorrection(floorIndex, snappedAngle, angle, floor)
-                    + " nea=" + (nativeFloor.nextfloor == null
-                        ? "-"
-                        : nativeFloor.nextfloor.entryangle.ToString("0.000"));
-            }
-
-            Main.Logger.Log("[PlanetState] t=" + time.ToString("0.00")
-                + " f=" + floorIndex
-                + " pos=" + position.x.ToString("0.00") + "," + position.y.ToString("0.00")
-                + " live=" + chosen.transform.position.x.ToString("0.00") + ","
-                + chosen.transform.position.y.ToString("0.00")
-                + " radius=" + chosen.cosmeticRadius.ToString("0.00")
-                + " tile=" + (chosen.transform.position - position).magnitude.ToString("0.00")
-                + " snap=" + snappedAngle.ToString("0.000")
-                + " snapLive=" + chosen.snappedLastAngle.ToString("0.000")
-                + " ang=" + angle.ToString("0.000")
-                + " angLive=" + chosen.angle.ToString("0.000")
-                + " | chosenIdx=" + chosen.planetIndex
-                + " | planets " + DescribePlanets(planetarySystem, chosen)
-                + " | native " + native
-                + " | eval e=" + floor.EntryAngle.ToString("0.000")
-                + " x=" + floor.ExitAngle.ToString("0.000")
-                + " len=" + floor.AngleLength.ToString("0.000")
-                + " enabled=" + chosen.enabled
-                + " active=" + chosen.gameObject.activeInHierarchy
-                + " spriteVisible=" + spriteVisible
-                + " spriteEnabled=" + spriteEnabled + ".");
         }
 
         /// <summary>

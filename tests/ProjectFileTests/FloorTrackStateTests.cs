@@ -25,6 +25,51 @@ namespace ADOFAIEditorStudio.Tests
             TestEmptyFloorUsesBaseline();
             TestEachChannelIsIndependent();
             TestChannelsCanDifferAtSameTime();
+            TestSettledPoseIsCached();
+        }
+
+        /// <summary>
+        /// 缓存判据是「此刻有没有事件正在插值」，不是「所有事件都跑完了」。
+        ///
+        /// 后者在本谱上一败涂地（域耗时 0.710→0.700）：绝大多数格的事件
+        /// 都在播放头后面还没开始，按那个判据全算没收敛。
+        /// </summary>
+        private static void TestSettledPoseIsCached()
+        {
+            FloorTrackState state = new FloorTrackState();
+            state.SetBaseline(0f, 0f, 0f, 100f, 100f, 1f);
+            // 第 2 秒才开始、跑 2 秒的位移：0 → 10，第 4 秒到终值。
+            state.PositionX.Add(2d, 2f, 10f, Linear);
+            state.Sort();
+
+            // 事件还没开始：常量（baseline），可缓存。
+            Program.CheckNear(0f, state.EvaluatePose(0.5).X, 0.001f, "事件前应为基线");
+            // 插值中：不可缓存，每个时间点都要给出不同的值。
+            Program.CheckNear(2.5f, state.EvaluatePose(2.5f).X, 0.001f, "四分之一处应为 2.5");
+            Program.CheckNear(5f, state.EvaluatePose(3f).X, 0.001f, "半程应为 5");
+            Program.CheckNear(7.5f, state.EvaluatePose(3.5f).X, 0.001f, "四分之三处应为 7.5");
+            // 跑完之后：常量，可缓存。
+            Program.CheckNear(10f, state.EvaluatePose(4f).X, 0.001f, "跑完应为终值 10");
+            Program.CheckNear(10f, state.EvaluatePose(99f).X, 0.001f, "远晚于终点也应是 10");
+            // 退回插值区：缓存不能污染。
+            Program.CheckNear(5f, state.EvaluatePose(3f).X, 0.001f, "退回半程仍应为 5");
+            Program.CheckNear(0f, state.EvaluatePose(1f).X, 0.001f, "退回事件前应为基线");
+
+            // 全部无事件的格子：任何时刻都是 baseline，全程命中缓存。
+            FloorTrackState empty = new FloorTrackState();
+            empty.SetBaseline(7f, 8f, 0f, 100f, 100f, 1f);
+            Program.CheckNear(7f, empty.EvaluatePose(0.0).X, 0.001f, "空格：X 等于基线");
+            Program.CheckNear(7f, empty.EvaluatePose(1234.5).X, 0.001f, "空格：任意时刻都是基线");
+
+            // 两条事件中间的空隙：也是常量，取前一条的终值。
+            FloorTrackState gap = new FloorTrackState();
+            gap.SetBaseline(0f, 0f, 0f, 100f, 100f, 1f);
+            gap.PositionX.Add(0d, 1f, 10f, Linear);
+            gap.PositionX.Add(5d, 1f, 20f, Linear);
+            gap.Sort();
+            Program.CheckNear(10f, gap.EvaluatePose(2f).X, 0.001f, "两段之间应停在前一段终值");
+            Program.CheckNear(10f, gap.EvaluatePose(4.9f).X, 0.001f, "空隙末尾仍是 10");
+            Program.CheckNear(20f, gap.EvaluatePose(6f).X, 0.001f, "第二段跑完应为 20");
         }
 
         private static void TestEmptyFloorUsesBaseline()

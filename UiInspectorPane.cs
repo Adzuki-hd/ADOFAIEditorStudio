@@ -87,6 +87,15 @@ namespace ADOFAIEditorStudio
         private string lastPage;
 
         /// <summary>
+        /// 上一次重建时「哪些行该出现」的指纹。
+        ///
+        /// `showIf` / `hideIf` 依赖的是**别的参数**：那些参数一改，该出现哪些行
+        /// 就变了，但 `target` 没换、宽度没变，`Poll` 察觉不到 —— 于是面板会一直
+        /// 停在旧的行的集合上。这里每帧对一遍指纹，只有真的变了才重排。
+        /// </summary>
+        private int builtVisibilitySignature;
+
+        /// <summary>
         /// 固定显示哪一页设置。`None` = 跟着 overlay 的当前选中走（老行为）。
         ///
         /// **传送带式左栏用这个**：6 个设置页各建一个实例、各自钉死一页，
@@ -324,6 +333,46 @@ namespace ADOFAIEditorStudio
                 pendingRatingRebuild = false;
                 Rebuild();
             }
+            // `showIf` / `hideIf` 依赖别的参数：那些参数一改，该出现哪些行就变了。
+            // 重排会重建控件、收起弹层，所以只在**指纹真的变了**的时候做。
+            else if (target != null && ComputeVisibilitySignature() != builtVisibilitySignature)
+            {
+                Rebuild();
+            }
+        }
+
+        /// <summary>
+        /// 当前「哪些行该出现」的指纹。逐键累加，不拼字符串。
+        ///
+        /// 要覆盖**全部**属性而不只是已经建出来的行：某个原本藏着的属性
+        /// 变成该显示了，它根本不在 `visible` 里，只看 `visible` 是察觉不到的。
+        /// 静态就不显示的（`invisible`、隐藏控件、分组开关）跳过，免得为
+        /// 跟显示无关的变化白重建一次。
+        /// </summary>
+        private int ComputeVisibilitySignature()
+        {
+            if (target == null || target.info == null || target.info.propertiesInfo == null)
+            {
+                return 0;
+            }
+            int hash = 17;
+            foreach (KeyValuePair<string, ADOFAI.PropertyInfo> pair in target.info.propertiesInfo)
+            {
+                ADOFAI.PropertyInfo info = pair.Value;
+                if (info == null || string.IsNullOrEmpty(info.name)
+                    || info.invisible || info.controlType == ControlType.Hidden
+                    || (info.controlType == ControlType.ToggleGroup
+                        && info.type != PropertyType.Bool))
+                {
+                    continue;
+                }
+                if (!RowShown(info))
+                {
+                    continue;
+                }
+                hash = hash * 31 + pair.Key.GetHashCode();
+            }
+            return hash;
         }
 
         /// <summary>这一帧发现评分数变了，需要重建整块（星星是按钮，改不了文本）。</summary>
@@ -461,8 +510,15 @@ namespace ADOFAIEditorStudio
                     // 让原来的占位行露出来 —— 也好过整块消失。
                 }
 
+                // **布尔属性也被标成 `ToggleGroup`，不能连它一起过滤。**
+                //
+                // 原版 `Bool` 画的是 `PropertyControl_Bool`（开/关两个按钮），
+                // 不是分组开关。一律过滤的话，装饰物的 `lockRotation` /
+                // `lockScale` / `stickToFloor` / `syncFloorDepth` 这些开关
+                // 一个都出不来 —— `BuildBool` 成了永远走不到的死代码。
                 if (info.invisible || info.controlType == ControlType.Hidden
-                    || info.controlType == ControlType.ToggleGroup)
+                    || (info.controlType == ControlType.ToggleGroup
+                        && info.type != PropertyType.Bool))
                 {
                     continue;
                 }
@@ -472,6 +528,46 @@ namespace ADOFAIEditorStudio
                 }
 
                 visible.Add(pair);
+            }
+
+            // **`showIf` / `hideIf` 命中的行整行不画。**
+            //
+            // 原版 `CheckIfShown` 为假时是 `SetActive(false)`，不是变灰；
+            // 灰条留在面板上等于多出一行原版根本不存在的东西。
+            //
+            // 放在最后统一过一遍，是因为上面几条分支（滤镜展开、普通属性）
+            // 都会往 `visible` 里塞东西，各自加一遍容易漏。
+            for (int i = visible.Count - 1; i >= 0; i--)
+            {
+                if (!RowShown(visible[i].Value))
+                {
+                    visible.RemoveAt(i);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 这一行现在该不该出现。
+        ///
+        /// 分组参数传 `info.groupName`：原版按子标签分组、一次只显示一组，
+        /// 我们是一屏全铺，这样那条分组判定恒成立。
+        ///
+        /// 判定出岔子（元数据引用了不存在的键之类）一律当成「该显示」——
+        /// 少藏一行只是不好看，错藏一行会让作者以为参数丢了。
+        /// </summary>
+        private bool RowShown(ADOFAI.PropertyInfo info)
+        {
+            if (info == null || target == null)
+            {
+                return true;
+            }
+            try
+            {
+                return info.CheckIfShown(target, info.groupName);
+            }
+            catch (Exception)
+            {
+                return true;
             }
         }
 
@@ -668,6 +764,8 @@ namespace ADOFAIEditorStudio
             lastBuiltWidth = width;
             LayoutScroll();
             CollectVisible();
+            // 记下这一次是按哪套「该出现的行」建出来的，供每帧比对。
+            builtVisibilitySignature = ComputeVisibilitySignature();
 
             bool hasTarget = target != null && target.info != null
                 && target.info.propertiesInfo != null;
@@ -753,7 +851,7 @@ namespace ADOFAIEditorStudio
             headerLayer = null;
         }
 
-        /// <summary>顶部：生效/不生效 + 可见 + 装饰物预览。返回它占掉的高度。</summary>
+        /// <summary>顶部：生效/不生效 + 装饰物预览。返回它占掉的高度。</summary>
         private float BuildHeader()
         {
             // 没选中事件时 ImGui 那边连开关都不画，这里照做。
@@ -787,66 +885,59 @@ namespace ADOFAIEditorStudio
             const float trackWidth = 46f;
             const float trackHeight = 22f;
             const float afterLabel = 4f;
-            const float betweenGroups = 20f;
 
-            TextMeshProUGUI label = CreateText("Label", host, 0f, 0f, labelWidth, 28f,
-                target != null && target.active ? "生效" : "不生效", 12f,
-                TextSecondary, TextAlignmentOptions.MidlineLeft);
-            label.raycastTarget = false;
+            // **装饰物事件没有「生效」这个开关。**
+            //
+            // 原版装饰物只有可见 / 锁定两种状态，压根没有 active 这一说；
+            // 而 `scnEditor.EnableEvent` 会调 `ApplyEventsToFloors`，
+            // 那个置 `refreshDecSprites`，下一帧整表重建装饰物时
+            // **跳过 active=false 的那些** —— 于是那个装饰物对象被物理删掉，
+            // 原版列表和选择路径全都解引用空对象（选不中、列表条目异常），
+            // 而且 active 会写进谱面，重开也救不回来。
+            bool isDecoration = target != null && target.info != null
+                && target.info.isDecoration;
 
-            float trackX = labelWidth + afterLabel;
-            RectTransform track = CreateRect("Track", host, trackX, 3f,
-                trackWidth, trackHeight);
-            Image trackImage = track.gameObject.AddComponent<Image>();
-            trackImage.color = target != null && target.active
-                ? new Color(1f, 1f, 1f, 0.18f) : Hairline;
-            trackImage.raycastTarget = true;
-            Image knob = CreateImage("Knob", track,
-                target != null && target.active ? 24f : 3f, 3f, 16f, 16f, Accent);
-            knob.raycastTarget = false;
-
-            Button button = track.gameObject.AddComponent<Button>();
-            button.targetGraphic = trackImage;
-            button.transition = Selectable.Transition.None;
-            button.onClick.AddListener(delegate
+            // 已经被写坏的谱面：给一条恢复入口，别的都不画（对象都不在了，
+            // 原版 UpdateEventVisibility 会在里面解引用空对象）。
+            if (isDecoration && !target.active)
             {
-                if (target != null)
+                CreateText("BrokenLabel", host, 0f, 0f, 200f, 28f,
+                    "已停用，原版看不到它", 12f, TextMuted,
+                    TextAlignmentOptions.MidlineLeft).raycastTarget = false;
+                CreateButton(host, 206f, 3f, 56f, 22f, "恢复", delegate
                 {
-                    panel.SetEventActive(target, !target.active);
+                    panel.SetEventActive(target, true);
                     Rebuild();
-                }
-            });
+                });
+                return y + 28f + CardPad;
+            }
 
-            // 装饰物才有"可见"，值就是谱面里的 visible。
-            if (target != null && target.info != null && target.info.propertiesInfo != null
-                && target.info.propertiesInfo.ContainsKey("visible"))
+            if (!isDecoration)
             {
-                bool visibleValue = EditorPropertyPanel.SafeGet(target, "visible", true);
+                TextMeshProUGUI label = CreateText("Label", host, 0f, 0f, labelWidth, 28f,
+                    target != null && target.active ? "生效" : "不生效", 12f,
+                    TextSecondary, TextAlignmentOptions.MidlineLeft);
+                label.raycastTarget = false;
 
-                float textX = trackX + trackWidth + betweenGroups;
-                TextMeshProUGUI visibleLabel = CreateText("VisibleLabel", host,
-                    textX, 0f, 34f, 28f, "可见", 12f, TextMuted,
-                    TextAlignmentOptions.MidlineLeft);
-                visibleLabel.raycastTarget = false;
-
-                float visibleTrackX = textX + 34f + 2f;
-                RectTransform visibleHost = CreateRect("Visible", host,
-                    visibleTrackX, 3f, trackWidth, trackHeight);
-                Image visibleTrack = visibleHost.gameObject.AddComponent<Image>();
-                visibleTrack.color = visibleValue
+                float trackX = labelWidth + afterLabel;
+                RectTransform track = CreateRect("Track", host, trackX, 3f,
+                    trackWidth, trackHeight);
+                Image trackImage = track.gameObject.AddComponent<Image>();
+                trackImage.color = target != null && target.active
                     ? new Color(1f, 1f, 1f, 0.18f) : Hairline;
-                visibleTrack.raycastTarget = true;
-                Image visibleKnob = CreateImage("Knob", visibleHost,
-                    visibleValue ? 24f : 3f, 3f, 16f, 16f, Accent);
-                visibleKnob.raycastTarget = false;
-                Button visibleButton = visibleHost.gameObject.AddComponent<Button>();
-                visibleButton.targetGraphic = visibleTrack;
-                visibleButton.transition = Selectable.Transition.None;
-                visibleButton.onClick.AddListener(delegate
+                trackImage.raycastTarget = true;
+                Image knob = CreateImage("Knob", track,
+                    target != null && target.active ? 24f : 3f, 3f, 16f, 16f, Accent);
+                knob.raycastTarget = false;
+
+                Button button = track.gameObject.AddComponent<Button>();
+                button.targetGraphic = trackImage;
+                button.transition = Selectable.Transition.None;
+                button.onClick.AddListener(delegate
                 {
                     if (target != null)
                     {
-                        CommitValue(target, "visible", !visibleValue);
+                        panel.SetEventActive(target, !target.active);
                         Rebuild();
                     }
                 });
@@ -1058,17 +1149,7 @@ namespace ADOFAIEditorStudio
             row.EnableCheck.text = disabled ? string.Empty : "✓";
             row.EnableCheck.color = disabled ? TextMuted : TextSecondary;
 
-            // **禁用要看得出来、也要真的改不动。**
-            //
-            // 只把 ✓ 去掉太轻了：勾完看不出区别，就以为「勾选框是摆设」。
-            // 所以标签和值一起压暗，并让值那一块整块不接交互 —— 滑块拖不动、
-            // 输入框点不进去、开关点不亮。想改先勾回来，和原生面板一致。
-            row.Label.color = disabled ? TextMuted : TextSecondary;
-            if (row.ValueGroup != null)
-            {
-                row.ValueGroup.interactable = !disabled;
-                row.ValueGroup.alpha = disabled ? 0.45f : 1f;
-            }
+            ApplyEnabledState(row, info);
 
             // **勾选框要和行中线对齐。** 它建的时候是钉在 y=0 的固定 22 高，
             // 宽排法行高 44、窄排法 66，不重新摆就贴在行顶（用户看到的就是
@@ -1113,6 +1194,84 @@ namespace ADOFAIEditorStudio
             }
 
             BuildValue(row, info, key, row.ValueHost, row.ValueHost.sizeDelta.x);
+        }
+
+        /// <summary>
+        /// 这一行现在能不能改 —— 不能就压暗、并且真的点不动。
+        ///
+        /// **两个来源，缺一不可：**
+        ///
+        /// 1. `canBeDisabled` 那个「生效/不生效」勾选框（作者自己能勾掉）。
+        /// 2. 属性元数据里的 `enableIf` / `disableIf` 条件 —— 原版每个控件
+        ///    在 `PropertyControl.UpdateEnabled` 里都会拿
+        ///    `PropertyInfo.CheckIfEnabled` 问一次，条件不满足就灰掉。
+        ///
+        /// 第 2 条是这里原先缺的：条件不满足的项照样白着、照样能输入，
+        /// 值写进去不生效，用户看到的就是「输完弹回来」。
+        ///
+        /// 分组参数传 `info.groupName` 而不是 null：原版按标签分组、一次只显示
+        /// 一组；我们是一屏全铺，按自己的组名传进去正好让那条分组判定恒成立。
+        ///
+        /// **每帧都要重算**，不能只在 `BindRow` 里算一次 —— 条件依赖的是别的
+        /// 参数，作者改完控制项之后这一行必须立刻跟着变灰或变白。
+        /// </summary>
+        private void ApplyEnabledState(Row row, ADOFAI.PropertyInfo info)
+        {
+            if (row == null)
+            {
+                return;
+            }
+
+            bool byToggle = false;
+            bool byCondition = false;
+            if (info != null && target != null)
+            {
+                byToggle = info.canBeDisabled
+                    && EditorPropertyPanel.IsDisabled(target, info.name);
+                byCondition = !CheckEnabled(info);
+            }
+            bool disabled = byToggle || byCondition;
+
+            // **批量里只有一部分事件有这一项时也压暗。**
+            //
+            // 批量行取的是并集，混选时这一行照样画出来，但改下去只有一部分
+            // 事件会真的变。不提前说一声，作者看到的就是「改了没反应」——
+            // 写入那一刻还会再弹一句（见 `CommitBatch`）。
+            bool partial = panel != null && panel.InBatch && info != null
+                && panel.BatchIsPartial(info.name);
+
+            row.Label.color = disabled || partial ? TextMuted : TextSecondary;
+            if (row.EnableButton != null)
+            {
+                // **只锁"条件不允许"，不能锁"作者自己勾掉"的那一种。**
+                //
+                // 勾掉本身就是按这个勾选框完成的 —— 把勾选框自己也锁死，
+                // 作者就再也勾不回来了。而 `canBeDisabled` 的属性大多默认
+                // 是关的，于是表现成「很多参数无法勾选」。
+                row.EnableButton.interactable = !byCondition;
+            }
+            if (row.ValueGroup != null)
+            {
+                row.ValueGroup.interactable = !disabled;
+                row.ValueGroup.alpha = disabled ? 0.45f : 1f;
+            }
+        }
+
+        /// <summary>
+        /// 问一次原版的启用判定。**出任何岔子都当成「可用」** ——
+        /// 元数据里引用了不存在的键时 `CheckIfEnabled` 会抛，
+        /// 那种情况下宁可让作者能改，也不要把整行无缘无故锁死。
+        /// </summary>
+        private bool CheckEnabled(ADOFAI.PropertyInfo info)
+        {
+            try
+            {
+                return info.CheckIfEnabled(target, info.groupName);
+            }
+            catch (Exception)
+            {
+                return true;
+            }
         }
 
         /// <summary>
@@ -1209,8 +1368,7 @@ namespace ADOFAIEditorStudio
                                     return;
                                 }
                                 float parsed;
-                                if (float.TryParse(text, NumberStyles.Float,
-                                    CultureInfo.InvariantCulture, out parsed))
+                                if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                                 {
                                     CommitValue(target, key, Mathf.RoundToInt(parsed));
                                 }
@@ -1239,8 +1397,7 @@ namespace ADOFAIEditorStudio
                                     return;
                                 }
                                 float parsed;
-                                if (float.TryParse(text, NumberStyles.Float,
-                                    CultureInfo.InvariantCulture, out parsed))
+                                if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                                 {
                                     CommitValue(target, key, parsed);
                                 }
@@ -1352,7 +1509,13 @@ namespace ADOFAIEditorStudio
             Button button = rect.gameObject.AddComponent<Button>();
             button.targetGraphic = hit;
             button.transition = Selectable.Transition.None;
-            button.onClick.AddListener(delegate { CommitValue(target, key, !value); });
+            button.onClick.AddListener(delegate
+            {
+                CommitValue(target, key, !value);
+                // 勾选框是建行时按当时的值画出来的，点了不会自己翻转 ——
+                // `RefreshValues` 没有 Bool 分支，所以这里重建一次。
+                Rebuild();
+            });
         }
 
         private void BuildFile(RectTransform host, float valueWidth,
@@ -1538,8 +1701,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         Vector2 current = EditorPropertyPanel.SafeGet(
                             target, info, Vector2.zero);
@@ -1558,8 +1720,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         Vector2 current = EditorPropertyPanel.SafeGet(
                             target, info, Vector2.zero);
@@ -1598,8 +1759,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         CommitValue(target, key,
                             new Tuple<float, float>(parsed, current.Item2));
@@ -1620,8 +1780,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         CommitValue(target, key,
                             new Tuple<float, float>(current.Item1, parsed));
@@ -1670,8 +1829,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         CommitValue(target, key, new Tuple<Vector2, Vector2>(
                             new Vector2(parsed, a.y), b));
@@ -1696,8 +1854,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         CommitValue(target, key, new Tuple<Vector2, Vector2>(
                             a, new Vector2(parsed, b.y)));
@@ -1723,8 +1880,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         CommitValue(target, key, new Tuple<Vector2, Vector2>(
                             new Vector2(a.x, parsed), b));
@@ -1748,8 +1904,7 @@ namespace ADOFAIEditorStudio
                         return;
                     }
                     float parsed;
-                    if (float.TryParse(text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out parsed))
+                    if (EditorPropertyPanel.TryParseNumber(text, out parsed))
                     {
                         CommitValue(target, key, new Tuple<Vector2, Vector2>(
                             a, new Vector2(b.x, parsed)));
@@ -1899,8 +2054,13 @@ namespace ADOFAIEditorStudio
             // 事件点「编辑」什么都不发生 —— 用户看到的就是"浮窗打不开"。
             if (slot == 3)
             {
-                // 预览走共用宿主（`ParticlePreviewHost`），面板是 uGUI 浮窗。
-                UiParticleWindow.Open(target);
+                // 预览走共用宿主（`ParticlePreviewHost`）。**先试 UI Toolkit 版**，
+                // 建不出来才退回 uGUI 那扇 —— 和参数栏同一套并存策略。
+                UiToolkitParticleWindow.Open(target);
+                if (!UiToolkitParticleWindow.IsOpen)
+                {
+                    UiParticleWindow.Open(target);
+                }
                 return;
             }
 
@@ -1938,8 +2098,11 @@ namespace ADOFAIEditorStudio
                     system.Clear();
                     break;
                 case 3:
-                    // 打开新的 uGUI 浮窗；ImGui 那扇不再开。
-                    UiParticleWindow.Open(target);
+                    UiToolkitParticleWindow.Open(target);
+                    if (!UiToolkitParticleWindow.IsOpen)
+                    {
+                        UiParticleWindow.Open(target);
+                    }
                     break;
             }
         }
@@ -2147,6 +2310,11 @@ namespace ADOFAIEditorStudio
                         row.EnumLabel.text = display;
                     }
                 }
+
+                // 条件启用（`enableIf` / `disableIf`）依赖的是**别的参数**，
+                // 那些参数被改掉时这一行必须立刻跟着变灰或变白 —— 所以放在
+                // 每帧的回填里，而不是只在 `BindRow` 建行时算一次。
+                ApplyEnabledState(row, info);
             }
         }
 
@@ -2459,6 +2627,27 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>
+        /// 这个键是不是「高级滤镜」那一项。
+        ///
+        /// UI Toolkit 版参数栏也要判它（决定下拉要不要搜索和收藏），
+        /// 所以收成静态方法，两边共用一套判据。
+        /// </summary>
+        internal static bool IsAdvancedFilterKey(LevelEvent levelEvent, string key)
+        {
+            return levelEvent != null
+                && levelEvent.eventType == LevelEventType.SetFilterAdvanced
+                && string.Equals(key, "filter", StringComparison.Ordinal);
+        }
+
+        /// <summary>高级滤镜的全部选项：写入值（完整类名）和显示名一一对应。</summary>
+        internal static void GetFilterOptions(out string[] values, out string[] displays)
+        {
+            EnsureFilterOptions();
+            values = filterValues;
+            displays = filterDisplays;
+        }
+
+        /// <summary>
         /// 完整类名 → 原版中文名（时间轴上的高级滤镜块名也用它，别再各写一套）。
         /// </summary>
         internal static string FilterDisplayFor(string value)
@@ -2560,7 +2749,9 @@ namespace ADOFAIEditorStudio
             // 判据和下面「收藏存哪份」用的是同一个，别写两遍。
             bool richList = easeEnum || IsAdvancedFilterProperty(info, key);
             // 收藏种类的判据：缓速走 FavoriteEases，其余 richList（也就是滤镜）走 FavoriteFilters。
-            bool favoriteKind = !easeEnum;
+            EditorFavoriteKind favoriteKind = easeEnum
+                ? EditorFavoriteKind.Eases
+                : EditorFavoriteKind.Filters;
 
             float starColumn = richList ? StarColumnWidth : 0f;
             float searchArea = richList ? SearchAreaHeight : 0f;
@@ -2844,7 +3035,7 @@ namespace ADOFAIEditorStudio
         /// 冒泡到父控件，所以点星不会顺带触发那一行的「选中并提交」。
         /// </summary>
         private void BuildStarButton(RectTransform parent, float x, float y,
-            string value, bool favoriteKind, Action<string> rebuild)
+            string value, EditorFavoriteKind favoriteKind, Action<string> rebuild)
         {
             RectTransform rect = CreateRect("Star", parent, x, y,
                 StarColumnWidth, OptionCardHeight);

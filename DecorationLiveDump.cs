@@ -20,7 +20,13 @@ namespace ADOFAIEditorStudio
     {
         internal static void Tick()
         {
-            if (Main.Settings == null || !Main.Settings.TrackProbe)
+            // 【临时】门从 `TrackProbe` 放宽到 `VerboseDiagnostics`。
+            //
+            // 原来要单独开设置里的「轨道探针」开关，而排查装饰物缩放时
+            // 那个开关是关的，F9 按了没有任何反应、也不报错。
+            // 用词错开：真正给作者用的调试开关不该为了排查而被绕过，
+            // 所以这里用诊断总闸，排查完随探针一起还原。
+            if (Main.Settings == null || !Main.Settings.VerboseDiagnostics)
             {
                 return;
             }
@@ -91,6 +97,28 @@ namespace ADOFAIEditorStudio
                     + " opa=" + decoration.opacity.ToString("0.00")
                     + " col=" + ToHex(color)
                     + " scale=" + scale.x.ToString("0.00") + "x" + scale.y.ToString("0.00")
+                    // 【临时】排查装饰物缩放：`scaleVec` 是模型值（作者值/事件值），
+                    // `pivotTrans.localScale` 是真正喂给渲染的那个，两者乘上
+                    // `camScaleMultiplier` 才等于画面上的大小。只打 lossyScale
+                    // 分不清「模型扁了」和「渲染侧被压扁了」。
+                    + " scaleVec=" + decoration.scaleVec.x.ToString("0.000")
+                    + "x" + decoration.scaleVec.y.ToString("0.000")
+                    + " pivotLocal=" + (decoration.pivotTrans == null
+                        ? "null"
+                        : decoration.pivotTrans.localScale.x.ToString("0.000") + "x"
+                            + decoration.pivotTrans.localScale.y.ToString("0.000"))
+                    + " camMul=" + decoration.camScaleMultiplier.x.ToString("0.000")
+                    + "x" + decoration.camScaleMultiplier.y.ToString("0.000")
+                    + " lockScale=" + (decoration.lockScale ? 1 : 0)
+                    // 【临时】排查「竖条变横条」：旋转有三个来源，
+                    // 作者值 `startRot`、事件累加出来的 `rotAngle`、
+                    // 以及渲染节点上的实际欧拉角。只看画面分不出是哪一层。
+                    + " startRot=" + decoration.startRot.ToString("0.00")
+                    + " rotAngle=" + decoration.rotAngle.ToString("0.00")
+                    + " lockRot=" + (decoration.lockRotation ? 1 : 0)
+                    + " pivotEuler=" + (decoration.pivotTrans == null
+                        ? "null"
+                        : decoration.pivotTrans.eulerAngles.z.ToString("0.00"))
                     + " depth=" + authoredDepth
                     + " pos=" + position.x.ToString("0.00") + "," + position.y.ToString("0.00")
                     + " sort=" + (renderer == null ? "-"

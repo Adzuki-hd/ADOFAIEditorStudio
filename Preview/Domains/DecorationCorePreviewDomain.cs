@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using ADOFAI;
+using ADOFAIEditorStudio.Preview.Timeline;
 using DG.Tweening;
 using UnityEngine;
 
@@ -18,6 +19,15 @@ namespace ADOFAIEditorStudio.Preview.Domains
         {
             internal double Start;
             internal float Duration;
+
+            /// <summary>
+            /// 这条事件落在哪一格（`RepeatEvents` 展开出来的实例是**目标格**）。
+            ///
+            /// 同刻多条事件谁最后生效由它决定 —— 原生按 `scrVfxPlus.effects`
+            /// 的顺序触发，而那个列表是 `PrepVfx` **按格号铺**出来的，
+            /// 不是按事件数组顺序。见 `Evaluate` 里排序的注释。
+            /// </summary>
+            internal int Floor;
             internal Ease Ease;
             internal MaskingType Masking;
             internal bool HasMasking;
@@ -79,38 +89,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             internal int Order;
         }
 
-        /// <summary>
-        /// 一件装饰物「把事件链回放到某个时刻之后」的全部可变量。
-        ///
-        /// 单独抽成结构体是为了**增量回放**（见 `FoldFinishedEvents`）：
-        /// 前后两次求值之间只有末尾几条事件会变，中间那一大段已经播完的
-        /// 事件每帧重放一遍纯属浪费。把可变量打包成一个值，就能把
-        /// 「已经播完的前缀」整份缓存下来，每帧只折叠新播完的那几条。
-        ///
-        /// 字段和原来求值主循环里的局部变量一一对应，一个都不能少 ——
-        /// 少记一个，增量结果就会和整段重放对不上。
-        /// </summary>
-        private struct DecorModel
-        {
-            internal Vector2 Position;
-            internal Vector2 Pivot;
-            internal float Rotation;
-            internal Vector2 Scale;
-            internal Color Color;
-            internal float Opacity;
-            internal int Depth;
-            internal bool HasDepthState;
-            internal DecPlacementType Placement;
-            internal Vector2 Parallax;
-            internal Vector2 ParallaxOffset;
-            internal bool Visible;
-            internal MaskingType Masking;
-            internal bool UseMaskingDepth;
-            internal int MaskingFrontDepth;
-            internal int MaskingBackDepth;
-            internal string Image;
-        }
-
         private sealed class DecorationState
         {
             internal scrDecoration Decoration;
@@ -133,6 +111,37 @@ namespace ADOFAIEditorStudio.Preview.Domains
             internal Vector2 ParallaxOffset;
             internal bool Visible;
             internal bool HasDepthState;
+
+            // ── 连续量时间轴（纯函数，不是累加状态）──────────────────────
+            //
+            // **这是这一域最重要的一处结构。**
+            //
+            // 原来每个通道都写成 `value = Lerp(value, target, eased)` ——
+            // 依赖上一轮的值，于是必须配一套折叠缓存来避免 O(n) 全量重放，
+            // 而折叠态和当前态的一致性又成了新的 bug 源（2026-11-21 已整套删除）。
+            //
+            // 时间轴是 `t` 的纯函数：`TryEvaluate(t, fallback, out v)` 直接出结果，
+            // 不读上一帧、不需要折叠，而且 `OriginValue` 取的是**前一条事件的
+            // 终值** —— 恰好等于原版 `Kill(complete: true)` 的语义。
+            //
+            // 位置 / 视差偏移这几条存的是**绝对世界值**（Analyze 时把
+            // `origin + offset × tileSize` 折算好）；其它通道存原始值。
+            internal readonly ChannelTimeline PositionX = new ChannelTimeline();
+            internal readonly ChannelTimeline PositionY = new ChannelTimeline();
+            internal readonly ChannelTimeline PivotX = new ChannelTimeline();
+            internal readonly ChannelTimeline PivotY = new ChannelTimeline();
+            internal readonly ChannelTimeline RotationTrack = new ChannelTimeline();
+            internal readonly ChannelTimeline ScaleXTrack = new ChannelTimeline();
+            internal readonly ChannelTimeline ScaleYTrack = new ChannelTimeline();
+            internal readonly ChannelTimeline ColorR = new ChannelTimeline();
+            internal readonly ChannelTimeline ColorG = new ChannelTimeline();
+            internal readonly ChannelTimeline ColorB = new ChannelTimeline();
+            internal readonly ChannelTimeline ColorA = new ChannelTimeline();
+            internal readonly ChannelTimeline OpacityTrack = new ChannelTimeline();
+            internal readonly ChannelTimeline ParallaxX = new ChannelTimeline();
+            internal readonly ChannelTimeline ParallaxY = new ChannelTimeline();
+            internal readonly ChannelTimeline ParallaxOffsetX = new ChannelTimeline();
+            internal readonly ChannelTimeline ParallaxOffsetY = new ChannelTimeline();
 
             /// <summary>遮罩目标 tag（`maskingTarget`），决定这片遮罩管谁。</summary>
             internal string MaskingTarget;
@@ -161,32 +170,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             internal float SettledAt;
             internal float NextEventStart;
 
-            // ── 增量回放游标 ────────────────────────────────────────────
-            //
-            // **为什么要它**：回放循环原来是「从第 0 条重放到当前时刻」，每帧
-            // 每件装饰物都做一遍 O(cut)。密集段落里一件 200 多格就有
-            // 200~300 条事件、同时活跃 170 多件，实测单次求值要重放
-            // 4.8 万~5.5 万条事件、3.1~3.8ms —— 占整个装饰物域 96%。
-            // 而其中绝大多数事件早就播完了，结果只取决于「前缀」，
-            // 跟当前这一帧毫无关系。
-            //
-            // 于是把**已经播完且连成一段前缀**的事件折进 `Folded`：
-            // `Events[0..FoldIndex)` 的结果已经存在那儿了，每帧只要从
-            // `FoldIndex` 往后重放。折叠只在「确实有新事件播完」时才前进，
-            // 稳态下每帧的代价是个位数条。
-            //
-            // **为什么必须是连成一段的前缀**：事件是顺序生效的，一条还在跑的
-            // 事件排在第 k 条时，它后面的第 k+1 条不能先折进去 —— 那样
-            // 折出来的中间值相当于「后一条先作用、前一条后作用」，
-            // 和顺序重放不是一回事（位置尤其明显：LastPosition 是相对增量，
-            // 相对谁很关键）。
-            internal DecorModel Folded;
-            internal int FoldIndex;
-            internal bool FoldValid;
-            /// <summary>折叠时的时间。早于它一律作废（倒拖回去后事件可能又没播完）。</summary>
-            internal float FoldTime;
-            /// <summary>折叠时的 tileSize。格长变了，折进去的像素值就不再成立。</summary>
-            internal float FoldTileSize;
             internal bool HasVisibleApplied;
             internal bool AppliedVisible;
             internal float AppliedOpacity;
@@ -307,6 +290,34 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// <summary>是否按作者标记剔除隐藏的装饰物。</summary>
         private bool hiddenCulling;
 
+        /// <summary>
+        /// `SetText` 事件的时间表：给定 `t`，某个 tag 该显示什么字。
+        ///
+        /// 原版 `ffxSetTextPlus` 是一次性的状态切换（没有 duration），
+        /// 所以这不是补间，是「查最后一条命中该 tag 的事件」。纯逻辑在
+        /// <see cref="SetTextTrack"/> 里，这里只负责建表 + 写进组件。
+        /// </summary>
+        private readonly SetTextTrack setTextTrack = new SetTextTrack();
+
+        /// <summary>
+        /// 每件文字装饰物上一次推下去的文字。空串表示「还没写过」。
+        ///
+        /// **必须去重**：`SetText` 里 `text.text = newText` 会触发 TMP 重新
+        /// 排版 + 一个协程算包围盒，几百件文字装饰物每帧重写一次就是灾难。
+        /// </summary>
+        private readonly System.Collections.Generic.Dictionary<scrTextDecoration, string> appliedText
+            = new System.Collections.Generic.Dictionary<scrTextDecoration, string>();
+
+        /// <summary>
+        /// 每件文字装饰物**进入预览时**的文字（也就是 `AddText` 写的那个）。
+        ///
+        /// 回拖到第一条 `SetText` 之前时，原版显示的是初始文字 ——
+        /// 没有这一份就只会「忘掉缓存」，组件上仍留着上一次推下去的字，
+        /// 看起来就是"拖回去了字却变不回来"。
+        /// </summary>
+        private readonly System.Collections.Generic.Dictionary<scrTextDecoration, string> originalText
+            = new System.Collections.Generic.Dictionary<scrTextDecoration, string>();
+
         /// <summary>只在预览里处理带遮罩的那几十件，避免在 500+ 件的主循环里逐件判断。</summary>
         private readonly System.Collections.Generic.List<DecorationState> maskCandidateStates
             = new System.Collections.Generic.List<DecorationState>(64);
@@ -425,6 +436,40 @@ namespace ADOFAIEditorStudio.Preview.Domains
         private bool hasEvaluated;
         private float lastEvaluatedTime = float.NaN;
         private int lastEvaluatedFrame = -1000;
+
+        // ── 整层消失看门狗 ─────────────────────────────────────────────
+        //
+        // 一个只回答「模型说要显示的东西，画面上到底有没有在画」的断言。
+        // 它**不参与求值**：不改模型、不改组件，只在"整层都不见了"时
+        // 报一行取证并做一次重分析。
+        //
+        // 为什么需要它：装饰物整层消失已经复现过多次，而每次的物理原因
+        // 都不一样（组件被原生整批重建、被批量隐藏、渲染器被关掉、
+        // 图被清空……），表现却完全一样。只靠逐个猜机制，
+        // 一次复现要花掉几个会话。这里把"症状"变成一个可判定的信号：
+        // 一旦成立，日志里就有当时的完整对账，同时自动重分析把它救回来
+        // —— 用户不用删一个事件来恢复。
+        private float lastLayerAuditTime = -1000f;
+        private int layerGoneStreak;
+        private bool layerGoneReported;
+        private bool layerHealAttempted;
+        private int lastLayerGoneLogFrame = -1000;
+
+        /// <summary>
+        /// 下一次求值开头先做一次重分析。由 <see cref="AuditWholeLayer"/> 置起，
+        /// 在 <see cref="Evaluate"/> 开头消费 —— 不能在对账里直接调，
+        /// 那会把正在遍历的 `states` 换掉。
+        /// </summary>
+        private static bool layerHealPending;
+
+        /// <summary>每 0.25 秒对一次账。它只是几十次字段读，摊到帧上可忽略。</summary>
+        private const float LayerAuditIntervalSeconds = 0.25f;
+
+        /// <summary>连续两次对账都"整层不见了"才算成立，避开重建中的中间帧。</summary>
+        private const int LayerGoneConfirmations = 2;
+
+        /// <summary>模型说要显示的件数少于这个数就不判 —— 一两件太容易是巧合。</summary>
+        private const int LayerGoneMinimum = 3;
 
         // 【临时探针】见求值主循环开头的说明，用来拆 `Deco.Model` 的两半。
         private static int probeBusy;
@@ -558,12 +603,47 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             Dictionary<string, List<MoveEvent>> taggedEvents = BuildTaggedEvents(context);
+            BuildSetTextTrack(context);
+
+            // **这条谱用不用遮罩深度范围？用就必须走 V15 管线。**
+            //
+            // 老 SpriteMask 管线（`disableV15Features = true`）只切
+            // `spriteRenderer.enabled` / `spriteMask.enabled`，**不支持**
+            // `maskingFrontDepth` / `maskingBackDepth` 那套自定义排序范围 ——
+            // 用了这种参数的谱在老管线下是画错的（该裁的没裁、不该裁的裁了）。
+            //
+            // 而 V15 管线每帧对每件可见遮罩件重合成一张 RT（`ApplyAlphaMaskToRT`），
+            // 杪夏实测单帧 140~280ms —— 又不能全局打开。
+            //
+            // 所以按谱面判断：**只有这条谱真写了深度范围才切 V15**。
+            // 判据在 Analyse 阶段扫一遍就定，不用逐帧判断。
+            // 见 `ADR-0009 预览还原度目标改为肉眼不可区分` 里「两条已拍板的取舍」。
+            needsDepthRange = ScanForMaskingDepthRange(context);
+            if (needsDepthRange && Main.Settings != null && Main.Settings.UseLegacySpriteMask)
+            {
+                // 用户在设置里开着「旧版遮罩」，但这条谱需要深度范围。
+                // 以谱面正确性优先 —— 那几秒的卡顿比画错强。
+                ApplyLegacyMaskPipeline(false);
+                lastLegacyMaskSetting = false;
+                Main.Logger.Log("[StaticPreview/DecorationCore] 这条谱用了遮罩深度范围，"
+                    + "已切到 V15 管线（预览期间会有明显卡顿）。");
+            }
+
             statDecorations = manager.allDecorations.Count;
             statImageTicks = 0L;
             statVisibleTicks = 0L;
             for (int i = 0; i < manager.allDecorations.Count; i++)
             {
                 scrDecoration decoration = manager.allDecorations[i];
+                // 文字装饰物的**原始文字**要在第一次分析时抓下来：
+                // 它是「SetText 还没命中时该显示什么」的唯一来源，之后组件
+                // 会被我们改写，就再也取不到了。
+                scrTextDecoration textDecoration = decoration as scrTextDecoration;
+                if (textDecoration != null && textDecoration.text != null
+                    && !originalText.ContainsKey(textDecoration))
+                {
+                    originalText[textDecoration] = textDecoration.text.text;
+                }
                 if (decoration == null || decoration.sourceLevelEvent == null)
                 {
                     continue;
@@ -593,8 +673,42 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // 输入（`UpdateScreenClamp` 里 `/20 + 0.5`），原版全程用它，
                     // 不需要换算。
                     Baseline = decoration.startPos,
-                    Pivot = decoration.pivotOffsetVec,
-                    Rotation = decoration.rotAngle,
+                    // **`Pivot` 也不能读组件当前值。**
+                    //
+                    // 这是和下面那三个种子（scale / color / opacity）同一条规矩，
+                    // 只是它一直漏着，因为绝大多数装饰物的 pivotOffset 从来不变，
+                    // 组件上的值和作者值永远相等 —— 直到有条 MoveDecorations
+                    // 写了 `pivotOffset: [0, 0]`。
+                    //
+                    // 本谱（Chroma）`sed_starlgtwavf` 就是这种：
+                    //
+                    //     AddParticle   floor=2833  "pivotOffset": [0,120], relativeTo: Tile
+                    //     MoveDecorations floor=2833  "pivotOffset": [0,0]
+                    //
+                    // 原版 Setup 按 [0,120]×tileSize 写出 Y=180（发射器在格子上方
+                    // 180，屏幕外）；2833 那条事件再把它改成 0。
+                    //
+                    // 种子读组件的话：
+                    //   · 第一次打开工作台 —— 组件还是原版 Setup 的 180，正确；
+                    //   · 播过 2833 再拖回去 —— 组件已是 0，**种子被污染**，
+                    //     发射器落回格子上，本该看不见的粒子就冒出来了。
+                    // 用户实测的正是「第一次播放正常、拖回去再播放 Y 位置就错了」。
+                    Pivot = AuthorPivot(decoration),
+                    // **`rotation` 的种子恒为 0，不读组件上的 `rotAngle`。**
+                    //
+                    // 原生 `scrDecoration.Setup` 末尾是这么两句
+                    // （反编译 `scrDecoration.cs:917`、`:931`）：
+                    //
+                    //     startRot = 作者写的 rotation;   // 绝对基准，由 SetRotation 那一层加
+                    //     SetRotation(0f);               // ← rotAngle 从 0 起步
+                    //
+                    // 而 `SetRotation(a)` 的语义是 `pivotTrans.rotation = startRot + a`
+                    // （`scrDecoration.cs:286`），所以模型里这个数就是 `rotAngle`
+                    // 本身，创建时的原生值**与作者写的 rotation 无关，恒为 0**。
+                    //
+                    // 读组件会污染种子 —— 和 Pivot / Scale / Color / Opacity 是同一条规矩：
+                    // `rotAngle` 是上一次求值或上一次原生播放留下来的值。
+                    Rotation = 0f,
                     // **这三个必须从作者写的创建值起步，不能读组件上的当前值。**
                     //
                     // 组件上的值是「上一次求值/上一次播放留下的」：作者写的是
@@ -606,7 +720,14 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // 求值必须是时间的纯函数：种子取作者数据，事件链从 0 开始重放。
                     Scale = AuthorScale(decoration.sourceLevelEvent, decoration.scaleVec) / 100f,
                     Color = AuthorColor(decoration.sourceLevelEvent, "color", Color.white),
-                    Opacity = Mathf.Clamp01(AuthorFloat(
+                    // **作者值里的 opacity 也不钳制上限。**
+                    //
+                    // 原生 `scrDecoration.SetOpacity` 是 `this.opacity = opacity;`
+                    // 原样赋值，`ApplyColor` 再算 `color.a * opacity`，靠
+                    // SpriteRenderer 的 alpha 自己饱和到 1。和轨道那套一样，
+                    // `opacity: 400` + 半透明颜色 = 实心，作者用它拆亮度层。
+                    // 钳到 1 会让这类装饰物比原版暗。
+                    Opacity = Mathf.Max(0f, AuthorFloat(
                         decoration.sourceLevelEvent, "opacity", decoration.opacity * 100f) / 100f),
                     // **深度也要从作者值起步，而且第一帧就写下去。**
                     // 以前 HasDepthState 只在「深度事件走完」后才置真，
@@ -709,15 +830,28 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     }
                 }
 
-                // 第二键用原始数组下标。Events 是按 tag 分组灌进来的，
-                // 所以同一开始时刻的先后已经被打乱；光按 Start 排（哪怕
-                // 排序本身稳定）保不住原生那种「数组顺序决定谁最后生效」。
-                // 见 MoveEvent.Order 的说明。
+                // **同刻次序：先按格号，再按数组下标。**
+                //
+                // 「谁最后生效」决定交叠通道的起点（`OriginValue` 取前一条的终值），
+                // 所以同一开始时刻的两条事件谁在后面，会决定这一段是
+                // 「从 A 平滑走到 B」还是「先瞬跳到 A 再从 A 走到 B」。
+                //
+                // 原生不是按事件数组顺序触发的 —— `scrVfxPlus` 走的是
+                // `PrepVfx` 按**格号**铺出来的 `effects` 列表（同格内才是
+                // `floor.plusEffects` 的创建顺序，即数组顺序）。所以：
+                //
+                //     键序 = (Start, Floor, Order)
+                //
+                // 只用 (Start, Order) 在 China-混 上就会错：格 57 的展开实例
+                // 和格 71 那条同刻（23.0 秒），桶下标恰好把 71 格那条排到前面，
+                // 于是 clone 赢、起点变成 -3，画面是「+3 瞬跳到 -3 再往上爬」；
+                // 原生是 71 格那条赢、起点 +3，平滑往下走。
                 PreviewStableSort.Sort(state.Events, (left, right) =>
-                {
-                    int byStart = left.Start.CompareTo(right.Start);
-                    return byStart != 0 ? byStart : left.Order.CompareTo(right.Order);
-                });
+                    PreviewEventOrder.Compare(
+                        left.Start, left.Floor, left.Order,
+                        right.Start, right.Floor, right.Order));
+
+                BuildTimelines(state, context.TileSize);
                 states.Add(state);
                 // 只把可能变成遮罩的那几十件登记成候选，主循环不再逐件判断。
                 //
@@ -767,6 +901,29 @@ namespace ADOFAIEditorStudio.Preview.Domains
             // 最重的域：每件装饰物要跑完事件表、写 6 类属性。实测同一帧重复计算
             // 占掉了全部装饰物开销的四分之三。
             float frameTime = frame.Time;
+
+            // **看门狗要求重分析时，在这一帧的开头做。**
+            //
+            // 放在早退之前：整层不见了的时候播放头往往一动不动，
+            // 正好是最容易被"时间没变"挡掉的情形。
+            // 放在这里而不是在 `AuditWholeLayer` 里直接调：重分析会把
+            // `states` 整个换掉，在遍历中途换数组是自找麻烦。
+            if (layerHealPending)
+            {
+                layerHealPending = false;
+                scnEditor healEditor = scnEditor.instance;
+                if (healEditor == null
+                    || !PreviewEvaluationEngine.TryReanalyze(healEditor))
+                {
+                    Main.Logger.Warning("[DecoWatch] 重分析自愈失败，装饰物可能仍然不显示。");
+                }
+                else
+                {
+                    Main.Logger.Log("[DecoWatch] 已重分析，等待下一帧重新写入装饰物状态。");
+                }
+                return;
+            }
+
             // **勾选状态变了要能立刻重算。**
             //
             // 下面那两条早退（时间没变就不重算、两帧一推）是性能的命根子，
@@ -818,7 +975,10 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
             // 设置里切「旧版遮罩」要当场生效（否则得重开工作台）。
             // 只在值真的变化时切换全局位 —— 每帧对齐会让管理器重建着色路径。
-            bool wantLegacyMask = Main.Settings == null || Main.Settings.UseLegacySpriteMask;
+            // **这条谱需要深度范围时，无论设置怎么选都不能走老管线。**
+            // 见 `Analyze` 里 `needsDepthRange` 那段说明。
+            bool wantLegacyMask = (Main.Settings == null || Main.Settings.UseLegacySpriteMask)
+                && !needsDepthRange;
             if (wantLegacyMask != lastLegacyMaskSetting)
             {
                 lastLegacyMaskSetting = wantLegacyMask;
@@ -845,9 +1005,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     dirty.Position = AuthorPosition(dirty.Decoration);
                     dirty.HasTransformApplied = false;
                     dirty.Settled = false;
-                    // 种子变了，折进去的旧前缀就是拿旧种子算的 —— 作废，
-                    // 让这一帧从作者数据重新播种重放。
-                    dirty.FoldValid = false;
                 }
             }
 
@@ -888,9 +1045,9 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     continue;
                 }
 
-                // 种子不再在这里逐个读出来 —— 它们整包进了 `DecorModel`，
-                // 由下面「增量回放」那块统一从 `state` / 折叠缓存里取。
-                // 定型跳过的那件装饰物于是连这 17 次字段读都省了。
+                // 种子不在这里逐个读出来 —— 连续量由 16 条时间轴按 t 求值，
+                // 离散量由下面的反向扫描取「最近一条」。
+                // 定型跳过的那件装饰物于是连这些字段读都省了。
                 long modelStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 // **定型期整件跳过。**
                 //
@@ -911,8 +1068,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
                 // 作者是否写过这两个值：种子里读到的是"作者写的或默认 -1"，
                 // 无法区分，所以直接查源事件有没有这个键。
-                // （这两项不进 `DecorModel`：它们是「作者写没写」的静态事实，
-                // 不随回放变化。）
+                // （这两项是「作者写没写」的静态事实，不随求值变化。）
                 bool hasMaskingFrontDepth = AuthorHasKey(
                     state.Decoration.sourceLevelEvent, "maskingFrontDepth");
                 bool hasMaskingBackDepth = AuthorHasKey(
@@ -930,69 +1086,117 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     ? (float)state.Events[cut].Start
                     : float.PositiveInfinity;
 
-                // ── 增量回放的入口：续跑缓存，还是从头重放 ─────────────────
+                // ── 连续量：16 条时间轴，纯函数求值 ───────────────────────
                 //
-                // 缓存的含义是「`Events[0..FoldIndex)` 全部播完之后的状态」。
-                // 它成立需要四件事，缺一条就得作废：
-                //   · 时间没倒回去 —— 倒回去之后那些事件可能又没播完；
-                //   · 缓存前缀还在 cut 之内 —— 播放头退到前缀中间就无从续起；
-                //   · 格长没变 —— 位置/缩放/视差的目标值都是`tileSize * 作者值`，
-                //     格长一变，折进去的像素值就不成立了；
-                //   · 标记本身有效（`FoldValid`）。
-                bool reuseFold = state.FoldValid
-                    && frame.Time >= state.FoldTime
-                    && cut >= state.FoldIndex
-                    && frame.Context.TileSize == state.FoldTileSize;
-                DecorModel model = reuseFold
-                    ? state.Folded
-                    : new DecorModel
-                    {
-                        Position = state.Position,
-                        Pivot = state.Pivot,
-                        Rotation = state.Rotation,
-                        Scale = state.Scale,
-                        Color = state.Color,
-                        Opacity = state.Opacity,
-                        Depth = state.Depth,
-                        HasDepthState = state.HasDepthState,
-                        Placement = state.Placement,
-                        Parallax = state.Parallax,
-                        ParallaxOffset = state.ParallaxOffset,
-                        Visible = state.Visible,
-                        Masking = state.Masking,
-                        UseMaskingDepth = state.UseMaskingDepth,
-                        MaskingFrontDepth = state.MaskingFrontDepth,
-                        MaskingBackDepth = state.MaskingBackDepth,
-                        Image = state.DefaultImage,
-                    };
-                int foldFrom = reuseFold ? state.FoldIndex : 0;
-                // 先把「入口状态」记回去：这一帧就算一条事件都没新播完，
-                // 上面的有效性也已经重新校验过了（时间只进不退），
-                // `FoldTime` 跟着走，下帧的 `frame.Time >= FoldTime` 才成立。
-                state.Folded = model;
-                state.FoldIndex = foldFrom;
-                state.FoldValid = true;
-                state.FoldTime = frame.Time;
-                state.FoldTileSize = frame.Context.TileSize;
+                // **不再有回放循环，也不再有折叠缓存。**
+                //
+                // 每条通道一次 `TryEvaluate`（一次二分），起点由时间轴自己
+                // 从「前一条事件的终值」取 —— 那正是原版 `Kill(complete:true)`
+                // 的语义，且与播放头怎么走到这里无关。
+                double t = frame.Time;
+                Vector2 position;
+                position.x = EvalTimeline(state.PositionX, t, state.Position.x);
+                position.y = EvalTimeline(state.PositionY, t, state.Position.y);
+                Vector2 pivot;
+                pivot.x = EvalTimeline(state.PivotX, t, state.Pivot.x);
+                pivot.y = EvalTimeline(state.PivotY, t, state.Pivot.y);
 
-                // 拆回局部变量：下面那一大段写入逻辑逐字未改，用的还是这些老名字。
-                Vector2 position = model.Position;
-                Vector2 pivot = model.Pivot;
-                float rotation = model.Rotation;
-                Vector2 scale = model.Scale;
-                Color color = model.Color;
-                float opacity = model.Opacity;
-                int depth = model.Depth;
-                DecPlacementType placement = model.Placement;
-                Vector2 parallax = model.Parallax;
-                Vector2 parallaxOffset = model.ParallaxOffset;
-                bool visible = model.Visible;
-                bool hasDepthState = model.HasDepthState;
-                MaskingType masking = model.Masking;
-                bool useMaskingDepth = model.UseMaskingDepth;
-                int maskingFrontDepth = model.MaskingFrontDepth;
-                int maskingBackDepth = model.MaskingBackDepth;
-                string imageFilename = model.Image;
+                float rotation = EvalTimeline(state.RotationTrack, t, state.Rotation);
+                Vector2 scale;
+                scale.x = EvalTimeline(state.ScaleXTrack, t, state.Scale.x);
+                scale.y = EvalTimeline(state.ScaleYTrack, t, state.Scale.y);
+                Color color;
+                color.r = EvalTimeline(state.ColorR, t, state.Color.r);
+                color.g = EvalTimeline(state.ColorG, t, state.Color.g);
+                color.b = EvalTimeline(state.ColorB, t, state.Color.b);
+                color.a = EvalTimeline(state.ColorA, t, state.Color.a);
+                float opacity = EvalTimeline(state.OpacityTrack, t, state.Opacity);
+                Vector2 parallax;
+                parallax.x = EvalTimeline(state.ParallaxX, t, state.Parallax.x);
+                parallax.y = EvalTimeline(state.ParallaxY, t, state.Parallax.y);
+                Vector2 parallaxOffset;
+                parallaxOffset.x = EvalTimeline(state.ParallaxOffsetX, t, state.ParallaxOffset.x);
+                parallaxOffset.y = EvalTimeline(state.ParallaxOffsetY, t, state.ParallaxOffset.y);
+
+                // ── 离散量：最后一条已开始的事件说了算 ──────────────────
+                //
+                // visible / depth / masking / image 没有缓动，语义就是
+                // 「<= t 的最后一条写了该属性的事件」。仍然走 `state.Events`
+                // （按 `(Start, Order)` 排好），但只做一次反向扫描，
+                // 不做插值。
+                int depth = state.Depth;
+                bool hasDepthState = state.HasDepthState;
+                DecPlacementType placement = state.Placement;
+                bool visible = state.Visible;
+                MaskingType masking = state.Masking;
+                bool useMaskingDepth = state.UseMaskingDepth;
+                int maskingFrontDepth = state.MaskingFrontDepth;
+                int maskingBackDepth = state.MaskingBackDepth;
+                string imageFilename = state.DefaultImage;
+                // **每个通道各自「只取最近一条」，不能互相覆盖。**
+                //
+                // 这个循环必须从后往前走，而且某个通道一旦被最近的已开始事件
+                // 写过，就不能再被更早的事件覆盖 —— 否则取到的是**最早**那条，
+                // 遮罩类型会停在初始值上，该消失的装饰物全都不消失。
+                bool visibleFound = false;
+                bool placementFound = false;
+                bool maskingFound = false;
+                bool useMaskingDepthFound = false;
+                bool frontFound = false;
+                bool backFound = false;
+                bool depthFound = false;
+                bool imageFound = false;
+                for (int scan = cut - 1; scan >= 0; scan--)
+                {
+                    MoveEvent scanEvent = state.Events[scan];
+                    if (!visibleFound && scanEvent.HasVisible)
+                    {
+                        visible = scanEvent.Visible;
+                        visibleFound = true;
+                    }
+                    if (!placementFound && scanEvent.HasPlacement)
+                    {
+                        placement = scanEvent.Placement;
+                        placementFound = true;
+                    }
+                    if (!maskingFound && scanEvent.HasMasking)
+                    {
+                        masking = scanEvent.Masking;
+                        maskingFound = true;
+                    }
+                    if (!useMaskingDepthFound && scanEvent.HasUseMaskingDepth)
+                    {
+                        useMaskingDepth = scanEvent.UseMaskingDepth;
+                        useMaskingDepthFound = true;
+                    }
+                    if (!frontFound && scanEvent.HasMaskingFrontDepth)
+                    {
+                        maskingFrontDepth = scanEvent.MaskingFrontDepth;
+                        frontFound = true;
+                    }
+                    if (!backFound && scanEvent.HasMaskingBackDepth)
+                    {
+                        maskingBackDepth = scanEvent.MaskingBackDepth;
+                        backFound = true;
+                    }
+                    if (!depthFound && scanEvent.HasDepth)
+                    {
+                        depth = scanEvent.Depth;
+                        hasDepthState = true;
+                        depthFound = true;
+                    }
+                    if (!imageFound && scanEvent.HasImage)
+                    {
+                        imageFilename = scanEvent.ImageFilename;
+                        imageFound = true;
+                    }
+                    if (visibleFound && placementFound && maskingFound
+                        && useMaskingDepthFound && frontFound && backFound
+                        && depthFound && imageFound)
+                    {
+                        break;
+                    }
+                }
 
                 bool anyActive = false;
                 const int ActiveLookBack = 256;
@@ -1012,225 +1216,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
                         break;
                     }
                 }
-
-                // 【临时探针】只量「回放历史事件」这一圈循环本身。
-                // 计时点包住 for，但**不包含**前面的二分和后面的定型判定，
-                // 目的是把「条数多」和「别的事情贵」分开。
-                long replayStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                probeCached += foldFrom;
-                // `folding`：从 `foldFrom` 起**连续的那一段已播完前缀**还要不要
-                // 继续往后折。碰到第一条还在跑的事件就转 false —— 它后面的
-                // 绝不能先折进去，否则相当于让后来的事件先生效，顺序就反了。
-                bool folding = true;
-                for (int eventIndex = foldFrom; eventIndex < cut; eventIndex++)
-                {
-                    MoveEvent value = state.Events[eventIndex];
-
-                    float ratio = value.Duration <= 0f
-                        ? 1f
-                        : Mathf.Clamp01((frame.Time - (float)value.Start) / value.Duration);
-                    float eased = PreviewEase.EasedValue(0f, 1f, ratio, value.Ease);
-
-                    if (value.HasVisible)
-                    {
-                        // 原生在效果一开始就设可见性
-                        // （"if (visibleUsed) dec.SetVisible(visible && !dec.forceHide)"），
-                        // 没有缓动闸门。等 eased >= 1 会让装饰物
-                        // 在整个长移动过程里一直隐藏，所以一段 16 拍的上升
-                        // 在结束之前都是看不见的。
-                        visible = value.Visible;
-                    }
-                    if (value.HasPlacement)
-                    {
-                        placement = value.Placement;
-                    }
-                    if (value.HasMasking)
-                    {
-                        // 原生立即应用 maskingType，跟 visible 一样：没有缓动闸门。
-                        masking = value.Masking;
-                    }
-                    // 遮罩深度就是 SetMaskingDepth 变成 SpriteMask 排序
-                    // 范围的东西，所以它决定了遮罩实际裁剪哪些装饰物。原生
-                    // 两者都立即应用，没有缓动闸门。
-                    if (value.HasUseMaskingDepth)
-                    {
-                        useMaskingDepth = value.UseMaskingDepth;
-                    }
-                    if (value.HasMaskingFrontDepth)
-                    {
-                        maskingFrontDepth = value.MaskingFrontDepth;
-                    }
-                    if (value.HasMaskingBackDepth)
-                    {
-                        maskingBackDepth = value.MaskingBackDepth;
-                    }
-                    // 谱面里的 null 解出来是 float.NaN，在原生效果里意思是
-                    // 「这个轴别动」。把 NaN 折进向量
-                    // 会在每次拖动时污染装饰物位置。
-                    if (value.HasPosition)
-                    {
-                        // 原生 `lastPosition` 的基准就是「上一条事件完成后装饰物停在哪」。
-                        //
-                        // **插值写成 `LerpUnclamped(position, target, eased)`，
-                        // 和其它属性（rotation / scale / color …）保持同一种写法。**
-                        //
-                        // 别改成「事件入口抓一次快照当起点」：那样每条事件都是
-                        // 从快照走完整条缓动曲线，而 `folding` 会在 `ratio >= 1`
-                        // 时把结果折进前缀 —— 折进去的是**快照 + 偏移**，下一条又从
-                        // 新快照起算，位置就一路累积。这一族属性里只有位置是
-                        // 「相对增量」，必须沿用原生 `Lerp(当前值, …)` 的写法。
-                        Vector2 origin = value.Placement == DecPlacementType.LastPosition
-                            ? position
-                            : state.Baseline;
-                        // 谱面留成 null 的轴意思是「这个轴别动」：原生
-                        // 根本不为它建 tween。拿 origin 给目标轴播种
-                        // 会把那个轴猛地拉到基线，所以一个只设了 Y 的事件
-                        // 照样能把 X 拖到起始位置。
-                        Vector2 target = position;
-                        if (!float.IsNaN(value.Position.x))
-                        {
-                            target.x = origin.x + value.Position.x * frame.Context.TileSize;
-                        }
-                        if (!float.IsNaN(value.Position.y))
-                        {
-                            target.y = origin.y + value.Position.y * frame.Context.TileSize;
-                        }
-                        position = Vector2.LerpUnclamped(position, target, eased);
-                    }
-                    if (value.HasPivot)
-                    {
-                        // pivotOffset 是「绝对」的：原生做 "targetPivot = tileSize *
-                        // pivotOffset" 然后直接把 pivot tween 到那里，没有
-                        // 基线。从 state.Pivot 播种等于每个事件都把基线又加了一遍，
-                        // 于是每个 pivot 事件落点都离该在的位置越来越远，
-                        // 连着一串就稳定漂走。
-                        float pivotX = float.IsNaN(value.Pivot.x)
-                            ? pivot.x
-                            : value.Pivot.x * frame.Context.TileSize;
-                        float pivotY = float.IsNaN(value.Pivot.y)
-                            ? pivot.y
-                            : value.Pivot.y * frame.Context.TileSize;
-                        pivot = Vector2.LerpUnclamped(pivot, new Vector2(pivotX, pivotY), eased);
-                    }
-                    if (value.HasRotation)
-                    {
-                        rotation = Mathf.LerpUnclamped(rotation, value.Rotation, eased);
-                    }
-                    if (value.HasScale)
-                    {
-                        Vector2 target = new Vector2(
-                            float.IsNaN(value.Scale.x) ? scale.x : value.Scale.x / 100f,
-                            float.IsNaN(value.Scale.y) ? scale.y : value.Scale.y / 100f);
-                        scale = Vector2.LerpUnclamped(scale, target, eased);
-                    }
-                    if (value.HasColor)
-                    {
-                        color = Color.LerpUnclamped(color, value.Color, eased);
-                    }
-                    if (value.HasOpacity)
-                    {
-                        opacity = Mathf.LerpUnclamped(opacity, value.Opacity / 100f, eased);
-                    }
-                    // **深度没有缓动**：原生 ffxMoveDecorationsPlus.StartEffect 里
-                    // 是紧挨着 SetVisible 的一句 `if (depthUsed) dec.SetDepth(targetDepth);`
-                    // —— 事件一开始就落下去。以前这里加了 `eased >= 1f` 的门，
-                    // 于是带 duration 的深度事件在整段过渡里都不生效，排序层停在旧值：
-                    // 对比原生导出，51 件 order 不一致、16 件连层都反了。
-                    if (value.HasDepth)
-                    {
-                        depth = value.Depth;
-                        hasDepthState = true;
-                    }
-                    if (value.HasParallax)
-                    {
-                        Vector2 target = new Vector2(
-                            float.IsNaN(value.Parallax.x) ? parallax.x : value.Parallax.x,
-                            float.IsNaN(value.Parallax.y) ? parallax.y : value.Parallax.y);
-                        parallax = Vector2.LerpUnclamped(parallax, target, eased);
-                    }
-                    if (value.HasParallaxOffset)
-                    {
-                        // 绝对量，跟 pivotOffset 一样：原生算
-                        // "targetParallaxOffset = tileSize * parallaxOffset" 然后直接 tween 到
-                        // 那个值。加上基线让它漂移的方式
-                        // 和 pivot 一样。
-                        float offsetX = float.IsNaN(value.ParallaxOffset.x)
-                            ? parallaxOffset.x
-                            : value.ParallaxOffset.x * frame.Context.TileSize;
-                        float offsetY = float.IsNaN(value.ParallaxOffset.y)
-                            ? parallaxOffset.y
-                            : value.ParallaxOffset.y * frame.Context.TileSize;
-                        parallaxOffset = Vector2.LerpUnclamped(
-                            parallaxOffset, new Vector2(offsetX, offsetY), eased);
-                    }
-                    if (value.HasImage)
-                    {
-                        // 是换图，不是 tween：原生直接对活跃帧调
-                        // SetSprite。谱面靠每帧发一个事件、每个指定下一张图
-                        // 来做逐帧动画。
-                        imageFilename = value.ImageFilename;
-                    }
-
-                    // ── 增量回放的记账 ──────────────────────────────────
-                    //
-                    // 这条事件**已经播完**：`ratio` 被 `Clamp01` 顶到 1，所以
-                    // 「现在作用一次」和「以后任意时刻作用一次」结果一模一样
-                    // —— 它身上已经没有任何随时间变化的东西了。前面几条也都
-                    // 播完的话，「到这条为止的结果」就被冻住了，存下来，
-                    // 下帧从它的下一条开始重放。
-                    //
-                    // **结果和整段重放逐位相同**，不是近似：前缀里每条事件的
-                    // `ratio` 在折叠时和将来重放时都恰好是 1，参与运算的中间值
-                    // 又是同一串，浮点结果自然一模一样。所以这个改动不会改变
-                    // 任何一帧的画面。
-                    //
-                    // **判据必须是「播完」而不是「在 cut 之内」**：cut 里的
-                    // 最后几条往往正是还在跑的那几条，折进去就冻在半路的插值上。
-                    if (folding)
-                    {
-                        // **判据用循环里已经算出来的 `ratio`，不要另写一个式子。**
-                        //
-                        // 原来这里写的是 `frame.Time >= (float)value.Start + value.Duration`：
-                        // 那是「起点 + 时长」的 float 加法，和上面算 ratio 的
-                        // `(frame.Time - (float)value.Start) / Duration` 不是同一个
-                        // 浮点表达式。加法向下舍入时，会在 ratio 还小于 1 的那一帧
-                        // 就通过判据，把一份没走完的插值折进前缀并推过这条事件，
-                        // 此后永不重算（只有倒放/重建才恢复）。
-                        // `ratio >= 1f` 就是「这条事件本身已经走到终值」的定义，
-                        // 而 Duration <= 0 时 ratio 恰好是 1f，行为不变。
-                        if (ratio >= 1f)
-                        {
-                            state.Folded = new DecorModel
-                            {
-                                Position = position,
-                                Pivot = pivot,
-                                Rotation = rotation,
-                                Scale = scale,
-                                Color = color,
-                                Opacity = opacity,
-                                Depth = depth,
-                                HasDepthState = hasDepthState,
-                                Placement = placement,
-                                Parallax = parallax,
-                                ParallaxOffset = parallaxOffset,
-                                Visible = visible,
-                                Masking = masking,
-                                UseMaskingDepth = useMaskingDepth,
-                                MaskingFrontDepth = maskingFrontDepth,
-                                MaskingBackDepth = maskingBackDepth,
-                                Image = imageFilename,
-                            };
-                            state.FoldIndex = eventIndex + 1;
-                        }
-                        else
-                        {
-                            folding = false;
-                        }
-                    }
-                }
-                // 【临时探针】回放循环到此结束，记下这一件花了多少。
-                probeEventTicks += cut - foldFrom;
-                statReplayTicks += System.Diagnostics.Stopwatch.GetTimestamp() - replayStart;
 
                 // 无条件写入。
                 //
@@ -1323,7 +1308,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 if (!state.HasTransformApplied
                     || Mathf.Abs(opacity - state.AppliedOpacity) > 0.0005f)
                 {
-                    decoration.SetOpacity(Mathf.Clamp01(opacity));
+                    decoration.SetOpacity(Mathf.Max(0f, opacity));
                     state.AppliedOpacity = opacity;
                 }
 
@@ -1406,11 +1391,35 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     && state.MaskingApplied
                     && state.MaskingDepthApplied
                     && (anchored - state.AppliedPosition).sqrMagnitude <= 1e-7f
+                    // **`pivot` 必须比。**
+                    // 下面那块里 `SetPosition(anchored, pivot)` 一次写两样，
+                    // 而 `pivotOffset` 是作者可以单独动画的一根通道
+                    // （MoveDecorations 的 `pivotOffset`）。
+                    // 漏了这一项时，「位置不动、只动轴心」的动画整段失效：
+                    // 门判"没变"，`SetPosition` 一次都不调，子节点偏移冻住。
+                    // 本谱 1283 格的 `3.1.B`（`pivotOffset: [-2,-6]`）就是这个。
+                    && Approximately(state.AppliedPivot, pivot)
                     && Mathf.Abs(rotation - state.AppliedRotation) <= 0.0005f
                     && (scale - state.AppliedScale).sqrMagnitude <= 1e-7f
                     && Mathf.Abs(opacity - state.AppliedOpacity) <= 0.0005f
                     && depth == state.AppliedDepth
                     && visible == state.AppliedVisible
+                    // **`parallax` / `parallaxOffset` 也必须比。**
+                    //
+                    // 这两根只影响 `scrParallax.SetTrans()` 的落点，不碰
+                    // position / rotation / scale 任何一项。所以一件**只做视差
+                    // 位移**的装饰物，门判"全都没变"，`continue`，下面 1438 行
+                    // 那次 `decoration.parallaxOffset = …; SetTrans()` 永远跑不到。
+                    //
+                    // 本谱 `3.1.MASK` / `3.1.MASK1`（`relativeTo: Tile`，不是
+                    // Camera 相对，走不进 `cameraRelative` 那条豁免）：
+                    //   1164 格 duration 6  `parallaxOffset: [11.5, null]`
+                    //   1174 格 duration 2  `parallaxOffset: [0, null]`
+                    //   1178 格 duration 8  `parallaxOffset: [-11, null]`
+                    // 这三条之间其它通道一个都没动 —— 用户看到的就是
+                    // 「遮罩装饰物原版从右往左扫，AES 全程钉在右边」。
+                    && Approximately(state.AppliedParallax, parallax)
+                    && Approximately(state.AppliedParallaxOffset, parallaxOffset)
                     // **`masking` 必须比。** 漏了这一项时，一件「作者初始写
                     // None、后来某条 MoveDecorations 才改成 Mask」的遮罩件
                     // 永远过不了这道门：它前面的所有属性都没变，于是每帧都
@@ -1440,8 +1449,33 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // 拖播放头期间**别写粒子装饰物的位置**：原生 `SetPosition`
                     // 会清空粒子系统，每帧清一次就永远是"刚发射"，看着像冻住。
                     // 拖动结束后这里会照常补写一次，位置不会丢。
+                    //
+                    // **但不能连 pivot 一起吞掉。** `SetPosition` 一次写两样：
+                    // `pivotPosVec`（落点，真的会清粒子）和 `childTransform.localPosition`
+                    // （= `(pivotOffset + croppedPivotOffset) / trueScaleMultiplier`，
+                    // 只是子节点偏移，不碰粒子模拟）。
+                    //
+                    // 整段跳过之后 `AppliedPivot` 停在旧值，拖动结束补写的那一次
+                    // 又正好落在事件之后（轴值已经是 0），于是组件被写成 0 再没人改回。
+                    // 实测：Chroma 2833 的 `sed_starlgtwavf` 偏移是 Y=180（屏幕外），
+                    // 拖过 2833 再往回播，那 180 永远回不来，本该看不见的粒子
+                    // 就落到格子上冒出来。
+                    //
+                    // 所以拖动期间**只写 pivot、不写落点**，等价于把原版
+                    // `SetPosition` 拆成两半，跳过会清粒子那一半。
                     bool holdParticle = ParticleWatch.ScrubbingActive
                         && decoration is scrParticleDecoration;
+                    if (holdParticle)
+                    {
+                        if (!Approximately(state.AppliedPivot, pivot)
+                            && decoration.childTransform != null)
+                        {
+                            decoration.childTransform.localPosition =
+                                (pivot + decoration.croppedPivotOffset)
+                                / decoration.trueScaleMultiplier;
+                            state.AppliedPivot = pivot;
+                        }
+                    }
                     if ((positionChanged || cameraRelative) && !holdParticle)
                     {
                         // **`pivotPosVec` 只在位置真的变了时才写。**
@@ -1816,6 +1850,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 (System.Diagnostics.Stopwatch.GetTimestamp() - maskStart)
                 * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
             PreviewDiagnostics.RecordFlag("Deco.MaskCandidates", maskCandidateStates.Count);
+            ApplySetTextPass(frame);
             ShowObjectDecorationTails();
             // **探针绝不能让求值器停摆。** 它抛一次异常，引擎就会把整个
             // DecorationCore 域停用，画面直接少一大片 —— 比它要查的 bug 更糟。
@@ -1832,6 +1867,146 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 }
                 probeEntries.Clear();
             }
+
+            // 对账放在最后：它可能触发一次重建（`RequestEvaluatorRebuild`
+            // 会 End 掉本域、清空 states），所以它之后不能再碰任何状态。
+            try
+            {
+                AuditWholeLayer(frame);
+            }
+            catch (Exception exception)
+            {
+                Main.Logger.Warning("[DecoWatch] 对账异常，已跳过本帧：" + exception.Message);
+            }
+        }
+
+        /// <summary>
+        /// 「模型说要显示，画面上却一件都没画」的对账。
+        ///
+        /// **判据只看渲染结果**，和 `ProbeDecorations` 同一套口径
+        /// （sprite 开着且有图，或者遮罩合成那条 mesh 路在画）；
+        /// 不读 `GetVisible()` —— 它把 alpha 折进去了，会把
+        /// 「不透明度 0」误报成「整层坏了」。
+        ///
+        /// 只在 `wantShown >= 3` 且**一件都没画**时成立，并且要连续两次
+        /// 对账都成立。这样：
+        ///   · 谱面本来这一段的装饰物就该淡出 / 还没出现 → wantShown 是 0，不触发；
+        ///   · "全部隐藏"批量开关 → forceHide 的件直接跳过，不计入 wantShown；
+        ///   · 重建途中那几帧 → 第一次对账后 streak 还不够。
+        ///
+        /// **自愈只试一次。** 重分析能解决的是「缓存/引用失配」这一类；
+        /// 如果重分析之后还是整层不见，那说明是别的原因（图丢了、
+        /// 被别的代码关掉……），这时再反复重建只会让画面每隔几秒卡一下，
+        /// 所以只留日志、不再动手。
+        /// </summary>
+        private void AuditWholeLayer(PreviewEvaluationFrame frame)
+        {
+            if (Time.unscaledTime - lastLayerAuditTime < LayerAuditIntervalSeconds)
+            {
+                return;
+            }
+            lastLayerAuditTime = Time.unscaledTime;
+
+            int wantShown = 0;
+            int drawing = 0;
+            int forceHidden = 0;
+            int dead = 0;
+            int spriteMissing = 0;
+            int rendererOff = 0;
+            for (int i = 0; i < states.Count; i++)
+            {
+                DecorationState state = states[i];
+                scrDecoration decoration = state == null ? null : state.Decoration;
+                if (decoration == null)
+                {
+                    // 已销毁 / 引用失联：这本身就是"整层停摆"的一种，
+                    // 记下来给日志判断用。
+                    dead++;
+                    continue;
+                }
+                if (decoration.forceHide)
+                {
+                    forceHidden++;
+                    continue;
+                }
+
+                scrVisualDecoration visual = decoration as scrVisualDecoration;
+                if (visual == null || visual.isMask())
+                {
+                    // 粒子 / 文字 / 对象装饰物、以及遮罩件都不按这张贴图判。
+                    continue;
+                }
+
+                bool want = state.FrameVisible
+                    && state.FrameOpacity > 0.02f
+                    && Mathf.Abs(state.AppliedScale.x) > 0.001f
+                    && Mathf.Abs(state.AppliedScale.y) > 0.001f;
+                if (!want)
+                {
+                    continue;
+                }
+                wantShown++;
+
+                bool active = visual.gameObject.activeInHierarchy;
+                SpriteRenderer renderer = visual.spriteRenderer;
+                bool spriteDrawing = active && renderer != null
+                    && renderer.enabled && renderer.sprite != null;
+                bool meshDrawing = active && visual.meshRendererObj != null
+                    && visual.meshRendererObj.activeSelf;
+                if (spriteDrawing || meshDrawing)
+                {
+                    drawing++;
+                    continue;
+                }
+                if (renderer == null || renderer.sprite == null)
+                {
+                    spriteMissing++;
+                }
+                else
+                {
+                    rendererOff++;
+                }
+            }
+
+            if (wantShown < LayerGoneMinimum || drawing > 0)
+            {
+                if (layerGoneReported)
+                {
+                    layerGoneReported = false;
+                    Main.Logger.Log("[DecoWatch] 装饰物已恢复显示 t="
+                        + frame.Time.ToString("F2") + " 现在在画=" + drawing + ".");
+                }
+                layerGoneStreak = 0;
+                layerHealAttempted = false;
+                return;
+            }
+
+            layerGoneStreak++;
+            if (layerGoneStreak < LayerGoneConfirmations)
+            {
+                return;
+            }
+
+            if (Time.frameCount - lastLayerGoneLogFrame >= 20)
+            {
+                lastLayerGoneLogFrame = Time.frameCount;
+                layerGoneReported = true;
+                Main.Logger.Log("[DecoWatch] 整层装饰物不见了 t="
+                    + frame.Time.ToString("F2")
+                    + " 应显示=" + wantShown + " 在画=0"
+                    + " | 销毁=" + dead + " 批量隐藏=" + forceHidden
+                    + " 缺图=" + spriteMissing + " 渲染器关=" + rendererOff
+                    + " | states=" + states.Count
+                    + " 重分析过=" + layerHealAttempted + ".");
+            }
+
+            if (layerHealAttempted)
+            {
+                return;
+            }
+            layerHealAttempted = true;
+            Main.Logger.Log("[DecoWatch] 触发重分析自愈（装饰物整层消失）。");
+            layerHealPending = true;
         }
 
         private static bool ApplyImage(scrDecoration decoration, string filename)
@@ -1982,6 +2157,121 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
         }
 
+        /// <summary>
+        /// 建 `SetText` 的时间表。
+        ///
+        /// 原版 `scnGame.ApplyEvent` 对 `SetText` 挂 `ffxSetTextPlus`
+        /// （`Assembly-CSharp.decompiled.cs:23543`），而 `Decode` 读两个字段
+        /// （`:72844`）：
+        ///
+        ///     targetString = evnt.GetStringLocalized("decText");
+        ///     targetTags   = evnt["tag"].Split(' ')  // 空数组 → "NO TAG"
+        ///
+        /// `StartEffect`（`:72824`）只做一件事：对命中的 `scrTextDecoration`
+        /// 调 `SetText(targetString)`。**没有 duration、没有缓动** ——
+        /// 所以求值就是「t 之前最后一条命中该 tag 的事件」。
+        ///
+        /// 缺了这一步，谱面里用 `SetText` 换字的段落会一直显示 `AddText`
+        /// 写的初始文字。
+        /// </summary>
+        private void BuildSetTextTrack(PreviewTimelineContext context)
+        {
+            setTextTrack.Clear();
+            IList<PreviewEventSnapshot> events = context.GetEvents(LevelEventType.SetText);
+            for (int i = 0; i < events.Count; i++)
+            {
+                PreviewEventSnapshot levelEvent = events[i];
+                string text = null;
+                try
+                {
+                    // 原生读的是 `GetStringLocalized`（会过本地化表）。
+                    // 这里和别处一样只取原始字符串：谱面的 decText 就是
+                    // 作者写的字面值，本地化表命不中时原生也是原样返回。
+                    text = levelEvent.GetString("decText");
+                }
+                catch (Exception)
+                {
+                    text = null;
+                }
+
+                setTextTrack.Add(
+                    context.GetEventStartTime(levelEvent),
+                    ReadAuthorTag(levelEvent),
+                    text);
+            }
+
+            setTextTrack.Sort();
+        }
+
+        /// <summary>读事件作者写的 `tag`（原版字段名就是 `tag`）。</summary>
+        private static string ReadAuthorTag(PreviewEventSnapshot levelEvent)
+        {
+            try
+            {
+                return levelEvent.GetString("tag");
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 这条谱面有没有任何装饰事件写了遮罩深度范围。
+        ///
+        /// **只查「写了并且启用」的键。** 属性栏的第三态语义是
+        /// `canBeDisabled` + `disabled` + 键缺席 —— 作者把某一项关掉时
+        /// 键还在但 `disabled` 为真，那种情况不算「用了深度范围」。
+        /// </summary>
+        private static bool ScanForMaskingDepthRange(PreviewTimelineContext context)
+        {
+            if (context == null)
+            {
+                return false;
+            }
+
+            if (ScanEventsForDepthRange(context.GetEvents(LevelEventType.AddDecoration))
+                || ScanEventsForDepthRange(context.GetEvents(LevelEventType.MoveDecorations)))
+            {
+                return true;
+            }
+
+            // `useMaskingDepth` 也得查：作者可以只写这个布尔而不写具体范围，
+            // 那时原生会按遮罩件自己算出来的范围走 —— 那同样是老管线做不到的。
+            return false;
+        }
+
+        private static bool ScanEventsForDepthRange(IList<PreviewEventSnapshot> events)
+        {
+            if (events == null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < events.Count; i++)
+            {
+                PreviewEventSnapshot levelEvent = events[i];
+                if (levelEvent == null)
+                {
+                    continue;
+                }
+                if (levelEvent.IsPropertyEnabled("useMaskingDepth")
+                    || levelEvent.IsPropertyEnabled("maskingFrontDepth")
+                    || levelEvent.IsPropertyEnabled("maskingBackDepth"))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 这条谱面需不需要 V15 遮罩管线。`Analyze` 里算一次，
+        /// `wantLegacyMask` 判定要用它 —— 所以是字段而不是局部变量。
+        /// </summary>
+        private bool needsDepthRange;
+
         private static Dictionary<string, List<MoveEvent>> BuildTaggedEvents(PreviewTimelineContext context)
         {
             Dictionary<string, List<MoveEvent>> result = new Dictionary<string, List<MoveEvent>>();
@@ -1992,6 +2282,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 MoveEvent value = new MoveEvent
                 {
                     Order = i,
+                    Floor = levelEvent.Floor,
                     Start = context.GetEventStartTime(levelEvent),
                     Duration = context.GetEventDuration(levelEvent),
                     Ease = context.GetEase(levelEvent),
@@ -2061,6 +2352,73 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// —— 主循环里每件装饰物都要过一遍，代价与件数成正比，与是否真的需要无关。
         /// 拆出来之后，判断次数从 510 降到 53，且带预算。
         /// </summary>
+        /// <summary>
+        /// 把 `SetText` 求出来的文字写进 `scrTextDecoration`。
+        ///
+        /// **只遍历文字装饰物**（本谱 541 件里可能一件都没有），
+        /// 不在 500+ 件的主循环里判断 —— 和 `ApplyMaskPass` 是同一个理由。
+        ///
+        /// **按件去重。** `SetText` 里 `text.text = newText` 会触发 TMP
+        /// 重新排版、并起一个协程算包围盒（`SetCollider`，`:62853`），
+        /// 几百件每帧重写一次就是灾难。只有真的变了才写。
+        /// </summary>
+        private void ApplySetTextPass(PreviewEvaluationFrame frame)
+        {
+            if (setTextTrack.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < states.Count; i++)
+            {
+                DecorationState state = states[i];
+                scrTextDecoration textDecoration = state == null
+                    ? null : state.Decoration as scrTextDecoration;
+                if (textDecoration == null)
+                {
+                    continue;
+                }
+
+                string tag = AuthorString(textDecoration.sourceLevelEvent, "tag", null);
+                string wanted;
+                bool hasText = setTextTrack.TryGetTextAt(tag, frame.Time, out wanted);
+                if (!hasText)
+                {
+                    // 这一段之前没有 SetText 命中它 —— 原版显示的是 `AddText`
+                    // 写的原始文字。**必须真的还原回去**：只「忘掉缓存」的话，
+                    // 组件上仍留着上一次推下去的字，拖回来字变不回去。
+                    string original;
+                    if (originalText.TryGetValue(textDecoration, out original))
+                    {
+                        wanted = original;
+                    }
+                    else
+                    {
+                        appliedText.Remove(textDecoration);
+                        continue;
+                    }
+                }
+
+                string previous;
+                if (appliedText.TryGetValue(textDecoration, out previous)
+                    && string.Equals(previous, wanted, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    textDecoration.SetText(wanted);
+                    appliedText[textDecoration] = wanted;
+                }
+                catch (Exception exception)
+                {
+                    Main.Logger.Error("[StaticPreview/DecorationCore] SetText 写入失败："
+                        + exception.Message);
+                }
+            }
+        }
+
         private void ApplyMaskPass(PreviewEvaluationFrame frame)
         {
             if (Main.Settings == null || Main.Settings.SimplifyDecorationMasks)
@@ -3067,6 +3425,105 @@ namespace ADOFAIEditorStudio.Preview.Domains
             return anchor;
         }
 
+        /// <summary>
+        /// 装饰物该从哪儿起步**做 pivot 偏移**，按作者数据算，不读组件当前值。
+        ///
+        /// 倍率和原版逐字一致（`scrDecoration.cs:700-701`）：
+        ///
+        ///     bool flag5 = placementType == Camera || CameraAspect;
+        ///     pivotOffset = ev["pivotOffset"] * (flag5 ? 1f : tileSize);
+        ///
+        /// **和 `AuthorPosition` 是同一套思路**：组件上的 `pivotOffsetVec`
+        /// 是「上一次求值/上一次播放留下的」，会被 `pivotOffset: [0,0]`
+        /// 这类事件永久改掉，不能再当种子。
+        ///
+        /// **不看 `disabled`** —— 原版那一行是无条件读的，`disabled` 只影响
+        /// 编辑器显示，不影响 `Setup` 把它乘进 `pivotOffset`。
+        /// （第一版加了 `AuthorEnabled` 门，结果勾掉 `pivotOffset` 的装饰物
+        /// 全被按 0 处理、整批挪位，正是"改坏了装饰物"。）
+        /// </summary>
+        private static Vector2 AuthorPivot(scrDecoration decoration)
+        {
+            if (decoration == null)
+            {
+                return Vector2.zero;
+            }
+
+            ADOFAI.LevelEvent levelEvent = decoration.sourceLevelEvent;
+
+            // 读不到作者值时退回组件当前值 —— 注意它**已经是世界单位**
+            // （原版 `Setup` 写进去时就乘过了），不能再乘一遍。
+            Vector2 author;
+            if (levelEvent == null
+                || !TryReadListVector2(levelEvent, "pivotOffset", out author))
+            {
+                return decoration.pivotOffsetVec;
+            }
+
+            DecPlacementType placement = decoration.placementType;
+            bool camera = placement == DecPlacementType.Camera
+                || placement == DecPlacementType.CameraAspect;
+            if (camera)
+            {
+                return author;
+            }
+            float tile = ADOBase.controller == null ? 1f : ADOBase.controller.tileSize;
+            return author * tile;
+        }
+
+        /// <summary>
+        /// 读 `[x, y]`，**读不到时返回 false 而不是兜底值**。
+        ///
+        /// `AuthorPivot` 需要区分「作者写了 0」和「作者没写」—— 前者要乘
+        /// tileSize 得到 0，后者要用组件当前值。用 `ReadListVector2` 的
+        /// 兜底版会把两者混成一个。
+        /// </summary>
+        private static bool TryReadListVector2(ADOFAI.LevelEvent levelEvent,
+            string key, out Vector2 value)
+        {
+            value = Vector2.zero;
+            if (levelEvent == null)
+            {
+                return false;
+            }
+
+            // **先试 `Vector2`，再退回 `IList`。**
+            //
+            // 谱面里这个键存的是 `[x, y]`，但 `LevelEvent` 在加载时会把其中
+            // 一部分键**提前转成 `Vector2`**（`AuthorScale` 就是先试 `Vector2`
+            // 再退回列表，同一个文件里的既有写法）。只写列表一条分支的话，
+            // `pivotOffset` 这种已被转换的键会读成"没有"，`AuthorPivot`
+            // 于是永远走兜底，等于没改。
+            Vector2 pair;
+            if (levelEvent.TryGet<Vector2>(key, out pair))
+            {
+                value = pair;
+                return true;
+            }
+
+            object raw;
+            if (!levelEvent.TryGet<object>(key, out raw) || raw == null)
+            {
+                return false;
+            }
+            System.Collections.IList list = raw as System.Collections.IList;
+            if (list == null || list.Count < 2)
+            {
+                return false;
+            }
+            try
+            {
+                value = new Vector2(
+                    System.Convert.ToSingle(list[0], System.Globalization.CultureInfo.InvariantCulture),
+                    System.Convert.ToSingle(list[1], System.Globalization.CultureInfo.InvariantCulture));
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>按 `[x, y]` 形态读一个二维值（谱面里存的是列表）。</summary>
         private static Vector2 ReadListVector2(ADOFAI.LevelEvent levelEvent, string key,
             Vector2 fallback)
@@ -3124,6 +3581,161 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 }
             }
             return fallbackRuntime * 100f;
+        }
+
+        /// <summary>
+        /// 把一件装饰物的事件表展开成 16 条时间轴（纯函数求值用）。
+        ///
+        /// **为什么在 Analyze 里做、而不是求值时做**：
+        ///
+        /// 位置 / 视差偏移这几条通道的事件值是**相对增量**
+        /// （`target = origin + offset × tileSize`），而 `origin` 又取决于
+        /// 上一个事件（`relativeTo: LastPosition`）或作者基线。
+        /// `ChannelTimeline` 只接受绝对目标值，所以这个折算必须在
+        /// 事件按时间排好之后、一次性算完。
+        ///
+        /// 好处：求值时就是 16 次 `TryEvaluate`（各一次二分），
+        /// 不再有回放循环、不再有折叠缓存。
+        /// </summary>
+        private static void BuildTimelines(DecorationState state, float tileSize)
+        {
+            List<MoveEvent> events = state.Events;
+            if (events.Count == 0)
+            {
+                return;
+            }
+
+            // 位置/视差的累进基点。`LastPosition` 取它，其它取作者基线。
+            Vector2 positionOrigin = state.Baseline;
+            Vector2 parallaxOrigin = state.Parallax;
+            Vector2 parallaxOffsetOrigin = state.ParallaxOffset;
+
+            for (int i = 0; i < events.Count; i++)
+            {
+                MoveEvent e = events[i];
+                double start = e.Start;
+                float duration = e.Duration;
+                Func<float, float> ease = ToTimelineEase(e.Ease);
+
+                if (e.HasPosition)
+                {
+                    // `relativeTo: LastPosition` 的基准是「上一条事件完成后停在哪」，
+                    // 也就是当前累进值；其它模式一律锚作者基线。
+                    float baseX = e.Placement == DecPlacementType.LastPosition
+                        ? positionOrigin.x : state.Baseline.x;
+                    float baseY = e.Placement == DecPlacementType.LastPosition
+                        ? positionOrigin.y : state.Baseline.y;
+                    if (!float.IsNaN(e.Position.x))
+                    {
+                        float targetX = baseX + e.Position.x * tileSize;
+                        state.PositionX.Add(start, duration, targetX, ease);
+                        positionOrigin.x = targetX;
+                    }
+                    if (!float.IsNaN(e.Position.y))
+                    {
+                        float targetY = baseY + e.Position.y * tileSize;
+                        state.PositionY.Add(start, duration, targetY, ease);
+                        positionOrigin.y = targetY;
+                    }
+                }
+                if (e.HasPivot)
+                {
+                    if (!float.IsNaN(e.Pivot.x))
+                    {
+                        state.PivotX.Add(start, duration, e.Pivot.x * tileSize, ease);
+                    }
+                    if (!float.IsNaN(e.Pivot.y))
+                    {
+                        state.PivotY.Add(start, duration, e.Pivot.y * tileSize, ease);
+                    }
+                }
+                if (e.HasRotation)
+                {
+                    state.RotationTrack.Add(start, duration, e.Rotation, ease);
+                }
+                if (e.HasScale)
+                {
+                    if (!float.IsNaN(e.Scale.x))
+                    {
+                        state.ScaleXTrack.Add(start, duration, e.Scale.x / 100f, ease);
+                    }
+                    if (!float.IsNaN(e.Scale.y))
+                    {
+                        state.ScaleYTrack.Add(start, duration, e.Scale.y / 100f, ease);
+                    }
+                }
+                if (e.HasColor)
+                {
+                    state.ColorR.Add(start, duration, e.Color.r, ease);
+                    state.ColorG.Add(start, duration, e.Color.g, ease);
+                    state.ColorB.Add(start, duration, e.Color.b, ease);
+                    state.ColorA.Add(start, duration, e.Color.a, ease);
+                }
+                if (e.HasOpacity)
+                {
+                    state.OpacityTrack.Add(start, duration, e.Opacity / 100f, ease);
+                }
+                if (e.HasParallax)
+                {
+                    if (!float.IsNaN(e.Parallax.x))
+                    {
+                        state.ParallaxX.Add(start, duration, e.Parallax.x, ease);
+                        parallaxOrigin.x = e.Parallax.x;
+                    }
+                    if (!float.IsNaN(e.Parallax.y))
+                    {
+                        state.ParallaxY.Add(start, duration, e.Parallax.y, ease);
+                        parallaxOrigin.y = e.Parallax.y;
+                    }
+                }
+                if (e.HasParallaxOffset)
+                {
+                    if (!float.IsNaN(e.ParallaxOffset.x))
+                    {
+                        float targetX = e.ParallaxOffset.x * tileSize;
+                        state.ParallaxOffsetX.Add(start, duration, targetX, ease);
+                        parallaxOffsetOrigin.x = targetX;
+                    }
+                    if (!float.IsNaN(e.ParallaxOffset.y))
+                    {
+                        float targetY = e.ParallaxOffset.y * tileSize;
+                        state.ParallaxOffsetY.Add(start, duration, targetY, ease);
+                        parallaxOffsetOrigin.y = targetY;
+                    }
+                }
+            }
+
+            state.PositionX.Sort();
+            state.PositionY.Sort();
+            state.PivotX.Sort();
+            state.PivotY.Sort();
+            state.RotationTrack.Sort();
+            state.ScaleXTrack.Sort();
+            state.ScaleYTrack.Sort();
+            state.ColorR.Sort();
+            state.ColorG.Sort();
+            state.ColorB.Sort();
+            state.ColorA.Sort();
+            state.OpacityTrack.Sort();
+            state.ParallaxX.Sort();
+            state.ParallaxY.Sort();
+            state.ParallaxOffsetX.Sort();
+            state.ParallaxOffsetY.Sort();
+        }
+
+        private static Func<float, float> ToTimelineEase(Ease ease)
+        {
+            return value => PreviewEase.EasedValue(0f, 1f, value, ease);
+        }
+
+        /// <summary>
+        /// 一条时间轴在 `t` 时刻的值。没有事件影响过时用 `fallback`（作者值）。
+        /// </summary>
+        private static float EvalTimeline(ChannelTimeline timeline, double t, float fallback)
+        {
+            float value;
+            timeline.TryEvaluate(t, fallback, out value);
+            return value;
         }
 
         private static Color ReadColor(PreviewEventSnapshot levelEvent, string key, Color fallback)

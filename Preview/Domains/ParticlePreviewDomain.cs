@@ -1,4 +1,5 @@
 ﻿using System.Collections.Generic;
+using System.Text;
 using ADOFAI;
 using ADOFAI.FloorFX;
 using DG.Tweening;
@@ -24,7 +25,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
     /// 求值的时刻做边沿触发，否则拖动定位会每帧都
     /// 喷一发。
     /// </summary>
-    internal sealed class ParticlePreviewDomain : IPreviewDomain
+    internal sealed class ParticlePreviewDomain : IPreviewDomain, IHistoryResettable
     {
         private enum ParticleActionKind
         {
@@ -82,26 +83,38 @@ namespace ADOFAIEditorStudio.Preview.Domains
             ///         autoPlay = false;   // ← 不管播没播，无条件清掉
             ///     }
             ///
-            /// **关键在最后那句是无条件的。** 编辑器 / 预览里
-            /// `controller.paused` 恒为 true，`Play()` 被跳过，而 `autoPlay`
-            /// 照样被清 —— 于是这批发射器在原版编辑器里**从来不会自己播**，
-            /// 要等谱面某条 `SetParticle Start` 把它叫起来。
+            /// **关键在最后那句是无条件的。**
             ///
-            /// 这里以前理解反了：保留这个闩、等物体第一次露面就补一次
-            /// `Play()`，理由是"原生逻辑挂在 paused 后面，预览里不会发生的
-            /// 事要我来补"。但这一处**恰恰不该补** —— 原版在编辑器里就是
-            /// 不播，补了才是错的。
+            /// 这里踩过两次反方向的坑，都记在下面：
             ///
-            /// 实测（`ViLLAGE OF CHRYSANTHEMUM`）：20 件 `autoPlay=True`
-            /// 的发射器（`p4_tjsfud*` / `oe_ccccc`）里有 18 件在预览
-            /// `t=0.000` 就被点着了，而它们要到 2464 格才出场、谱面也
-            /// 从没有显式 `Start`。原版同一段画面干干净净 ——
-            /// 用户报的「315 格附近很多不该出现的粒子」就是它们
-            /// （三角形 / 花瓣 / 字符图三种图全对得上）。
+            /// 第一次：以为「编辑器和预览里 `paused` 恒为真，所以原版从不
+            /// 自播」，于是这个闩一直保留、等物体第一次露面就补一次
+            /// `Play()`。**补错了方向** —— 编辑模式下原版确实不播。
             ///
-            /// 所以这个标记现在只用于**把闩烧掉**，不再触发任何播放。
+            /// 第二次：改读 `controller.paused` 想「跟着原版走」，结果
+            /// AES 静态预览冻结原生时 `paused` 一直是 true，判据永远落到
+            /// 「不播」，`测试1` 一颗都喷不出来（实测取证）。
+            ///
+            /// 现在的判据是 `scnEditor.playMode`：它把
+            /// `pausedInPlayMode` 与 `controller.paused` 合成一个答案，
+            /// 编辑模式为 false、播放态为 true。见 `ApplyAutoPlay`。
+            ///
+            /// `ViLLAGE OF CHRYSANTHEMUM` 那 20 件 `autoPlay=True`
+            /// （`p4_tjsfud*` / `oe_ccccc`）曾经在预览 `t=0.000` 就被点着，
+            /// 而原版编辑模式下同段画面是干净的 —— 那条献疑现在由
+            /// 「编辑模式不自播」这条判据保住。
             /// </summary>
             internal bool AutoPlayPending;
+
+            /// <summary>
+            /// 作者写的 `autoPlay` 原值（不是闩）。
+            ///
+            /// `AutoPlayPending` 会被烧掉，烧掉之后就再也看不出「这件
+            /// 谱面上写了 autoPlay」了 —— 而首次露面那一次判断之后，
+            /// 后面还可能有别的地方要问「它到底是不是自播件」（比如
+            /// 恢复隐藏再放出来的情况）。所以原值单独存一份。
+            /// </summary>
+            internal bool AutoPlay;
 
             /// <summary>
             /// 已经因为「这一刻没有任何 mode 动作」把它停了。
@@ -123,6 +136,15 @@ namespace ADOFAIEditorStudio.Preview.Domains
             /// 992/993 多出不该有的发射器时，靠它定位"是谁在那一刻点着的"。
             /// </summary>
             internal bool WasPlaying;
+
+            /// <summary>
+            /// 这个发射器刚被装饰物域放出来，启动要推迟到下一帧。
+            ///
+            /// 同一帧 `SetActive(true)` 之后立刻 `Play()` 不生效 ——
+            /// 系统报 `isPlaying=True` 但 `particleCount` 恒为 0。
+            /// 见 `ApplyTargetMode` 里 `justRevealed` 那段实测日志。
+            /// </summary>
+            internal bool RestartPending;
         }
 
         /// <summary>
@@ -136,6 +158,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
         private readonly List<DecoState> states = new List<DecoState>();
         private int particleLogCount;
+
         // 上一次求值的时刻。用来察觉"向后拖动"——时间倒退说明用户在
         // 回拖定位，此时必须丢掉所有"已经应用过"的闩，否则向前重放时
         // 那些 Start 不会再跑一次。
@@ -143,17 +166,56 @@ namespace ADOFAIEditorStudio.Preview.Domains
         private int lastDirection;
 
         /// <summary>
-        /// 丢掉所有"已经应用过"的闩，让下一个 Start 必须重新跑一次。
+        /// 丢掉所有"已经应用过"的闩，让播放头回拖之后能重新推导。
+        ///
+        /// **只清闩，不动粒子系统。**
+        ///
+        /// 粒子只有两种由谱面决定的状态：被事件触发（Start）、被事件停止
+        /// （Stop/Clear）。**没有「重置」这第三种动作** —— 拖动播放头只是
+        /// 把时间挪个位置，不该让已经在飞的粒子凭空消失或重新开始。
+        /// 这里曾经每帧 `StopEmittingAndClear`（理由见 git 历史：
+        /// 担心回拖后未来才该出现的粒子留在画面上），那条理由已被否决：
+        /// 粒子按自己的 lifetime 自然消散，本来就是「已经发射过」的正确表现。
+        ///
+        /// 清掉闩之后，同一帧 `ApplyTargetMode` 会按当前时间重新推导：
+        /// 事件范围内 → 启动（若已在播则保持不动），范围外 → 停止发射
+        /// （`StopEmitting`，不抹掉已飞的）。
         /// </summary>
         private void ResetLatches()
         {
             for (int i = 0; i < states.Count; i++)
             {
-                states[i].AppliedTargetMode = null;
-                states[i].EmittedLast = null;
+                DecoState state = states[i];
+                state.AppliedTargetMode = null;
+                state.EmittedLast = null;
                 // 时间倒回去了：这条发射器可能又回到"还没有任何动作"的状态，
                 // 允许再停一次（见 ApplyTargetMode）。
-                states[i].ParticlesStoppedForNoAction = false;
+                state.ParticlesStoppedForNoAction = false;
+                // 清的时候系统刚被 Clear 过，下一次该启动；待办跟着作废，
+                // 由"系统没在播"那条判据自然重新拉起来。
+                state.RestartPending = false;
+                // **自播闩要重新挂上。**
+                //
+                // 这个闩是一次性的（原版 `autoPlay` 烧掉就不管了），可
+                // `ResetLatches` 刚刚把系统 `Clear` 成空的了。只清系统不重挂闩，
+                // `ApplyTargetMode` 里那句 `if (state.AutoPlay) return;` 会一直
+                // 放着它不管 —— 表现就是「拖一下播放头，再播就再也没有粒子」。
+                // 原生拖动会重建装饰物对象，等于把 `autoPlay` 重新读一遍；
+                // 这里等价的还原就是重挂闩。
+                if (state.AutoPlay)
+                {
+                    state.AutoPlayPending = true;
+                    state.WasHidden = false;
+                }
+                // **这里不再动系统状态。**
+                //
+                // 以前这里 `StopEmittingAndClear`，等于每次回拖都把整批粒子
+                // 抹掉重来 —— 用户明确不要这个：粒子要么被事件触发、要么被
+                // 事件停止，**没有「重置」这第三种动作**。拖动只是把播放头
+                // 挪个位置，不该改变画面里已经存在的粒子。
+                //
+                // 清闩记就够了：下一帧 `ApplyTargetMode` 按当前时间重新推导
+                // 该 Start 还是该 Stop，而已飞的粒子按自己的 lifetime 继续走。
             }
         }
 
@@ -298,6 +360,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     if (source.GetBool("autoPlay"))
                     {
                         state.AutoPlayPending = true;
+                        state.AutoPlay = true;
                         autoPlayCount++;
                     }
                 }
@@ -310,9 +373,8 @@ namespace ADOFAIEditorStudio.Preview.Domains
             if (autoPlayCount > 0)
             {
                 Main.Logger.Log("[StaticPreview/Particle] " + autoPlayCount
-                    + " decorations declare autoPlay; per the native editor those"
-                    + " must stay silent (paused blocks Play, and the flag is"
-                    + " cleared anyway), so the evaluator only clears the flag.");
+                    + " decorations declare autoPlay; they will self-start on their"
+                    + " first reveal unless the controller is paused at that moment.");
             }
         }
 
@@ -449,6 +511,21 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 ApplySimulationSpeed(state, previousSpeed, currentSpeed, time);
                 ApplyEmit(state, currentEmit, previousTime, time);
 
+                // **粒子不受 `Time.timeScale` 影响，永远按真实时间跑。**
+                //
+                // 拖动播放头时桥那层把 `timeScale` 设成 0 冻结原生循环，
+                // 播放头停在某一格时同样是 0。粒子系统默认跟随缩放时间，
+                // 于是整批发射器被冻在半空 —— 用户看到的就是「一拖就定住」。
+                // 粒子是纯表现层，不参与任何判定，跟着真实时间走才符合观感。
+                //
+                // 写在这里而不是 `StartFresh` 里：这条要覆盖**每一个**发射器，
+                // 包括那些从来没被 Start 事件碰过的（autoPlay 件、只由
+                // EmitParticle 驱动的一次性爆发件）。这是唯一的写入点。
+                ParticleSystem liveSystem = state.Deco.particleSystem;
+                if (liveSystem != null)
+                {
+                    KeepSimulating(liveSystem);
+                }
                 // 探针：播放状态跳变（起 / 停）各记一行。
                 //
                 // 992/993 那种"多出来的发射器"，本质就是某个系统在那一刻
@@ -476,30 +553,28 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     }
                 }
             }
+
         }
 
         /// <summary>
-        /// 把原版那一次「`autoPlay` 烧掉」补上 —— **只烧，不播**。
+        /// 发射器第一次露面时该不该自己起来。
         ///
-        /// 原版 `scrParticleDecoration.Update()`：
+        /// 与游戏悬停机制对照：`scrParticleDecoration` 在每帧更新里，
+        /// 如果「还没起过」，就检查谱面写的 `autoPlay` 与当时的暂停状态；
+        /// 两个条件都满足才起，然后**不管起没起**都把这个一次性机会用掉。
         ///
-        ///     if (atStart) {
-        ///         if (autoPlay &amp;&amp; !ADOBase.controller.paused) particleSystem.Play();
-        ///         autoPlay = false;   // 无条件
-        ///     }
+        /// 我们的预览没有那套「每帧更新」，所以自己维护一个等价的一次性闩
+        /// （`AutoPlayPending`），在系统第一次处于激活状态时判断一次。
         ///
-        /// 编辑器 / 预览里 `paused` 恒为 true，所以 `Play()` 永远不会发生，
-        /// 而 `autoPlay` 照样被清。AES 以前把这里当成"原生逻辑被 paused
-        /// 挡住、要我来补"，结果替原版多播了一批本该沉默的发射器
-        /// （见 `AutoPlayPending` 的注释）。
+        /// **以前这里一律不播。** 理由是「编辑器里 `paused` 恒为真，
+        /// 原生也不会播」。这条假设对原生成立，但对**预览**不适用：
+        /// 原生进播放模式时会把 `paused` 置回 false（`scnGame.cs:1586`），
+        /// 而 AES 冻结原生时 `paused` 一直是 true，只置 `pausedInPlayMode`。
+        /// 于是照 `paused` 判一发，`测试1` 这种只靠 autoPlay 的发射器
+        /// 在预览里一颗也喷不出来。
         ///
-        /// 现在只把它标记清掉，一次 `Play()` 都不补。真正该起来的发射器
-        /// 由谱面的 `SetParticle Start` 负责 —— 那才是原版的路径。
-        ///
-        /// 注意**不能在 Analyze 里直接清**：原版那句写在 `Update` 里，
-        /// 而 `Update` 只在物体激活时才跑；物体一直被藏着的话闩会留到它
-        /// 第一次露面。这里保留同样的时机（`ApplyAutoPlay` 每帧对着
-        /// 已激活的系统调），只是把动作从"播"降级成"清"。
+        /// 判据换成 `scnEditor.playMode`（它把两种状态合成一个答案），
+        /// 细节见下面的注释。编辑模式下静默，播放态下自播。
         /// </summary>
         private static void ApplyAutoPlay(DecoState state)
         {
@@ -514,13 +589,73 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 return;
             }
 
-            // 还藏着就先不动 —— 照抄原版「Update 只在激活时跑」的时机。
+            // 还没露面就先不动：原生同样是在物体激活时才跑那一帧更新。
             if (!system.gameObject.activeSelf)
             {
                 return;
             }
 
+            // 这个一次性机会用掉了，无论下面播没播 —— 与原生「无条件清掉」
+            // 的语义一致：它只会在第一次露面那一帧判断一次。
             state.AutoPlayPending = false;
+
+            // **判据是 `scnEditor.playMode`，不是 `controller.paused`。**
+            //
+            // 原生 `Update()` 读的确实是 `paused`，但那个值只在**原生自己**
+            // 进入播放模式时才是 false（`scnGame.cs:1586`
+            // `scrController2.paused = false;`）。AES 的静态预览刻意让
+            // `paused` 保持 true（原生循环被冻结），只把
+            // `pausedInPlayMode` 置真 —— 于是读 `paused` 必然落到
+            // 「暂停中不播」那一支，`测试1` 这种只有 autoPlay 的发射器
+            // 一颗也喷不出来。
+            //
+            // 实测取证（`测试1`，只一条 `AddParticle autoPlay:true`）：
+            //     paused=True pausedInPlay=True playMode=True tScale=1
+            //     active=True emission启用=True isPlaying=False
+            //
+            // `playMode` 是编辑器自己合成的「现在是播放态」的答案
+            // （`scnEditor.cs:1065`：暂停中看 `pausedInPlayMode`，
+            // 否则看 `!paused`），三种进入方式都对：
+            //   · 编辑模式           → false → 不播（与原版一致）
+            //   · 原版播放模式       → true  → 播
+            //   · AES 冻结中的预览   → true  → 播（预览演的就是播放态画面）
+            scnEditor editorNow = scnEditor.instance;
+            bool playModeNow = editorNow != null && editorNow.playMode;
+            if (!playModeNow)
+            {
+                // 编辑模式就是原生的「不播」那一支。
+                return;
+            }
+
+            // 谱面写了 autoPlay 的才自播；没写的（该字段为 false）保持静默。
+            if (!state.AutoPlay)
+            {
+                return;
+            }
+
+            KeepSimulating(system);
+            system.Play();
+            state.WasHidden = false;
+            state.ParticlesStoppedForNoAction = false;
+        }
+
+        /// <summary>
+        /// 让粒子系统不受 `Time.timeScale` 影响。
+        ///
+        /// 拖动播放头时 `EditorPlaybackBridge.ApplyPausedState` 会把
+        /// `Time.timeScale` 设成 0（冻结原生循环）。粒子系统默认跟随缩放时间，
+        /// 于是整个发射器被冻在半空 —— 表现就是「一拖就定住，拖着看是静止的」。
+        ///
+        /// 粒子是纯表现层、没有物理参与，不受暂停影响才是和画面一致的做法。
+        /// `ParticlePreviewHost`（粒子参数面板的实时预览）早就这么设了。
+        /// </summary>
+        private static void KeepSimulating(ParticleSystem system)
+        {
+            ParticleSystem.MainModule main = system.main;
+            if (!main.useUnscaledTime)
+            {
+                main.useUnscaledTime = true;
+            }
         }
 
         /// <summary>
@@ -538,29 +673,47 @@ namespace ADOFAIEditorStudio.Preview.Domains
         {
             if (current == null)
             {
+                // **写了 `autoPlay` 的发射器不归这里管。**
+                //
+                // 它的起停只由 `ApplyAutoPlay` 那一次判断决定：谱面既没有
+                // `SetParticle` 去启动它，也没有 `SetParticle` 去停止它，
+                // 那么"没有 mode 动作"对它来说完全正常 —— 它本来就该一直喷。
+                // 不排除的话，下面那支会把刚自播起来的系统每帧 `Stop()` 掉，
+                // 表现就是「原版一直在发射，AES 一颗粒子都没有」。
+                //
+                // 反过来，写了 `autoPlay` 但**又有** `SetParticle Stop/Clear`
+                // 的谱面不受影响：那些事件的 `current` 不为 null，走正常分支。
+                if (state.AutoPlay)
+                {
+                    return;
+                }
+
                 // **没有任何 mode 动作作用在这一刻 = 这个发射器必须静默。**
                 //
                 // 原版的粒子只有两条启动路径：`SetParticle Start`，或者
                 // `autoPlay`（编辑器里被 `paused` 挡掉、且标志会被烧掉）。
                 // 两者都没有的发射器，在原版编辑器里就是停着的。
                 //
-                // 以前这里直接 `return`，等于"不管它"——只要别的地方（比如
-                // 拖动收尾的 `ParticleWatch.ResumeAll`）把它点着了，就再也
-                // 没人负责让它停下，画面上于是多出一堆本该 1800 格才登场的
+                // 以前这里直接 `return`，等于"不管它"——只要别的地方把它点着了，
+                // 就再没人负责让它停下，画面上于是多出一堆本该 1800 格才登场的
                 // 粒子。在这里收口：没动作就停。
                 //
-                // **不能 `Clear()`**：那会连已发射的粒子一起抹掉，画面突然
-                // 空一块。`StopEmitting` 只停发射，在飞的粒子自然消散，
-                // 这也是原版 `SetParticle Stop` 的做法。
-                if (state.ParticlesStoppedForNoAction)
-                {
-                    return;
-                }
+                // **只停发射，不抹掉已飞的粒子。**
+                //
+                // 这里曾经用 `StopEmittingAndClear`：理由是「从事件之后回拖到
+                // 事件之前，在飞的那批本不该存在」。那条已按用户的明确要求
+                // 否决 —— 粒子没有「重置」这第三种动作，要么被事件触发、
+                // 要么被事件停止。回拖只是挪时间，已经在飞的按 lifetime
+                // 自己消散，这就是「发射过」的正确表现。
+                //
+                // 判据 `AppliedTargetMode != null` 保留：它只用来决定
+                // 要不要把闩归零（让下一次 Start 能重跑），不影响系统状态。
                 ParticleSystem idle = state.Deco.particleSystem;
                 if (idle != null && idle.isPlaying)
                 {
                     idle.Stop(false, ParticleSystemStopBehavior.StopEmitting);
                 }
+                state.AppliedTargetMode = null;
                 state.ParticlesStoppedForNoAction = true;
                 return;
             }
@@ -611,9 +764,43 @@ namespace ADOFAIEditorStudio.Preview.Domains
             bool justRevealed = state.WasHidden && !hidden;
             state.WasHidden = hidden;
 
+            // **刚被放出来的那一帧不要立刻启动 —— 推迟一帧。**
+            //
+            // 实测（Chroma 2833 的 `sed_starlgtwavf`，逐帧判定探针）：
+            //
+            //     t=212.566 变化 justRevealed=True  isPlaying=False needsRestart=True → StartFresh
+            //     t=212.566 变化 justRevealed=False isPlaying=True  needsRestart=False
+            //     t=211.535 脉搏    justRevealed=False isPlaying=True  needsRestart=False  n=0
+            //     t=210.456 脉搏 ...                                                 n=0
+            //     t=209.363 脉搏 ...                                                 n=0
+            //     t=208.283 脉搏 ...                                                 n=0
+            //     t=207.174 脉搏 ...                                                 n=0     ← 5 秒一颗粒子都没有
+            //
+            // 同一帧 `Play()` 之后 `isPlaying` 立刻变 True，但系统**不模拟**：
+            // `particleCount` 五秒内恒为 0。而 `needsRestart` 之后是 False，
+            // 所以不会再重试 —— 这个发射器整段静默，直到下一次时间跳跃清闩。
+            //
+            // 对照同一会话里另一段（退出隐藏之后再启动，非 reveal 路径）：
+            //
+            //     t=208.120 脉搏 n=40   t=209.128 n=59   t=210.128 n=60
+            //
+            // 同一个 `StartFresh`、同一份事件参数，唯一差别就是**系统是不是
+            // 刚被 `SetActive(true)`**。所以推迟一帧，让 Play() 落在系统已经
+            // 激活并完成一次初始化之后。
+            //
+            // 这一帧不启动，也不留下"已应用"以外的任何状态：`RestartPending`
+            // 会在下一帧把 `needsRestart` 拉起来。
+            if (justRevealed)
+            {
+                state.RestartPending = true;
+                state.AppliedTargetMode = current;
+                return;
+            }
+
             bool needsRestart = current.Mode == ParticlePlayMode.Start
                 && !hidden
-                && (justRevealed || !system.isPlaying);
+                && (state.RestartPending || !system.isPlaying);
+
             if (alreadyApplied && !needsRestart)
             {
                 return;
@@ -628,6 +815,8 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             state.AppliedTargetMode = current;
+            // 走到这里就是要真启动了，待办清掉。
+            state.RestartPending = false;
 
             switch (current.Mode)
             {
@@ -684,6 +873,26 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
         }
 
+        /// <summary>
+        /// 应用一条 `SetParticle Start`。
+        ///
+        /// **只 `Play()`，不 `ResetParticle`。**
+        ///
+        /// 原生就只是 `Play()`（`AdobeAI.FloorFX/ffxSetParticlePlus.cs:117`）：
+        ///
+        ///     case ParticlePlayMode.Start: particleSystem.Play(); break;
+        ///
+        /// `ResetParticle` 只在装饰物 `Setup` 里调用一次
+        /// （`scrDecoration.cs:912`），也就是对象被**创建**的时候；
+        /// 播放过程中按 Start 从不重置系统。
+        ///
+        /// 这里以前每次 Start 都调 `ResetParticle(restart:true)`，它内部是
+        /// `StopEmittingAndClear` + `time=0` + 重设随机种子 + 重写 25 个属性。
+        /// 后果：播放时钟每抖一下（实测回退量 0.001～0.209 秒）方向翻转、
+        /// 清闩、重跑 Start，整批粒子就被清空重来 —— 用户看到的就是
+        /// 「播一会重置一下，播一会又重置」。而原生在同一时刻只是
+        /// `Play()` 一个已经在播的系统，等于什么都不做。
+        /// </summary>
         private static void StartFresh(scrParticleDecoration deco, ParticleSystem system)
         {
             // 只处理"系统存在但不播"的情况。
@@ -693,36 +902,19 @@ namespace ADOFAIEditorStudio.Preview.Domains
             // 就是 SetActive）。两个域都去动同一个开关，就会每帧打架，
             // 表现为"该关的发射器关不掉"。这里不再碰激活状态，
             // 调用方已经确认过系统是活的。
-            if (deco.sourceLevelEvent != null)
-            {
-                deco.ResetParticle(deco.sourceLevelEvent, true);
+            // **不调 `ResetParticle`。** 原生只在装饰物 `Setup`（对象创建）时
+            // 调它（`scrDecoration.cs:912`），播放中按 Start 只 `Play()`。
+            // 重置会清空已经在飞的粒子并把时间倒回 0，播放时钟每抖一下
+            // 就重来一次 —— 那正是「播一会重置一下」的来源。
+            //
+            // 发射形状的尺寸仍然要补一次：`Setup` 之后没有任何人写过
+            // 它，求值器这边会在装饰物透明/隐藏时跳过 `SetScale` 剔除，
+            // 于是 100 倍大的发射面留了下来（详见历史注释）。
+            deco.SetScale(deco.scaleVec);
+            deco.SetRotation(deco.rotAngle);
 
-                // **把发射形状的尺寸写回"常驻那一套"的值。**
-                //
-                // `ResetParticle` 里写的是
-                //     shape.scale = (Vector2)ev["scale"] / 100f * tileSize
-                // 也就是按**格**换算过的尺寸；而原生每帧在 `scrParticleDecoration.Update`
-                // 里用的是
-                //     shape.scale = scale;      // scale 来自 SetScale(scaleVec) = scale/100
-                // 两者差一个 tileSize（默认 100 倍）。
-                //
-                // 原生那边 Update 每帧都会盖回来，所以从来看不出来。求值器这边
-                // 不一样：它在装饰物"透明 / 隐藏"时会跳过 SetScale（那是省开销的
-                // 剔除），于是这个 100 倍大的发射面就留在系统上 ——
-                // 粒子从一个巨大得多的矩形里往外发，看起来就是"位置全乱了"。
-                // 本谱 739 / 754 那两条 MoveDecorations 正是 `opacity: 0` 和
-                // `SetParticle Start` 一起发，正好踩中。
-                //
-                // 这里补一次，等价于原生 Update 每帧做的那一步，而且不依赖剔除。
-                deco.SetScale(deco.scaleVec);
-                deco.SetRotation(deco.rotAngle);
-            }
-
-            // ResetParticle 会停掉系统；没有别的东西会自己再播放它。
-            if (!system.isPlaying)
-            {
-                system.Play();
-            }
+            // 原生的 Start 就是这一句。
+            system.Play();
         }
 
         /// <summary>
@@ -813,6 +1005,27 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     + " deco=" + (state.Deco == null ? "?" : state.Deco.name)
                     + ".");
             }
+        }
+
+        /// <summary>
+        /// 播放头跳转（快拖 / 瞬间点击）时引擎回调：历史作废的**同一套**处理。
+        ///
+        /// 没有这一条时，「跳回事件之前」全靠 `Evaluate` 里那行
+        /// `direction == -1 &amp;&amp; lastDirection == 1` 才触发。而 `Evaluate`
+        /// 记的 `lastEvaluatedTime` 是**上一次被求值的时间** —— 跳转那一帧
+        /// 求值器会先在原地跑一遍（同一个时间，direction 记 0），落点那一帧
+        /// 才出现 -1。那两帧之间装饰物域有可能已经按落点重算、粒子已经
+        /// 发出来了，于是「拖回去还很亮」。
+        ///
+        /// 引擎的跳转判定（`HistoryJumpSeconds`，一帧挪出 0.25 秒以上）
+        /// 比这里只靠方向翻转更早、更可靠：一帧挪得那么远就是跳转，
+        /// 不需要等方向翻转。
+        /// </summary>
+        public void ResetHistory()
+        {
+            ResetLatches();
+            lastEvaluatedTime = float.NegativeInfinity;
+            lastDirection = 0;
         }
 
         public void EndSession()

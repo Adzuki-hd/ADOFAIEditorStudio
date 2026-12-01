@@ -152,52 +152,9 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// </summary>
         private bool? followModeBeforeSession;
 
-        // 镜像事件链的工作值，纯粹是为了让 LogCameraCompare 能报出来。
-        // 它们是 EvaluateChannels 里的局部变量；LastPosition 事件是针对
-        // 被携带的目标解析的，所以相机落到世界原点时，看一眼这些值就能
-        // 分辨出是携带值被清零，还是原点解析错了。
-        private Vector2 diagOrigin;
-        private Vector2 diagTarget;
-        private Vector2 diagCarry;
-        private Vector2 diagWorld;
-        // 跟随轨道自己在当前格的数值，好让 LogCameraCompare 把它们
-        // 摆到 CameraPathRecorder 捕获的原生 topos/frompos 旁边。跟随的
-        // 推进是 ratio = floor duration / camspeed，而这个比值太大
-        // 正是求值出来的相机跑在原生相机前面的原因。
-        private Vector2 diagFollowCam;
-        private Vector2 diagFollowBall;
-        private float diagFollowSpeed;
-        private float diagFollowDuration;
-        // diagFollowDuration 背后的原始入场时刻，这样某个格长与
-        // 原生跟随隐含的时长对不上时，可以追到那份快照上，而不是
-        // 追到那次除法上。
-        private float diagEntryTime;
-        private float diagPrevEntryTime;
-        private CamMovementType diagMode;
-        private bool diagAnyPositionEvent;
-        // 当前生效的旋转和缩放事件自己的数值。一个比原版更早到达
-        // 目标的 tween，看起来会像原点错了、时长错了或缓动错了，
-        // 只有这些值能把它们区分开。
-        private float diagRotOrigin;
-        private float diagRotTarget;
-        private float diagRotStart;
-        private float diagRotDuration;
-        private Ease diagRotEase;
-        private float diagZoomOrigin;
-        private float diagZoomTarget;
-        private float diagZoomStart;
-        private float diagZoomDuration;
-        private Ease diagZoomEase;
-        // 当前生效的位置事件自己的数值，在它们离开作用域之前抓下来。
-        // 没有任何事件开始、目标却变了，说明事件链捡起了一个它
-        // 本不该捡的事件，只有这些值能说明是哪一个。
-        private Vector2 diagPosOrigin;
-        private Vector2 diagPosTarget;
-        private float diagPosStart;
-        private float diagPosDuration;
-        private Ease diagPosEase;
-        private int diagPosFloor;
-        private int diagActiveFloor = -1;
+        // （`diag*` 那一整组镜像字段已随 `[CameraCmp]` 一起删除。
+        //   它们是 `EvaluateChannels` 里的局部变量的副本，纯为日志服务；
+        //   每帧给十几个字段赋值，而日志已经不需要了。）
 
         // 手动平移视图，累积自求值器没有做出的相机变化。
         // 每次新会话开始也会重置，好让新预览从居中打开。
@@ -244,15 +201,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
         // 发生跳变的那些帧，就能看出这个求值器是否复现了那次
         // 稳定、幅度是多大。
         private float lastLoggedZoom = float.NaN;
-        /// <summary>
-        /// CameraCmp 的采样节流。
-        ///
-        /// 这条日志曾经每帧都打，占掉整个 Player.log 的 80%。它要回答的
-        /// 是「求值器算出的相机位置和场景实际的对不对得上」，抽样看就够；
-        /// 每帧都看既没有更多信息，又把真正有用的日志淹了。
-        /// </summary>
-        private const int CameraCompareIntervalFrames = 30;
-        private int lastCameraCompareFrame = -10000;
         private Vector2 lastLoggedPosition = new Vector2(float.NaN, float.NaN);
         private float lastLoggedRotation = float.NaN;
 
@@ -333,52 +281,27 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
             PreviewStableSort.Sort(keyframes, (left, right) => left.StartTime.CompareTo(right.StartTime));
 
-            // 跟随递推的帧长。原生每帧用 Time.deltaTime 推进它的跟随
-            // 计时器，而谱面的理想格间距没有算落地本身发生的那一帧，
-            // 所以递推必须把它补回来。那一帧的大小就是游戏实际跑的帧长
-            // ——在 M3 谱面上量到每格缺 ~0.0059s，当时游戏跑在 ~167fps。
+            // **跟随递推和逐帧求值必须用同一个式子，一格都不许差。**
             //
-            // 但**不能读 TIME.SMOOTHDELTATIME 的瞬时值**。这个值会被烘进
-            // 整条跟随轨道：它大一点，每格的推进就靠前一点；大到某个程度
-            // 比值直接夹到 1，相机当场贴到球上——每走一格"卡"一下、
-            // 平滑跟随整个消失。而重建往往正好发生在最慢的一帧
-            // （刚拖完时间轴、整条轨道重算），于是这个缺陷看时机出现，
-            // 也就是"有时"。
+            // 曾经两边不一样：递推给每格时长补了一帧（`frameSeconds`，
+            // 理由见 BuildFollowTrack 里那段），而逐帧求值用的是纯谱面
+            // 时间 `t - 入场时间`。后果是**每跨一格，相机跳一下** ——
+            // 递推算出的"下一格入口位置"比逐帧算出的"上一格末位置"
+            // 多走了 `frameSeconds / camspeed` 的进度。camspeed 约两格
+            // 时长、杠杆臂约两格距离，60fps 下每格跳 2~3% 位移，
+            // 肉眼就是「球走一格镜头顿一下」。
             //
-            // 改用持续跟踪的帧长估计：它在每一帧的求值里缓慢跟随真实帧率，
-            // 对单帧尖峰不敏感，并且夹在一个物理上合理的区间里
-            // （游戏不会长期跑得比 240fps 还快、也不会比 60fps 还慢）。
-            BuildFollowTrack(context, StableFrameSeconds);
+            // 那种补帧本来是想复刻原生 `timer += Time.deltaTime` 的
+            // 离散化亏空。但原生是**连续**推进的（每一帧都 += 真实帧长），
+            // 我们只有「格边界」这一层采样点 —— 在格边界上补一帧，
+            // 得到的不是原生的连续性，而是一个每格复位的锯齿。
+            // 所以不补了：**递推只负责算每格入口状态，比例交给
+            // SampleFollow 自己按 elapsed / camspeed 算**，和逐帧同源。
+            BuildFollowTrack(context);
             // 引擎会在跑各域之前问这个实例「这一帧要不要定格」。
             Active = this;
             Main.Logger.Log("[StaticPreview/Camera] analyzed " + keyframes.Count
                 + " events, " + floorCount + " floors.");
-        }
-
-        // 持续跟踪的帧长。初值取 1/144：它只是"第一条轨道还没攒到数据时"
-        // 的占位，下一次重建（拖动之后必然发生）就用上真实估计了。
-        private float observedFrameSeconds = 1f / 144f;
-
-        /// <summary>
-        /// 稳定的帧长估计。每帧缓慢跟随真实帧率，单帧尖峰影响很小。
-        /// </summary>
-        private float StableFrameSeconds
-        {
-            get { return Mathf.Clamp(observedFrameSeconds, 1f / 240f, 1f / 60f); }
-        }
-
-        /// <summary>
-        /// 逐帧更新帧长估计。放在求值里而不是重建里：重建本身可能
-        /// 正好落在慢帧上，那正是要避免的取样点。
-        /// </summary>
-        private void TrackFrameSeconds()
-        {
-            float delta = Time.smoothDeltaTime;
-            // 丢掉明显不合理的样本（暂停后恢复、场景切换那一帧）。
-            if (delta > 1f / 400f && delta < 1f / 30f)
-            {
-                observedFrameSeconds = Mathf.Lerp(observedFrameSeconds, delta, 0.05f);
-            }
         }
 
         /// <summary>
@@ -388,7 +311,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// 而把比值夹取到 1，可以让短格在 camspeed 小于格长时
         /// 仍然追得上。
         /// </summary>
-        private void BuildFollowTrack(PreviewTimelineContext context, float frameSeconds)
+        private void BuildFollowTrack(PreviewTimelineContext context)
         {
 
             floorCount = context.FloorCount;
@@ -511,43 +434,27 @@ namespace ADOFAIEditorStudio.Preview.Domains
                         floorDuration = 0f;
                     }
 
-                    // 原生跟随累积的是真实帧时长：
+                    // 一格的进度就是**真实流逝的谱面时间**，和逐帧求值
+                    // 那条式子完全同源。
                     //
-                    //   timer += Time.deltaTime;  pos = Lerp(frompos, topos, timer / camspeed)
-                    //
-                    // 所以一格的进度是实际流逝的墙上时间，而不是
-                    // 谱面的理想间距。两者每格差一帧，因为
-                    // 落地发生在某一帧的末尾，而理想间距是从
-                    // 入场算到入场、中间没有帧。在 M3 谱面上拟合原生录制
-                    // 自己的 frompos/topos，显示每一格都短了几乎
-                    // 正好一帧——第 250 格需要 0.1150s 而实测 0.1090s，
-                    // 252 格需要 0.0179 而实测 0.0120，如此类推，60fps 下稳定地差 ~0.006s。
-                    // 那个系统性的亏空就是这台相机此前每次
-                    // 尝试都残留的 ~0.07 偏移。
-                    floorDuration += frameSeconds;
-
+                    // **这里不许再加任何东西**（曾经加过一帧，见 `Analyze`
+                    // 里那段说明 —— 那正是「球走一格镜头顿一下」的成因）。
+                    // 递推只负责回答「这一格结束时相机在哪」，比例交给
+                    // `SampleFollow` 自己按 `elapsed / camspeed` 算：
                     // 分母必须是「被推进的那一格」的速度，也就是第 i-1 格。
                     //
-                    // 这个 lerp 走的是第 i-1 格的跟随：从它在 i-1 入口的位置，
-                    // 朝 i-1 格的球锚点推进。用第 i 格的速度做分母，
-                    // 在 BPM 恒定时两者相同、看不出问题；一旦
-                    // 第 i 格上有 SetSpeed，分母就中途换了值，进度被整体缩放。
-                    //
-                    // 在 Factory 谱面上量到：第 26 格 BPM 翻倍，
+                    // 用第 i 格的速度做分母，在 BPM 恒定时两者相同、
+                    // 看不出问题；一旦第 i 格上有 SetSpeed，分母就中途换了值，
+                    // 进度被整体缩放。在 Factory 谱面上量到：第 26 格 BPM 翻倍，
                     // camspeed 从 0.923 掉到 0.462，于是这一格的入口位置按
                     // 两倍的进度算出，相机看起来被「提前结算」到目标。
-                    float advanceSpeed = floorCamspeed[i - 1];
-                    float ratio = advanceSpeed <= 0.0001f
-                        ? 1f
-                        : Mathf.Clamp01(floorDuration / advanceSpeed);
-                    // 必须走和逐帧求值同一个采样函数。
                     //
-                    // 以前这里直接朝 ballAtFloorEntry[i-1] 推进，也就是
-                    // "球进这一格时的位置"。长按格上那个目标已经改成时变的
-                    // 滑移线了，两处不一致的话，递推算出的"这一格结束时
-                    // 相机在哪"会停在格心附近，而求值那边已经跟着球滑出去
-                    // 5 格——落地下一格的那一帧相机就猛地跳回来。
-                    camera = SampleFollow(i - 1, floorDuration, ratio);
+                    // 长按格上目标本身是时变的（见 FollowTargetAt），所以
+                    // 两处必须调同一个函数 —— 以前这里直接朝
+                    // `ballAtFloorEntry[i-1]` 推进，于是递推算出的"这一格
+                    // 结束时相机在哪"会停在格心附近，而求值那边已经跟着球
+                    // 滑出去 5 格，落地下一格的那一帧相机就猛地跳回来。
+                    camera = SampleFollow(i - 1, floorDuration);
                 }
 
                 // freeroam 出场。原生那条是 scrController.MoveCameraToTile
@@ -571,10 +478,39 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     zoomBase = 1f;
                 }
 
+                // **跟随轨道里绝不允许出现 NaN。**
+                //
+                // 这条递推是一条链：第 i 格的入口位置由第 i-1 格算出来，
+                // 一格废掉，它后面整段都是 NaN。而 `Evaluate` 拿到 NaN 会
+                // 直接 `return`、一帧都不写相机 —— 表现就是**镜头定格**，
+                // 而且卡到下一个把跟随分量整个丢掉的事件（`relativeTo: Tile`）
+                // 为止。这条链上没有任何日志，查起来只能从画面反推。
+                //
+                // 已知的唯一注入点是 `ResolveStaticCameraAt` 读事件偏移
+                // （`position: [3, null]` 的 null = NaN），那里已经按逐轴
+                // 语义处理过了。这一层是兜底：万一将来又从别的地方漏进来，
+                // 只让那一格退化成格位置，而不是整段镜头冻住，并且**报一次**，
+                // 不让它静默。
+                if (float.IsNaN(camera.x) || float.IsNaN(camera.y)
+                    || float.IsInfinity(camera.x) || float.IsInfinity(camera.y))
+                {
+                    if (!loggedFollowTrackNaN)
+                    {
+                        loggedFollowTrackNaN = true;
+                        Main.Logger.Warning("[StaticPreview/Camera] 跟随轨道在第 "
+                            + i + " 格算出 NaN（" + camera.x + "," + camera.y
+                            + "），退回格位置。这一格之前的种子有问题，检查 MoveCamera 事件的 position 分量。");
+                    }
+                    camera = floorPosition[i];
+                }
+
                 cameraAtFloorEntry[i] = camera;
                 zoomBaseAtFloor[i] = zoomBase;
             }
         }
+
+        /// <summary>跟随轨道 NaN 兜底是否已经报过（每个会话只报一次）。</summary>
+        private bool loggedFollowTrackNaN;
 
 
         public void Evaluate(PreviewEvaluationFrame frame)
@@ -586,7 +522,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             PreviewTimelineContext context = frame.Context;
-            TrackFrameSeconds();
             int floorIndex = Mathf.Clamp(context.FindFloorAtOrBefore(frame.Time),
                 0, floorCount - 1);
 
@@ -610,15 +545,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             Vector2 resolved = follow;
-
-            diagFollowCam = cameraAtFloorEntry[floorIndex];
-            diagFollowBall = ballAtFloorEntry[floorIndex];
-            diagFollowSpeed = floorCamspeed[floorIndex];
-            diagFollowDuration = floorIndex <= 0
-                ? 0f
-                : floorEntryTime[floorIndex] - floorEntryTime[floorIndex - 1];
-            diagEntryTime = floorEntryTime[floorIndex];
-            diagPrevEntryTime = floorIndex <= 0 ? 0f : floorEntryTime[floorIndex - 1];
 
             float rotation = defaultRotation;
             // zoom 的基准跟着递推走：freeroam 出场把它设成 1 之后就一直沿用。
@@ -654,8 +580,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             ApplyCamera(camera, context, resolved, rotation, zoom);
-            LogChannelJump(frame.Time, resolved, rotation, zoom);
-            LogCameraCompare(frame.Time, floorIndex, resolved, rotation, zoom);
             // 轨道探针（设置 → 开发者里手动开）：相机应用之后再采样，
             // 这样屏幕坐标和视锥结果都是这一帧的真实值。
             TrackProbe.Tick(frame, camera);
@@ -793,97 +717,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             return (position - follow).magnitude > HoldDistance;
         }
 
-        /// <summary>
-        /// 这台求值器解析出来的结果与场景相机实际落点的并排追踪，
-        /// 外加原始输入。直接读那个差值，
-        /// 比推理一个值属于哪个坐标空间要好。
-        /// </summary>
-        private void LogCameraCompare(float time, int floorIndex,
-            Vector2 resolved, float rotation, float zoom)
-        {
-            if (Main.Settings == null || !Main.Settings.VerboseDiagnostics)
-            {
-                return;
-            }
-
-            if (Time.frameCount - lastCameraCompareFrame < CameraCompareIntervalFrames)
-            {
-                return;
-            }
-            lastCameraCompareFrame = Time.frameCount;
-
-            scrCamera camera = scrCamera.instance;
-            if (camera == null)
-            {
-                return;
-            }
-
-            // 这一次求值只服务于打印，但打印里确实要它（follow= 那一项），
-            // 所以留着。节流到 30 帧一次之后，它的代价也跟着降到 1/30。
-            Vector2 follow = EvaluateFollow(floorIndex, time);
-            Vector2 actual = camera.transform.position;
-            Vector2 local = camera.transform.localPosition;
-            Vector2 ball = GetBallPosition(Vector2.zero);
-            Vector2 floorPos = floorPosition[Mathf.Clamp(floorIndex, 0, floorCount - 1)];
-
-            Main.Logger.Log("[CameraCmp] t=" + time.ToString("0.000")
-                + " f=" + floorIndex
-                + " eval=" + resolved.x.ToString("0.00") + "," + resolved.y.ToString("0.00")
-                + " actual=" + actual.x.ToString("0.00") + "," + actual.y.ToString("0.00")
-                + " local=" + local.x.ToString("0.00") + "," + local.y.ToString("0.00")
-                + " ball=" + ball.x.ToString("0.00") + "," + ball.y.ToString("0.00")
-                + " floorPos=" + floorPos.x.ToString("0.00") + "," + floorPos.y.ToString("0.00")
-                + " follow=" + follow.x.ToString("0.00") + "," + follow.y.ToString("0.00")
-                + " shake=" + camera.shake.x.ToString("0.00") + "," + camera.shake.y.ToString("0.00")
-                + " rot=" + rotation.ToString("0.0")
-                + " zoom=" + zoom.ToString("0.000")
-                // 事件链自己的数值。LastPosition 是针对被携带的
-                // 目标解析的，所以当一个时长 0 的事件把相机扔到世界原点时，
-                // 问题就是那一刻 eventCarry 是不是本来就已是零。
-                + " origin=" + diagOrigin.x.ToString("0.00") + "," + diagOrigin.y.ToString("0.00")
-                + " target=" + diagTarget.x.ToString("0.00") + "," + diagTarget.y.ToString("0.00")
-                + " carry=" + diagCarry.x.ToString("0.00") + "," + diagCarry.y.ToString("0.00")
-                + " world=" + diagWorld.x.ToString("0.00") + "," + diagWorld.y.ToString("0.00")
-               
-                + " mode=" + diagMode
-                + " posEv=" + (diagAnyPositionEvent ? 1 : 0)
-                + " pO=" + diagPosOrigin.x.ToString("0.00") + "," + diagPosOrigin.y.ToString("0.00")
-                + " pT=" + diagPosTarget.x.ToString("0.00") + "," + diagPosTarget.y.ToString("0.00")
-                + " pS=" + diagPosStart.ToString("0.000")
-                + " pD=" + diagPosDuration.ToString("0.000")
-                + " pE=" + diagPosEase
-                + " pF=" + diagPosFloor
-                + " rO=" + diagRotOrigin.ToString("0.00")
-                + " rT=" + diagRotTarget.ToString("0.00")
-                + " rS=" + diagRotStart.ToString("0.000")
-                + " rD=" + diagRotDuration.ToString("0.000")
-                + " rE=" + diagRotEase
-                + " rT01=" + (diagRotDuration <= 0.0001f
-                    ? "-"
-                    : ((time - diagRotStart) / diagRotDuration).ToString("0.000"))
-                // 旋转的 PreviewEase.EasedValue 原始输出，好让求值器的
-                // 曲线能直接和原生那条比，而不用手工重新推导。
-                // rT01 是喂进去的时间比例；rEv 是 DOTween 为它返回的值。
-                + " rEv=" + (diagRotDuration <= 0.0001f
-                    ? "-"
-                    : PreviewEase.EasedValue(0f, 1f,
-                        Mathf.Clamp01((time - diagRotStart) / diagRotDuration),
-                        diagRotEase).ToString("0.0000"))
-                + " zO=" + diagZoomOrigin.ToString("0.000")
-                + " zT=" + diagZoomTarget.ToString("0.000")
-                + " zS=" + diagZoomStart.ToString("0.000")
-                + " zD=" + diagZoomDuration.ToString("0.000")
-                + " fCam=" + diagFollowCam.x.ToString("0.00") + "," + diagFollowCam.y.ToString("0.00")
-                + " fBall=" + diagFollowBall.x.ToString("0.00") + "," + diagFollowBall.y.ToString("0.00")
-                + " fSpd=" + diagFollowSpeed.ToString("0.000")
-                + " fDur=" + diagFollowDuration.ToString("0.000")
-                + " fT=" + diagEntryTime.ToString("0.0000")
-                + " fPT=" + diagPrevEntryTime.ToString("0.0000")
-                + " fRatio=" + (diagFollowSpeed <= 0.0001f
-                    ? "1.000"
-                    : Mathf.Clamp01(diagFollowDuration / diagFollowSpeed).ToString("0.000"))
-                + ".");
-        }
 
         /// <summary>
         /// 只记录某个通道一步走得很远的那些帧。一次稳定
@@ -891,38 +724,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// 于是那个读起来像「大了 4 倍」的幅度就变成了一个可以和
         /// 事件时长对比的数字。
         /// </summary>
-        private void LogChannelJump(float time, Vector2 position, float rotation, float zoom)
-        {
-            if (Main.Settings == null || !Main.Settings.VerboseDiagnostics)
-            {
-                return;
-            }
 
-            float zoomDelta = float.IsNaN(lastLoggedZoom) ? 0f : Mathf.Abs(zoom - lastLoggedZoom);
-            float positionDelta = float.IsNaN(lastLoggedPosition.x)
-                ? 0f
-                : Vector2.Distance(position, lastLoggedPosition);
-            float rotationDelta = float.IsNaN(lastLoggedRotation)
-                ? 0f
-                : Mathf.Abs(rotation - lastLoggedRotation);
-
-            lastLoggedZoom = zoom;
-            lastLoggedPosition = position;
-            lastLoggedRotation = rotation;
-
-            if (zoomDelta < 0.05f && positionDelta < 0.5f && rotationDelta < 2f)
-            {
-                return;
-            }
-
-            Main.Logger.Log("[CameraJump] t=" + time.ToString("0.000")
-                + " pos=" + position.x.ToString("0.00") + "," + position.y.ToString("0.00")
-                + " dPos=" + positionDelta.ToString("0.00")
-                + " rot=" + rotation.ToString("0.0")
-                + " dRot=" + rotationDelta.ToString("0.0")
-                + " zoom=" + zoom.ToString("0.000")
-                + " dZoom=" + zoomDelta.ToString("0.000") + ".");
-        }
 
         public void EndSession()
         {
@@ -946,6 +748,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             keyframes.Clear();
+            loggedFollowTrackNaN = false;
             userPan = Vector2.zero;
             lastWrittenLocalValid = false;
             cameraAtFloorEntry = new Vector2[0];
@@ -996,17 +799,18 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 return Vector2.zero;
             }
 
-            return SampleFollow(floorIndex, time - floorEntryTime[floorIndex], float.NaN);
+            return SampleFollow(floorIndex, time - floorEntryTime[floorIndex]);
         }
 
         /// <summary>
-        /// 跟随采样的唯一实现。
+        /// 跟随采样的**唯一实现**，逐帧求值和递推都走它。
         ///
-        /// ratioOverride 为 NaN 时按 elapsed / camspeed 算；递推那边
-        /// 传它自己算好的比例（它要把落地那一帧的时长补上，见
-        /// BuildFollowTrack 里的说明），否则两条式子会不一致。
+        /// 曾经它有一个 `ratioOverride` 参数，让递推传自己算好的比例
+        /// （因为递推那边给 elapsed 补了一帧）。那等于开了一条可以让两边
+        /// 分叉的路，而它们确实分叉过 —— 表现是「球走一格镜头顿一下」。
+        /// 现在只剩一条式子：`elapsed / camspeed`，谁都别想绕过去。
         /// </summary>
-        private Vector2 SampleFollow(int floorIndex, float elapsed, float ratioOverride)
+        private Vector2 SampleFollow(int floorIndex, float elapsed)
         {
             Vector2 origin = cameraAtFloorEntry[floorIndex];
             if (elapsed <= 0f)
@@ -1016,12 +820,8 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
             Vector2 target = FollowTargetAt(floorIndex, elapsed);
 
-            float ratio = ratioOverride;
-            if (float.IsNaN(ratio))
-            {
-                float camspeed = floorCamspeed[floorIndex];
-                ratio = camspeed <= 0.0001f ? 1f : Mathf.Clamp01(elapsed / camspeed);
-            }
+            float camspeed = floorCamspeed[floorIndex];
+            float ratio = camspeed <= 0.0001f ? 1f : Mathf.Clamp01(elapsed / camspeed);
 
             return Vector2.LerpUnclamped(origin, target, ratio);
         }
@@ -1116,7 +916,18 @@ namespace ADOFAIEditorStudio.Preview.Domains
         private void EvaluateChannels(int floorIndex, float time,
             Vector2 follow, ref Vector2 position, ref float rotation, ref float zoom)
         {
+            // `mode` 对应原生 `scrCamera.lastUsedMovementType`：
+            // **只在 `movementTypeUsed` 为真时才更新**（原生
+            // `ffxCameraPlus.cs:209-212`，`if (movementTypeUsed) cam.lastUsedMovementType = movementType;`）。
             CamMovementType mode = defaultMode;
+            // 对应原生 `scrCamera.lastTileCamFloor`：只在 `case Tile` 分支里
+            // 无条件更新（`ffxCameraPlus.cs:176`），不看 `movementTypeUsed`。
+            // 两条游标是 `StartEffect` 开头那条守卫的两个比较项，缺一不可。
+            int lastTileCamFloor = 0;
+            // 原生 `bool movementTypeUsed = !evnt.disabled["relativeTo"]` 的初值，
+            // 后面每个事件按守卫重算一次。放在循环外是为了让「事件末尾
+            // 更新游标」那段看得见它。
+            bool movementTypeUsed = false;
             rotation = defaultRotation;
             // zoom **不**在这里重置成 defaultZoom：调用方已经把"这一格的 zoom
             // 基准"传进来了（freeroam 出场之后那个基准是 1，不是谱面的 zoom）。
@@ -1202,11 +1013,12 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 // 「Player」，会让一个只带缩放的事件（position [null,null]、
                 // 没有 relativeTo）在过渡中途把相机从 Tile 模式切走，
                 // 让视图掉到球的跟随位置，然后才缓回来。
-                CamMovementType modeBeforeEvent = mode;
-                if (keyframe.ModeUsed)
-                {
-                    mode = keyframe.Mode;
-                }
+                // **本事件的模式，但游标 `mode` 留到事件末尾才更新。**
+                //
+                // 原生 `camMovementType = movementTypeUsed ? movementType : cam.lastUsedMovementType`。
+                // 事件开头不能直接改 `mode`：下面那条守卫要把 `eventMode` 和
+                // **上一个已生效模式**（`mode`）比较，先改了它这个比较就恒为真。
+                CamMovementType eventMode = keyframe.ModeUsed ? keyframe.Mode : mode;
 
                 bool positionUsed = keyframe.HasPosition
                     && (!float.IsNaN(keyframe.Position.x) || !float.IsNaN(keyframe.Position.y));
@@ -1269,16 +1081,48 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // 跟随，原生借此清零，而这里冻住了残差，于是 528~535 整段
                     // 比谱面低 3 个单位，到 535 的 `[3,0]` 才拉回来。
                     //
-                    // 放进来的门与原生的守卫同源：守卫条件是「模式与
-                    // lastUsedMovementType 相同」，命中时原生把 movementTypeUsed
-                    // 清掉、这一格根本不驱动位置（NaN 也就不归零），
-                    // 所以只在**模式真的换了**时归零。Phantigma 第 396 格
-                    // （Tile→Tile，`[-4, null]`）因此不受影响，仍是沿用携带值。
-                    // Global 不在守卫的排除名单里之外，它单独放行。
-                    // LastPosition 系列归零与沿用等价（0 + 残差 = 残差）。
-                    bool nanAsZero = keyframe.ModeUsed && keyframe.HasPosition
-                        && (mode != modeBeforeEvent || mode == CamMovementType.Global);
-                    if (nanAsZero)
+                    // **原生那条守卫，逐字照抄**（`ffxCameraPlus.cs:101`）：
+                    //
+                    //     if (movementTypeUsed
+                    //         && (movementType != CamMovementType.Tile
+                    //             || floor.seqID == cam.lastTileCamFloor)
+                    //         && positionUsed
+                    //         && (IsNaN(targetPos.x) || IsNaN(targetPos.y))
+                    //         && movementType == cam.lastUsedMovementType
+                    //         && movementType != Global
+                    //         && movementType != LastPosition
+                    //         && movementType != LastPositionNoRotation)
+                    //     {
+                    //         movementTypeUsed = false;
+                    //     }
+                    //
+                    // 命中 = 这一条事件被**整条忽略**：NaN 不归零，两根轴也不重启。
+                    //
+                    // 它的真实含义是「**同一格上的第二条 Tile 事件**」：Tile 分支
+                    // 会无条件把 `lastTileCamFloor` 更新成本格（`:176`），于是
+                    // 同一格再来的第二条 Tile 事件必然 `seqID == lastTileCamFloor`。
+                    // 那种情况下停住才是作者的意图。
+                    //
+                    // **以前的判据是「模式变了」，那是错的。** Chroma 1318~1339
+                    // 是 8 条同形状事件（每 3 格一条、`relativeTo: Tile` +
+                    // `position: [null, null]`），模式一路 Tile 没变过 → 判据
+                    // 恒为 false → NaN 不归零 → 两根轴都不重启 → 相机冻在
+                    // 1318 那条的目标上，直到 1342 才有实值把它拽走。
+                    bool positionHasNaN = keyframe.HasPosition
+                        && (float.IsNaN(keyframe.Position.x)
+                            || float.IsNaN(keyframe.Position.y));
+                    bool nativeGuard = keyframe.ModeUsed
+                        && (eventMode != CamMovementType.Tile
+                            || keyframe.Floor == lastTileCamFloor)
+                        && keyframe.HasPosition
+                        && positionHasNaN
+                        && eventMode == mode
+                        && eventMode != CamMovementType.Global
+                        && eventMode != CamMovementType.LastPosition
+                        && eventMode != CamMovementType.LastPositionNoRotation;
+                    movementTypeUsed = keyframe.ModeUsed && !nativeGuard;
+
+                    if (movementTypeUsed)
                     {
                         if (float.IsNaN(offset.x))
                         {
@@ -1336,7 +1180,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // 把它改掉会把后面事件的继承基准弄错。
                     CamMovementType resolveMode = legacyRelativeTo && !keyframe.ModeUsed
                         ? CamMovementType.LastPosition
-                        : mode;
+                        : eventMode;
 
                     bool nextFollow = resolveMode == CamMovementType.Player
                         ? true
@@ -1398,7 +1242,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
                     followMode = nextFollow;
 
-                    CamMovementType previousMode = activeMode;
                     activeMode = resolveMode;
                     Vector2 resolved = ResolveWorld(resolveMode, offset, keyframe.Floor,
                         ballAtFloorEntry[Mathf.Clamp(keyframe.Floor, 0, floorCount - 1)],
@@ -1439,25 +1282,21 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     // NaN 又被下面那条替换成「起点自己」，Y 就成了一个
                     // 原点到目标的空 tween —— 相机 Y 彻底不动。
                     //
-                    // 实测 Phantigma 第 396 格：事件是 [-4, null] + relativeTo=Tile。
-                    // 原版的 Y 从 85.19 一路升到 96.63（第 382 格 [null,9]
-                    // 那条 tween 的目标），21.27 秒才到 —— 也就是说第 396 格
-                    // **没有触碰 Y**。带 ModeUsed 的判据每次都重启它，
-                    // 相机就钉在原地，位置整个偏掉 9。
-                    // 一根 NaN 轴要不要被「定住」，取决于**模式有没有换**，
-                    // 而不是事件有没有写 relativeTo。
+                    // **重启门就是原生那一句**（`ffxCameraPlus.cs:174-190`）：
                     //
-                    // 逐事件实测（Phantigma 382/396 两格，形状都是 [X, null] + Tile）：
-                    //   f382  模式 Player -> Tile（换了）→ 必须定住 Y，
-                    //         否则 carry 会衰减成 0，下一格的起点跟着变 0
-                    //         （相机从 83 掉到 0 再爬）
-                    //   f396  模式 Tile -> Tile（没换）→ **不能**动 Y，
-                    //         否则正在跑的 Y（目标 96.63）被冻在 85.08
-                    // 两次的差别只有模式是否变化这一条。
-                    bool modeChanged = mode != previousMode;
-                    bool forceAxis = keyframe.ModeUsed && modeChanged;
+                    //     if (!float.IsNaN(finalPos.x) || movementTypeUsed) { moveXTween?.Kill(complete:true); }
+                    //     if (!float.IsNaN(finalPos.y) || movementTypeUsed) { moveYTween?.Kill(complete:true); }
+                    //
+                    // `movementTypeUsed` 为真时上面已经把 NaN 归零，所以
+                    // `resolved` 必非 NaN —— 这一门实际等价于 `movementTypeUsed`。
+                    //
+                    // 以前这里写的是「模式变了」（`forceAxis`），那是错判据：
+                    // Chroma 1318~1339 八条 `Tile + [null,null]` 事件模式一路
+                    // 没变，判据恒 false，两根轴都不重启，相机冻住。
+                    // （旧写法对 Phantigma 396 的观察结论站不住 —— 见文档 5.1，
+                    //   改完要在那张谱上复核 382~396。）
 
-                                        if (!float.IsNaN(resolved.x) || forceAxis)
+                    if (!float.IsNaN(resolved.x) || movementTypeUsed)
                     {
                         activeXOrigin = continuityOrigin.x;
                         activeXTarget = float.IsNaN(resolved.x) ? continuityOrigin.x : resolved.x;
@@ -1465,7 +1304,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                         activeXDuration = keyframe.Duration;
                         activeXEase = keyframe.Ease;
                     }
-                    if (!float.IsNaN(resolved.y) || forceAxis)
+                    if (!float.IsNaN(resolved.y) || movementTypeUsed)
                     {
                         activeYOrigin = continuityOrigin.y;
                         activeYTarget = float.IsNaN(resolved.y) ? continuityOrigin.y : resolved.y;
@@ -1482,7 +1321,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     activeStart = Mathf.Max(activeXStart, activeYStart);
                     activeDuration = activeXStart >= activeYStart ? activeXDuration : activeYDuration;
                     activeEase = activeXStart >= activeYStart ? activeXEase : activeYEase;
-                    diagActiveFloor = keyframe.Floor;
                     anyPositionEvent = true;
                 }
 
@@ -1515,9 +1353,32 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 bool rotationValueUsable = keyframe.HasRotation
                     && !float.IsNaN(keyframe.Rotation)
                     && !float.IsInfinity(keyframe.Rotation);
-                bool lastPositionRotation = mode == CamMovementType.LastPosition;
-                bool lastPositionRestart = lastPositionRotation
-                    || mode == CamMovementType.LastPositionNoRotation;
+                // 原生 switch 用的是 `camMovementType`（= 本事件生效的那个模式），
+                // 不是 `lastUsedMovementType` —— 游标 `mode` 到事件末尾才更新。
+                bool lastPositionRotation = eventMode == CamMovementType.LastPosition;
+                // **必须再乘上 `movementTypeUsed`。**
+                //
+                // 原生那道门是（`ffxCameraPlus.cs:116`）：
+                //
+                //     if (rotationUsed || (movementTypeUsed && movementTypeIsLastPosition))
+                //         rotationTween?.Kill(complete: true);
+                //
+                // 而 `movementTypeUsed` 等于「**这条事件自己写了** `relativeTo`」：
+                //
+                //     movementTypeUsed = !evnt.disabled["relativeTo"]
+                //
+                // 少乘这一项时，本事件只是**继承**到了 LastPosition 就会重启
+                // 旋转 tween：它没写 `rotation`，于是 `rotationTarget = rotation + 0`
+                // ——角度当场钉住，肉眼就是「一下跳掉、没有缓速」。
+                //
+                // 实测（One Way Street 928 格）：924 那条 `duration 15`、
+                // `rotation: -90`、`LastPosition` 的旋转正在跑，928 是一条
+                // `duration 1`、`position: [null, 0.25]`、**没写 rotation 也没写
+                // relativeTo** 的事件。原生不碰旋转，那 15 拍照常走完；
+                // 这里却把旋转杀掉、按 1 拍的 "当前角度 → 当前角度" 钉死。
+                bool lastPositionRestart = movementTypeUsed
+                    && (lastPositionRotation
+                        || eventMode == CamMovementType.LastPositionNoRotation);
 
                 if (rotationValueUsable || lastPositionRestart)
                 {
@@ -1576,10 +1437,28 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 // 持续前进，所以在起点采样会让携带值冻在
                 // 落后好几格的地方（在 NYA 谱面上量到：卡在 126.26，而相机已经
                 // 到了 128.10）。
+                // **更新两个游标，顺序照原生。**
+                //
+                // 原生 `case Tile` 分支（`ffxCameraPlus.cs:176`）先无条件写
+                // `cam.lastTileCamFloor = floor.seqID`，`StartEffect` 末尾
+                // （`:209-212`）再 `if (movementTypeUsed) cam.lastUsedMovementType = movementType;`。
+                // 顺序反了，下一格那条守卫会拿错 `lastTileCamFloor`。
+                //
+                // 分派模式要用原生的 `camMovementType`（= `movementTypeUsed ? eventMode : mode`），
+                // 因为守卫把 `movementTypeUsed` 清掉之后，`case Tile` 分支仍然会跑。
+                CamMovementType switchMode = movementTypeUsed ? eventMode : mode;
+                if (switchMode == CamMovementType.Tile)
+                {
+                    lastTileCamFloor = keyframe.Floor;
+                }
+                if (movementTypeUsed)
+                {
+                    mode = eventMode;
+                }
+
                 eventCarry = activeTarget;
                 rotation = rotationTarget;
                 zoom = zoomTarget;
-                diagWorld = eventWorld;
             }
 
             // 跟随偏移只在 Player 模式下生效。原生 Tile/Global/
@@ -1588,13 +1467,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
             // 落在 camParent 的值上。在这些模式之上再加跟随，会
             // 把视图抬高整整一个跟随向量（量到：第 57 格求值出
             // 17.22,43.29，而不是跟随的 5.55,20.59）。
-            // 在事件链的工作值离开作用域之前，为诊断日志镜像它们；
-            // 为什么有这个，见字段声明处。
-            diagOrigin = activeOrigin;
-            diagTarget = activeTarget;
-            diagCarry = eventCarry;
-            diagMode = activeMode;
-            diagAnyPositionEvent = anyPositionEvent;
 
             if (anyPositionEvent)
             {
@@ -1607,22 +1479,6 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     ? follow + eventComponent
                     : eventComponent;
             }
-            diagPosOrigin = activeOrigin;
-            diagPosTarget = activeTarget;
-            diagPosStart = activeStart;
-            diagPosDuration = activeDuration;
-            diagPosEase = activeEase;
-            diagPosFloor = diagActiveFloor;
-            diagRotOrigin = rotationOrigin;
-            diagRotTarget = rotationTarget;
-            diagRotStart = rotationStart;
-            diagRotDuration = rotationDuration;
-            diagRotEase = rotationEase;
-            diagZoomOrigin = zoomOrigin;
-            diagZoomTarget = zoomTarget;
-            diagZoomStart = zoomStart;
-            diagZoomDuration = zoomDuration;
-            diagZoomEase = zoomEase;
 
             rotation = Sample(rotationOrigin, rotationTarget, rotationStart,
                 rotationDuration, rotationEase, time);
@@ -1748,15 +1604,15 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 switch (current)
                 {
                     case CamMovementType.Tile:
-                        result = AddPerAxis(floorPosition[index], keyframe.Position * tileSize);
+                        result = OffsetAxis(floorPosition[index], keyframe.Position, tileSize);
                         break;
                     case CamMovementType.Global:
-                        result = keyframe.Position * tileSize;
+                        result = OffsetAxis(Vector2.zero, keyframe.Position, tileSize);
                         break;
                     case CamMovementType.LastPosition:
                     case CamMovementType.LastPositionNoRotation:
                         // 没有上一格的静态值可用，按「格位置 + 偏移」近似。
-                        result = AddPerAxis(result, keyframe.Position * tileSize);
+                        result = OffsetAxis(result, keyframe.Position, tileSize);
                         break;
                     default:
                         // Player 模式不改 camParent，交给跟随，不算静态值。
@@ -1765,6 +1621,31 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             return any ? result : floorPosition[index];
+        }
+
+        /// <summary>
+        /// 按偏移平移一个点，**逐轴判断 NaN**。
+        ///
+        /// `position: [3, null]` 里的 null 解出来是 NaN，意思是「这个轴别动」
+        /// —— 原生在 Decode 之后逐轴建 tween，NaN 轴压根不建
+        /// （`if (!float.IsNaN(finalPos.x)) { moveXTween = ... }`），于是
+        /// camParent 那一轴保持原值。
+        ///
+        /// **直接把 NaN 乘进偏移会污染整个轴。** 这个结果要当
+        /// `BuildFollowTrack` 的重新播种值用，一旦是 NaN，
+        /// `cameraAtFloorEntry[]` 从那一格起整段都是 NaN，
+        /// `Evaluate` 的 NaN 保护就会一路 `return`、相机定格不动。
+        ///
+        /// 杪夏实测：493 格 Tile→Player 翻转，种子取第 492 格的
+        /// `[3, null]`（relativeTo 缺失、沿用 Tile），Y 成了 NaN，
+        /// 于是 496~554 整段镜头冻住，到 555 格写了 `relativeTo: Tile`
+        /// 把跟随分量整个丢掉才恢复。
+        /// </summary>
+        private static Vector2 OffsetAxis(Vector2 origin, Vector2 offset, float size)
+        {
+            return new Vector2(
+                float.IsNaN(offset.x) ? origin.x : origin.x + offset.x * size,
+                float.IsNaN(offset.y) ? origin.y : origin.y + offset.y * size);
         }
 
         private Vector2 ResolveWorld(CamMovementType mode, Vector2 offset, int floorIndex,

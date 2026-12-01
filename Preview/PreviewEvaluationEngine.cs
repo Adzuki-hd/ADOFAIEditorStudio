@@ -291,123 +291,20 @@ namespace ADOFAIEditorStudio.Preview
         /// </summary>
         private static PlanetPreviewDomain PlanetDomain;
 
-        // ------------------------------------------------------------ 编辑器专属引导线
-
-        // scnEditor 的"格子连接线"是私有字段，拿一次缓存住。
-        private static FieldInfo floorConnectorsField;
-
-        /// <summary>
-        /// 隐藏编辑器的「格子连接线」。
-        ///
-        /// 位置轨道把轨道偏移之后，编辑区会画一条滚动虚线，从格子连到
-        /// 偏移后的落点——那是给作者对齐用的引导线，**原版播放时不存在**
-        /// （播放走 scnGame，那边根本没有 scnEditor）。预览跑在编辑器
-        /// 场景里，所以它会露出来，看着像"预览里多了一堆虚线"。
-        ///
-        /// 必须每帧压，不能只关一次：编辑器在编辑时会反复重建这些
-        /// 连线对象，一次性的隐藏会被下一次重建覆盖掉。
-        /// 关工作台时由 ReleaseEditorScaffolding 还原。
-        /// </summary>
-        private static void SuppressEditorScaffolding(scnEditor editor)
-        {
-            if (editor == null)
-            {
-                return;
-            }
-
-            if (floorConnectorsField == null)
-            {
-                floorConnectorsField = typeof(scnEditor).GetField(
-                    "floorConnectors", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (floorConnectorsField == null)
-                {
-                    return;
-                }
-            }
-
-            try
-            {
-                GameObject connectors = floorConnectorsField.GetValue(editor) as GameObject;
-                if (connectors != null && connectors.activeSelf)
-                {
-                    connectors.SetActive(false);
-                }
-            }
-            catch (Exception)
-            {
-                // 场景切换期间编辑器单例可能失效；下一帧再来。
-            }
-
-            SuppressParticleGizmos();
-        }
-
-        // 粒子发射器在编辑器里的那个图标（gizmo）。列表缓存一份：
-        // 这谱有 800 多个装饰物，每帧全量扫一遍不值当。
-        private static List<GameObject> particleGizmos;
-        private static int particleGizmoCacheCount = -1;
-
-        /// <summary>
-        /// 隐藏粒子发射器在编辑器里显示的图标。
-        ///
-        /// 原生 scrParticleDecoration.Update 里是：
-        ///
-        ///     if (ADOBase.isLevelEditor &amp;&amp; gizmo != null)
-        ///         gizmo.SetActive(ADOBase.isEditingLevel);
-        ///
-        /// 那是给作者在编辑器里看见、并且能选中发射器用的**编辑辅助**，
-        /// 不属于关卡内容——原版播放时不会有它。预览跑在编辑器场景里、
-        /// 又处在编辑状态，所以它会一直亮着。
-        ///
-        /// 必须每帧压：上面那句每帧都会把它重新点亮。
-        /// </summary>
-        private static void SuppressParticleGizmos()
-        {
-            scrDecorationManager manager = scrDecorationManager.instance;
-            List<scrDecoration> all = manager == null ? null : manager.allDecorations;
-            if (all == null)
-            {
-                return;
-            }
-
-            if (particleGizmos == null || particleGizmoCacheCount != all.Count)
-            {
-                particleGizmoCacheCount = all.Count;
-                if (particleGizmos == null)
-                {
-                    particleGizmos = new List<GameObject>();
-                }
-                particleGizmos.Clear();
-                for (int i = 0; i < all.Count; i++)
-                {
-                    scrParticleDecoration particle = all[i] as scrParticleDecoration;
-                    if (particle != null && particle.gizmo != null)
-                    {
-                        particleGizmos.Add(particle.gizmo);
-                    }
-                }
-            }
-
-            for (int i = 0; i < particleGizmos.Count; i++)
-            {
-                GameObject gizmo = particleGizmos[i];
-                if (gizmo != null && gizmo.activeSelf)
-                {
-                    gizmo.SetActive(false);
-                }
-            }
-        }
-
         /// <summary>
         /// 由 EditorStudioOverlay.LateUpdate 每帧调用。
         ///
         /// 必须放在 LateUpdate，不能放在求值里：游戏自己的
-        /// scrParticleDecoration.Update 会在本帧稍后执行
-        /// `gizmo.SetActive(isEditingLevel)`，把求值阶段关掉的图标
-        /// 又点亮。LateUpdate 保证在所有 Update 之后、渲染之前，
+        /// `scrParticleDecoration.Update` 会在本帧稍后把编辑器专属元素
+        /// 重新点亮。LateUpdate 保证在所有 Update 之后、渲染之前，
         /// 这时候压下去才留得住。
         ///
-        /// 这个坑在项目里出现过三次（scrRing、行星尾焰、现在是 gizmo）：
+        /// 这个坑在项目里出现过三次（scrRing、行星尾焰、粒子 gizmo）：
         /// **原生组件在同帧之后运行，会覆盖你写的值。**
+        ///
+        /// 压制本身已经搬进 <see cref="EditorScaffolding"/> —— 那份清单是
+        /// 无界的（原版在编辑器里藏了什么，只能靠碰谱面发现），要有个
+        /// 统一落点才能回答「这条压了吗」。这里只负责调它。
         /// </summary>
         internal static void TickEditorScaffoldingLate()
         {
@@ -419,7 +316,7 @@ namespace ADOFAIEditorStudio.Preview
             bool probe = PreviewDiagnostics.Enabled;
             long t0 = probe ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
-            SuppressEditorScaffolding(scnEditor.instance);
+            EditorScaffolding.Tick();
             if (probe)
             {
                 long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -506,36 +403,6 @@ namespace ADOFAIEditorStudio.Preview
             }
             position = Vector3.zero;
             return false;
-        }
-
-        /// <summary>
-        /// 关工作台时把编辑器引导线还回去。
-        ///
-        /// 它属于原生编辑器：用户在编辑器里改位置轨道时，那几条虚线
-        /// 是有用的引导。预览结束后不该替作者把它永久关掉。
-        /// </summary>
-        private static void ReleaseEditorScaffolding()
-        {
-            if (floorConnectorsField == null)
-            {
-                return;
-            }
-
-            try
-            {
-                scnEditor editor = scnEditor.instance;
-                GameObject connectors = editor == null
-                    ? null
-                    : floorConnectorsField.GetValue(editor) as GameObject;
-                if (connectors != null && !connectors.activeSelf)
-                {
-                    connectors.SetActive(true);
-                }
-            }
-            catch (Exception)
-            {
-                // 编辑器可能已经销毁（关卡关了），那就没什么要还原的。
-            }
         }
 
         internal static bool IsActive
@@ -689,6 +556,7 @@ namespace ADOFAIEditorStudio.Preview
                 }
 
                 active = true;
+                EditorScaffolding.Begin();
                 Main.Logger.Log("Static preview evaluator ready with " + enabledCount
                     + "/" + Domains.Count + " domains.");
 
@@ -709,6 +577,56 @@ namespace ADOFAIEditorStudio.Preview
             {
                 End();
                 error = exception.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// **只重新分析，不结束会话。**
+        ///
+        /// 原来改一个参数走的是 "End() 再 TryBegin()"：`End()` 会让每个域跑
+        /// `EndSession()`，而颜色域在那里**把格子还原成原版状态** ——
+        /// 于是每次改参数，轨道都会闪一下原色，再等下一帧重新上色。
+        /// 用户看到的就是「一改参数轨道就重载、颜色掉回去」。
+        ///
+        /// 这里只重建上下文快照并让各域重新 Analyze，域自己保留会话状态，
+        /// 颜色不需要在两个状态之间来回跳。
+        ///
+        /// 失败（域抛异常、上下文取不到）时返回 false，调用方仍然可以退回
+        /// 整套重建 —— 这条只是"更平滑"，不是"唯一能走的路"。
+        /// </summary>
+        internal static bool TryReanalyze(scnEditor editor)
+        {
+            if (!active || editor == null || editor.floors == null
+                || editor.floors.Count == 0 || Domains.Count == 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                context = new PreviewTimelineContext(editor);
+                for (int i = 0; i < Domains.Count; i++)
+                {
+                    if (!DomainEnabled[i])
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        Domains[i].Analyze(context);
+                    }
+                    catch (Exception exception)
+                    {
+                        Main.Logger.Error("Static preview domain " + Domains[i].Name
+                            + " failed to reanalyze: " + exception);
+                    }
+                }
+                return true;
+            }
+            catch (Exception exception)
+            {
+                Main.Logger.Error("[StaticPreview] 增量重分析失败，退回整套重建：" + exception.Message);
                 return false;
             }
         }
@@ -1022,6 +940,21 @@ namespace ADOFAIEditorStudio.Preview
             }
         }
 
+        /// <summary>
+        /// 这一次 <see cref="End"/> 是**内部重建**，不是预览收工。
+        ///
+        /// 两种 End 的后果不一样：
+        ///   · **预览收工** → 预览要把格子的控制权还给原生游戏，各域必须
+        ///     把改过的东西还原（颜色域要把轨道颜色还原成原版）。
+        ///   · **内部重建** → 下一帧就有新会话接管同一批格，中间那段时间
+        ///     没人驱动颜色。这时候还原等于让轨道闪一下原色；大谱面上
+        ///     烘焙要一两秒，那一下就是一两秒的「轨道颜色异常」。
+        ///
+        /// 由重建那条路（`EditorPlaybackBridge.RequestEvaluatorRebuild`）
+        /// 在调用 `End()` 前后置位。
+        /// </summary>
+        internal static bool EndingForRebuild { get; set; }
+
         internal static void End()
         {
             // 域表可能还没建过：`Domains` 改成延迟初始化之后，
@@ -1030,9 +963,7 @@ namespace ADOFAIEditorStudio.Preview
             // 崩在这里的表现就是播放头消失、播放不了。
             if (Domains == null)
             {
-                ReleaseEditorScaffolding();
-                particleGizmos = null;
-                particleGizmoCacheCount = -1;
+                EditorScaffolding.End();
                 active = false;
                 return;
             }
@@ -1056,9 +987,7 @@ namespace ADOFAIEditorStudio.Preview
                 DomainEnabled[i] = false;
             }
 
-            ReleaseEditorScaffolding();
-            particleGizmos = null;
-            particleGizmoCacheCount = -1;
+            EditorScaffolding.End();
 
             active = false;
             context = null;

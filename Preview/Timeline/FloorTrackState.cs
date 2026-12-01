@@ -2,7 +2,14 @@ using System;
 
 namespace ADOFAIEditorStudio.Preview.Timeline
 {
-    /// <summary>一格在某一时刻的姿态。单位和谱面一致（缩放是百分点，不透明度 0~1）。</summary>
+    /// <summary>
+    /// 一格在某一时刻的姿态。单位和谱面一致（缩放是百分点）。
+    ///
+    /// **不透明度不是 0~1，是没有上限的乘数因子。**
+    /// 原生 `scrFloor.opacity` 原样写进 `material.SetFloat("_Alpha", opacity)`，
+    /// 谱面写 `opacity: 400` 得到 4.0，和 `_Color.a` 相乘后被 GPU 饱和成 1.0
+    /// —— 作者用这个手法把半透明颜色变成实心。钳到 1 会让轨道比原版暗。
+    /// </summary>
     internal struct FloorPose
     {
         internal float X;
@@ -44,6 +51,22 @@ namespace ADOFAIEditorStudio.Preview.Timeline
         private float baselineOpacity = 1f;
 
         /// <summary>
+        /// 这一格有没有任何事件。`Sort()` 里算一次，之后每帧读字段。
+        ///
+        /// 原来每帧调一次 <see cref="HasAnyEvent"/>，它要读六个 `Count` 属性；
+        /// 2620 格 × 每帧 × 每帧好几次求值，这笔钱不值得重复付。
+        /// </summary>
+        private bool hasAnyEventCached;
+        private bool hasAnyEventComputed;
+
+        /// <summary>事件表变了没有 —— `Sort()` 之后要重算全部缓存。</summary>
+        private void InvalidateCaches()
+        {
+            hasAnyEventComputed = false;
+            hasCachedPose = false;
+        }
+
+        /// <summary>
         /// 设定基线：没有任何事件影响时这一格该有的样子。
         ///
         /// 基线来自游戏的烘焙结果（轨道本来摆在哪、原本多大），
@@ -58,6 +81,59 @@ namespace ADOFAIEditorStudio.Preview.Timeline
             baselineScaleX = scaleX;
             baselineScaleY = scaleY;
             baselineOpacity = opacity;
+            // 基线进了求值，缓存里如果存过姿态就作废。
+            hasCachedPose = false;
+            hasAnyEventComputed = false;
+        }
+
+        // ---- 求值缓存 ----
+        //
+        // 播放头落在**事件间隙**里时，这一格的姿态是常量：一直是上一段
+        // 跑完的终值，保持到下一条事件开始。本谱 2620 格里真正在插值的
+        // 任何时候都只有几格，所以这个缓存能覆盖绝大部分求值。
+        //
+        // **为什么可以缓存**：这个类按设计是纯函数（见类注释），
+        // `Sort()` 之后事件表不再变。缓存只存「某个常量区间内的输出」，
+        // 换一个落在区间外的时间点进来照样走真求值。
+        private FloorPose cachedPose;
+        private bool hasCachedPose;
+        private double cachedValidFrom;
+        private double cachedValidUntil;
+
+        internal FloorPose EvaluatePose(double t)
+        {
+            // **先查缓存区间，再谈判据。**
+            //
+            // 上一版把顺序弄反了：先跑 `TryGetConstantUntil`（六个通道各一次
+            // 二分）判「能不能缓存」，再查缓存。于是每个**命中**的格仍然要
+            // 付六次二分 —— 2620 格 × 6 = 15720 次/帧，和优化前几乎一样贵。
+            // 实测 0.710 → 0.650，命中率 2619/2620 却几乎没省下东西。
+            //
+            // 正确的顺序是：缓存区间覆盖当前时刻就直接返回，判据一次都不跑。
+            // 播放头在事件间隙里扫过时，每格的区间早就记好了，这里只剩
+            // 两次比较 + 一次结构体拷贝。
+            if (hasCachedPose && t >= cachedValidFrom && t < cachedValidUntil)
+            {
+                return cachedPose;
+            }
+
+            double until;
+            if (TryGetConstantUntil(t, out until))
+            {
+                cachedPose = Evaluate(t);
+                // 区间下界**不能**用精确的「上一条事件结束」—— 那要再走一次
+                // 判据，得不偿失。播放头本来就在前进，从 `t` 起算已经够用；
+                // 倒退时最多多算一次。
+                cachedValidFrom = t;
+                cachedValidUntil = until;
+                hasCachedPose = true;
+                return cachedPose;
+            }
+
+            // 有通道正在插值：值随 t 变，不缓存。**顺手把旧缓存作废** ——
+            // 否则下一次查询可能落进一个已经不对的旧区间。
+            hasCachedPose = false;
+            return Evaluate(t);
         }
 
         /// <summary>这一格有没有任何通道被事件碰过。</summary>
@@ -65,10 +141,40 @@ namespace ADOFAIEditorStudio.Preview.Timeline
         {
             get
             {
-                return PositionX.Count > 0 || PositionY.Count > 0
-                    || Rotation.Count > 0 || ScaleX.Count > 0
-                    || ScaleY.Count > 0 || Opacity.Count > 0;
+                if (!hasAnyEventComputed)
+                {
+                    hasAnyEventCached = PositionX.Count > 0 || PositionY.Count > 0
+                        || Rotation.Count > 0 || ScaleX.Count > 0
+                        || ScaleY.Count > 0 || Opacity.Count > 0;
+                    hasAnyEventComputed = true;
+                }
+                return hasAnyEventCached;
             }
+        }
+
+        /// <summary>
+        /// `t` 时刻这一格的姿态是不是常量，以及能保持到什么时候。
+        ///
+        /// 六个通道各自给出自己的「常量到何时」，取最小值 —— 只要有一个
+        /// 通道还在插值，整格就不能缓存（姿态是六个通道一起决定的）。
+        /// </summary>
+        internal bool TryGetConstantUntil(double t, out double until)
+        {
+            until = double.PositiveInfinity;
+            double channelUntil;
+            if (!PositionX.TryGetConstantUntil(t, out channelUntil)) { return false; }
+            if (channelUntil < until) { until = channelUntil; }
+            if (!PositionY.TryGetConstantUntil(t, out channelUntil)) { return false; }
+            if (channelUntil < until) { until = channelUntil; }
+            if (!Rotation.TryGetConstantUntil(t, out channelUntil)) { return false; }
+            if (channelUntil < until) { until = channelUntil; }
+            if (!ScaleX.TryGetConstantUntil(t, out channelUntil)) { return false; }
+            if (channelUntil < until) { until = channelUntil; }
+            if (!ScaleY.TryGetConstantUntil(t, out channelUntil)) { return false; }
+            if (channelUntil < until) { until = channelUntil; }
+            if (!Opacity.TryGetConstantUntil(t, out channelUntil)) { return false; }
+            if (channelUntil < until) { until = channelUntil; }
+            return true;
         }
 
         /// <summary>所有通道排序。加完事件后调一次。</summary>
@@ -80,6 +186,7 @@ namespace ADOFAIEditorStudio.Preview.Timeline
             ScaleX.Sort();
             ScaleY.Sort();
             Opacity.Sort();
+            InvalidateCaches();
         }
 
         /// <summary>这一格在 `t` 时刻的姿态。</summary>

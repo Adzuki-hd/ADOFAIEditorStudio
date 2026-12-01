@@ -23,6 +23,23 @@ namespace ADOFAIEditorStudio.Preview
             new Dictionary<LevelEventType, List<PreviewEventSnapshot>>();
         private readonly PreviewFloorSnapshot[] floors;
         private readonly scrFloor[] floorBindings;
+
+        /// <summary>
+        /// 快照建立那一刻，装饰物管理器里**组件对象**的绑定。
+        ///
+        /// **为什么必须存这份：** 下面那几个 `eventCount` / `decorationCount` /
+        /// 签名检查看的都是 `LevelEvent` —— 而原生 `scnEditor.UpdateDecorationObjects()`
+        /// （`refreshDecSprites`、设置页 `affectsPath`、`EnableEvent` 那条
+        /// `ApplyEventsToFloors` 都会触发）是
+        /// `decManager.ClearDecorations()` + 每件 `CreateDecoration()`：
+        /// **所有 `scrDecoration` 组件被销毁再新建一遍，`LevelEvent` 一个没变。**
+        /// 而 `DecorationCorePreviewDomain` 把组件引用缓存在自己的 `state` 里，
+        /// 于是重建之后整层装饰物不再被驱动，停在作者创建值上 ——
+        /// 绝大多数装饰物创建时是 `opacity: 0` / `scale: 0` / `visible: false`，
+        /// 画面上就是「装饰物全部没了」，而轨道、滤镜（别的域）照常。
+        /// 只有一次重新 Analyze 才能恢复，这就是「删掉一个事件又好了」。
+        /// </summary>
+        private readonly scrDecoration[] decorationBindings;
         // 按格预算好的计时表，用不可变的谱面数据构建一次，
         // 之后从不重读实时场景：SetSpeed 运行期间 conductor.bpm 会变，
         // 实时推导时间会把后面每个事件都挪位。
@@ -46,6 +63,7 @@ namespace ADOFAIEditorStudio.Preview
             long ctxStart = System.Diagnostics.Stopwatch.GetTimestamp();
 
             floorBindings = editor.floors == null ? new scrFloor[0] : editor.floors.ToArray();
+            decorationBindings = BindDecorations();
             floors = new PreviewFloorSnapshot[floorBindings.Length];
             for (int i = 0; i < floorBindings.Length; i++)
             {
@@ -153,6 +171,18 @@ namespace ADOFAIEditorStudio.Preview
                 return false;
             }
 
+            // **装饰物组件也要对账，而且必须排在格的早退之前。**
+            //
+            // 上面那三个数量/签名检查看的全是 `LevelEvent`，它们看不出
+            // 「事件没动、组件被整批换掉」—— 而原生重建装饰物正是这种情况
+            // （见 `decorationBindings` 的说明）。这条一旦漏掉，
+            // `DecorationCore` 域会一直握着已销毁的组件引用，整层装饰物停摆。
+            if (!DecorationBindingsMatch(out int decoBindCached, out int decoBindLive))
+            {
+                LogDecorationBindingLost(decoBindCached, decoBindLive);
+                return false;
+            }
+
             // 格引用扫描是增量的，不是一次扫完。
             //
             // scrFloor 是 UnityEngine.Object，所以每个 `!=` 都会进原生代码做
@@ -208,6 +238,89 @@ namespace ADOFAIEditorStudio.Preview
 
             return true;
         }
+
+        // ---------------------------------------------------------------- 装饰物绑定
+
+        private int decorationCheckCursor;
+        private int lastDecorationBindingLogFrame = -1000;
+
+        /// <summary>
+        /// 抓一份当前装饰物组件的绑定。管理器还没起来时给空数组 ——
+        /// 那等于「这一刻没有装饰物可驱动」，和列表真是空的没有区别。
+        /// </summary>
+        private static scrDecoration[] BindDecorations()
+        {
+            scrDecorationManager manager = scrDecorationManager.instance;
+            System.Collections.Generic.List<scrDecoration> live =
+                manager == null ? null : manager.allDecorations;
+            return live == null || live.Count == 0
+                ? new scrDecoration[0]
+                : live.ToArray();
+        }
+
+        /// <summary>
+        /// 实时场景里的装饰物组件，还是不是快照建的那一批。
+        ///
+        /// 数量每帧查（一次 `List.Count`，重建一发生就立刻抓到）；
+        /// 引用按切片查，理由和格引用扫描一样：Unity 的 `!=` 会走原生
+        /// 已销毁检查，几百件一次扫完没必要让单帧付全部代价。
+        /// 这里用 `ReferenceEquals`，绕开 UnityEngine.Object 的
+        /// 「假 null」重载 —— 销毁过的对象引用照样能比。
+        /// </summary>
+        private bool DecorationBindingsMatch(out int cached, out int live)
+        {
+            scrDecorationManager manager = scrDecorationManager.instance;
+            System.Collections.Generic.List<scrDecoration> all =
+                manager == null ? null : manager.allDecorations;
+            live = all == null ? 0 : all.Count;
+            cached = decorationBindings.Length;
+            if (live != cached)
+            {
+                return false;
+            }
+            if (live == 0)
+            {
+                return true;
+            }
+
+            if (decorationCheckCursor >= live)
+            {
+                decorationCheckCursor = 0;
+            }
+            int end = Mathf.Min(decorationCheckCursor + DecorationChecksPerFrame, live);
+            for (int i = decorationCheckCursor; i < end; i++)
+            {
+                if (!ReferenceEquals(all[i], decorationBindings[i]))
+                {
+                    return false;
+                }
+            }
+            decorationCheckCursor = end >= live ? 0 : end;
+            return true;
+        }
+
+        /// <summary>
+        /// 装饰物被原生整批重建时报一行。
+        ///
+        /// **这不是噪音探针，是这套自愈唯一的取证口。**
+        /// 同类 bug 以前只能靠"删一个事件又好了"这种间接现象猜，
+        /// 第一次坏、隔多久坏、坏的是哪条路（原生 `refreshDecSprites`
+        /// 重建 / 设置页 `affectsPath` / 面板改生效状态）全都看不见。
+        /// 有这一行，下次复现时日志直接点名。
+        /// </summary>
+        private void LogDecorationBindingLost(int cached, int live)
+        {
+            if (Time.frameCount - lastDecorationBindingLogFrame < 30)
+            {
+                return;
+            }
+            lastDecorationBindingLogFrame = Time.frameCount;
+            Main.Logger.Log("[DecoBind] 装饰物组件被原生重建（缓存=" + cached
+                + " 实际=" + live + "），作废快照并重新分析 —— 否则整层装饰物会停在作者创建值上。");
+        }
+
+        // 32 件/帧：500 件的谱面约 16 帧走完一遍。
+        private const int DecorationChecksPerFrame = 32;
 
         // 同时约束了每帧开销（64 个时约 0.15ms）和一个被换掉的格最多
         // 藏多久不被发现（3516 / 64 = 55 帧，165fps 下约三分之一秒）。
@@ -729,15 +842,25 @@ namespace ADOFAIEditorStudio.Preview
             int floorIndex = ClampFloor(levelEvent.Floor);
             PreviewFloorSnapshot floor = floors[floorIndex];
             float angleOffset = levelEvent.GetValue("angleOffset", 0f);
-            // 格的行程角是 floorBpm * 3 * (nextEntryTime - entryTime)，
-            // 而不是 scrFloor.angleLength。在长按和多拍格上两者
-            // 不一致，这决定了下面那个小 angleOffset 修正
-            // 生不生效，从而挪动那一格上每个事件的起始时间。
-            double travelAngle = GetFloorTravelAngle(floor);
-            if (travelAngle > 0d && angleOffset >= travelAngle)
-            {
-                angleOffset -= 0.01f;
-            }
+            // **不要再按「格的行程角」做 0.01° 的修正。**
+            //
+            // 这里原来有一句
+            //     if (angleOffset >= travelAngle) angleOffset -= 0.01f;
+            // 折到时间上只有 ~3e-5 秒（120BPM、180°/拍），看着无害，
+            // 但它会破坏**同刻事件**的判等 —— 而「同刻几条谁最后生效」
+            // 决定交叠通道的起点（`ChannelTimeline.OriginValue` 取前一条的终值）。
+            //
+            // 原生 `ffxPlusBase.SetStartTime` 是
+            //     entryTime + degreeOffset/180 * 60/(bpm*speed)
+            // 没有这一步。实测（`[P3Comp]` 转储原生 `startTime`，China-混）：
+            //     floor 57 P3-ZZL angleOffset 360 → 19.000   （行程角 180）
+            //     floor 71 P3-ZZL angleOffset 180 → 23.000   （行程角  90）
+            // 都是精确值；我们减 0.01° 就成了 18.99997 / 22.99997，
+            // 于是和另一条同刻实例（57 格展开的第 1 个，23.000）不再相等，
+            // 排序把「71 格那条」排到前面，起点从 +3 变成 -3 ——
+            // 画面在第 73 格瞬跳 6° 再往反方向爬。
+            //
+            // 30 微秒的偏差不可能被看见，它唯一的实际作用就是这次判等。
 
             // 整条式子留在 double 里算，不要 Convert.ToSingle。
             //

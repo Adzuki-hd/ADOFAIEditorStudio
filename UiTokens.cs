@@ -160,10 +160,10 @@ namespace ADOFAIEditorStudio.Ui
         internal const float Xs = 4f;
         /// <summary>6 — 小件：输入框、小按钮、标签</summary>
         internal const float Sm = 6f;
-        /// <summary>8 — 中件：按钮、卡片、下拉</summary>
-        internal const float Md = 8f;
-        /// <summary>12 — 大件：面板、弹层、对话框</summary>
-        internal const float Lg = 12f;
+        /// <summary>10 — 中件：卡片、列表容器（macOS 规范 cards = 10）</summary>
+        internal const float Md = 10f;
+        /// <summary>14 — 大件：面板、下拉浮层、对话框（macOS 规范 panels = 14）</summary>
+        internal const float Lg = 14f;
         /// <summary>16 — 特大件：整屏容器、大弹窗</summary>
         internal const float Xl = 16f;
 
@@ -215,7 +215,16 @@ namespace ADOFAIEditorStudio.Ui
     }
 
     /// <summary>
-    /// 动效时长与缓动。UI 目前零动画，这些值是第二步加过渡时的基准。
+    /// 动效时长、缓动与按下缩放。三类消费方：
+    /// <list type="bullet">
+    /// <item>uGUI：<see cref="Ui.UiTransition"/> 的 PlayShow / PlayHide / PlaySlide，5 个调用点</item>
+    /// <item>UITK 过渡：<see cref="Ui.UiButtonSkin"/> 把 <see cref="Fast"/> 写进
+    /// <c>style.transitionDuration</c> —— **游戏没打包 ThemeStyleSheet，
+    /// 过渡只能在 C# 里内联写，.uss 方案不可用**</item>
+    /// <item>UITK 手写逐帧动画：下拉箭头旋转（0.22s OutBack）、左栏标签传送带滑动</item>
+    /// </list>
+    /// 后两者不读 <see cref="Slow"/> 和 <see cref="PressScale"/> 以外的档位 ——
+    /// 加新档位前先 grep 一遍有没有人用。
     /// </summary>
     internal static class UiMotion
     {

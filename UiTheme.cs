@@ -1,4 +1,4 @@
-using UnityEngine;
+﻿using UnityEngine;
 
 namespace ADOFAIEditorStudio.Ui
 {
@@ -21,6 +21,11 @@ namespace ADOFAIEditorStudio.Ui
         internal Color SurfaceRaised;
         /// <summary>悬停态的凸起面。比 SurfaceRaised 再亮一档。</summary>
         internal Color SurfaceRaisedHover;
+        /// <summary>
+        /// 按下态的凸起面。比常态**再暗一档** —— 按下去要往下沉，
+        /// 和主按钮「按下变深」是同一个方向。给次要按钮用。
+        /// </summary>
+        internal Color SurfaceRaisedPressed;
         internal Color SurfaceOverlay;
         internal Color SurfaceWell;
         /// <summary>比 Raised 更高一档，给凸起卡片内部的内容用（缩略图、色块）。</summary>
@@ -37,7 +42,32 @@ namespace ADOFAIEditorStudio.Ui
         /// </summary>
         internal Color SurfaceTopBand;
 
-
+        // ── 输入框 ────────────────────────────────────────────────────────
+        // 三件套：填充 / 描边 / 占位字。**只在这里定一次**，
+        // 所有 TextField 共用 —— 之前每个调用点各写一遍，结果同一个界面里
+        // 出现了三种输入框外观（有的有边、有的没边、占位字一栏深一栏浅）。
+        /// <summary>
+        /// 模块描边。1px，所有面板 / 卡片 / 浮层共用这一条。
+        ///
+        /// **比填充亮一档、比面板底亮两档** —— 深底上一条 1px 的线，
+        /// 作用是「让相邻两块面在视觉上分开」，不是装饰。
+        /// </summary>
+        internal Color ModuleBorder;
+        /// <summary>
+        /// 药丸（装饰物名字 / 标签那两颗）的填充。**纯填充、无描边**。
+        /// 比输入框再暗一点点 —— 它压在列表行上，不该比行更抢眼。
+        /// </summary>
+        internal Color PillFill;
+        /// <summary>药丸的弱化填充（标签用）。比 PillFill 再低一档。</summary>
+        internal Color PillFillSubtle;
+        /// <summary>选中行里药丸的填充。跟着行的选中色走，但更实一点。</summary>
+        internal Color PillSelectedFill;
+        /// <summary>输入框填充。比面板再亮一档，凹下去的那块面才分得出来。</summary>
+        internal Color FieldFill;
+        /// <summary>输入框描边。1px，比填充亮两档。</summary>
+        internal Color FieldBorder;
+        /// <summary>占位文字（「请输入…」那一档）。比正文暗，但不至于读不见。</summary>
+        internal Color FieldPlaceholder;
 
         // ── 文字 ──────────────────────────────────────────────────────────
         // 三级足够：正文 / 次要 / 弱化。等级再多就分不出主次了。
@@ -83,7 +113,18 @@ namespace ADOFAIEditorStudio.Ui
         internal Color SelectedHoverFill;
 
         // ── 反馈 ──────────────────────────────────────────────────────────
+        /// <summary>
+        /// 危险（删除 / 断开 / 清空）的常态色。
+        ///
+        /// 它**必须和主色区分开**。2026-11-26 之前 Dijkstra 这套里
+        /// `FeedbackDanger` 与 `ActionPrimary` 都是 `E8E8E8`，
+        /// 删除按钮和确认按钮长得一模一样 —— 那次改成了真正的红。
+        /// </summary>
         internal Color FeedbackDanger;
+        internal Color FeedbackDangerHover;
+        internal Color FeedbackDangerPressed;
+        /// <summary>压在危险色填充上的文字。</summary>
+        internal Color TextOnDanger;
         internal Color FeedbackWarning;
         internal Color FeedbackSuccess;
 
@@ -119,20 +160,28 @@ namespace ADOFAIEditorStudio.Ui
             Id = "mono",
             DisplayName = "默认",
 
-            SurfacePage = UiPrimitives.Hex("111111"),
+            SurfacePage = UiPrimitives.Hex("1c1c1e"),
             SurfacePanel = UiPrimitives.Hex("151515"),
-            SurfaceRaised = Transparent,
-            SurfaceRaisedHover = new Color(1f, 1f, 1f, 0.08f),
+            SurfaceRaised = UiPrimitives.Hex("323234"),
+            SurfaceRaisedHover = UiPrimitives.Hex("3A3A40"),
+            SurfaceRaisedPressed = new Color(1f, 1f, 1f, 0.04f),
             SurfaceOverlay = UiPrimitives.Hex("131313"),
-            SurfaceWell = Transparent,
-            SurfaceThumb = Transparent,
-            SurfaceBand = Transparent,
+            SurfaceWell = UiPrimitives.Hex("242428"),
+            SurfaceThumb = UiPrimitives.Hex("2A2A2E"),
+            SurfaceBand = UiPrimitives.Hex("2C2C2E"),
             SurfaceTopBand = UiPrimitives.Hex("151515"),
 
             // 加暖色之前那一版：正文近白、标题也近白。
-            TextPrimary = UiPrimitives.Hex("F2F2F2"),
-            TextSecondary = UiPrimitives.Hex("B8B8B8"),
-            TextMuted = UiPrimitives.Hex("8A8A8A"),
+            ModuleBorder = UiPrimitives.Hex("2D2D30"),
+            PillFill = UiPrimitives.Hex("34343A"),
+            PillFillSubtle = UiPrimitives.Hex("26262A"),
+            PillSelectedFill = UiPrimitives.Hex("3A3A42"),
+            FieldFill = UiPrimitives.Hex("29292C"),
+            FieldBorder = UiPrimitives.Hex("3A3A3C"),
+            FieldPlaceholder = UiPrimitives.Hex("676768"),
+            TextPrimary = UiPrimitives.Hex("F3F3F4"),
+            TextSecondary = UiPrimitives.Hex("A5A49B"),
+            TextMuted = UiPrimitives.Hex("605F55"),
             TextDisabled = UiPrimitives.Hex("5C5C5C"),
             TextEmphasis = UiPrimitives.Hex("FFFFFF"),
             TextOnAccent = UiPrimitives.Hex("151515"),
@@ -150,7 +199,12 @@ namespace ADOFAIEditorStudio.Ui
             SelectedFill = new Color(1f, 1f, 1f, 0.14f),
             SelectedHoverFill = new Color(1f, 1f, 1f, 0.22f),
 
-            FeedbackDanger = UiPrimitives.Hex("E8E8E8"),
+            // 黑白主题里危险色**仍然是灰的** —— 这是它「纯灰阶」的定义。
+            // 靠「更暗 + 边框」和主按钮区分，见 UiButtonSkin 的 Danger 变体。
+            FeedbackDanger = UiPrimitives.Hex("A8A8A8"),
+            FeedbackDangerHover = UiPrimitives.Hex("C4C4C4"),
+            FeedbackDangerPressed = UiPrimitives.Hex("8A8A8A"),
+            TextOnDanger = UiPrimitives.Hex("151515"),
             FeedbackWarning = UiPrimitives.Hex("C4C4C4"),
             FeedbackSuccess = UiPrimitives.Hex("FFFFFF"),
 
@@ -169,6 +223,77 @@ namespace ADOFAIEditorStudio.Ui
         };
 
         /// <summary>
+        /// 录音室 —— 暗紫底 + 橙强调（2026-11-26 从配色库里挑的第 5 套）。
+        ///
+        /// 底子取 DAW（音乐工作站）那一族的暗紫，强调色取橙 —— 橙是
+        /// ADOFAI 谱面里最常出现的色，放在 UI 上不和画面抢。
+        ///
+        /// **这一套是「表面可见」的**：`SurfaceRaised` 有实体色（不是透明），
+        /// 次要按钮因此能看出是个按钮。Mono/Ember 那两套继续保持透明底，
+        /// 那是它们原本的设计。
+        /// </summary>
+        internal static readonly UiTheme Studio = new UiTheme
+        {
+            Id = "studio",
+            DisplayName = "录音室",
+
+            SurfacePage = UiPrimitives.Hex("1c1c1e"),
+            SurfacePanel = UiPrimitives.Hex("1B1B30"),
+            SurfaceRaised = UiPrimitives.Hex("27273B"),
+            SurfaceRaisedHover = UiPrimitives.Hex("33334C"),
+            SurfaceRaisedPressed = UiPrimitives.Hex("1E1E30"),
+            SurfaceOverlay = UiPrimitives.Hex("131326"),
+            SurfaceWell = UiPrimitives.Hex("0B0B1B"),
+            SurfaceThumb = UiPrimitives.Hex("27273B"),
+            SurfaceBand = UiPrimitives.Hex("1B1B30"),
+            SurfaceTopBand = UiPrimitives.Hex("1B1B30"),
+
+            ModuleBorder = UiPrimitives.Hex("2D2D30"),
+            PillFill = UiPrimitives.Hex("34343A"),
+            PillFillSubtle = UiPrimitives.Hex("26262A"),
+            PillSelectedFill = UiPrimitives.Hex("3A3A42"),
+            FieldFill = UiPrimitives.Hex("29292C"),
+            FieldBorder = UiPrimitives.Hex("3A3A3C"),
+            FieldPlaceholder = UiPrimitives.Hex("676768"),
+            TextPrimary = UiPrimitives.Hex("F3F3F4"),
+            TextSecondary = UiPrimitives.Hex("A5A49B"),
+            TextMuted = UiPrimitives.Hex("605F55"),
+            TextDisabled = UiPrimitives.Hex("64748B"),
+            TextEmphasis = UiPrimitives.Hex("FFFFFF"),
+            TextOnAccent = UiPrimitives.Hex("0F0F23"),
+
+            BorderHairline = UiPrimitives.Hex("312E81"),
+            BorderStrong = UiPrimitives.Hex("4338CA"),
+            BorderFocus = UiPrimitives.Hex("F97316"),
+
+            ActionPrimary = UiPrimitives.Hex("F97316"),
+            ActionPrimaryHover = UiPrimitives.Hex("EA580C"),
+            ActionPrimaryPressed = UiPrimitives.Hex("C2410C"),
+
+            AccentSecondary = UiPrimitives.Hex("F97316"),
+
+            SelectedFill = UiPrimitives.Hex("2D2D4A"),
+            SelectedHoverFill = UiPrimitives.Hex("3A3A5C"),
+
+            FeedbackDanger = UiPrimitives.Hex("EF4444"),
+            FeedbackDangerHover = UiPrimitives.Hex("DC2626"),
+            FeedbackDangerPressed = UiPrimitives.Hex("B91C1C"),
+            TextOnDanger = UiPrimitives.Hex("FFFFFF"),
+            FeedbackWarning = UiPrimitives.Hex("F59E0B"),
+            FeedbackSuccess = UiPrimitives.Hex("22C55E"),
+
+            BrandGradient = new[]
+            {
+                UiPrimitives.Hex("F97316"),
+                UiPrimitives.Hex("EA580C"),
+                UiPrimitives.Hex("9A3412")
+            },
+            HeadingColor = UiPrimitives.Hex("F97316"),
+
+            Shadow = new Color(0f, 0f, 0f, 0.45f)
+        };
+
+        /// <summary>
         /// 暖色 —— 2026-11-06 那一套：橙红正文、红色标题、朱红 logo 渐变。
         /// 用户在设置里手动切过来才用；默认是 <see cref="Mono"/>。
         /// </summary>
@@ -177,19 +302,27 @@ namespace ADOFAIEditorStudio.Ui
             Id = "ember",
             DisplayName = "烈炎",
 
-            SurfacePage = UiPrimitives.Hex("111111"),
+            SurfacePage = UiPrimitives.Hex("1c1c1e"),
             SurfacePanel = UiPrimitives.Hex("151515"),
-            SurfaceRaised = Transparent,
-            SurfaceRaisedHover = new Color(1f, 1f, 1f, 0.08f),
+            SurfaceRaised = UiPrimitives.Hex("323234"),
+            SurfaceRaisedHover = UiPrimitives.Hex("3A3A40"),
+            SurfaceRaisedPressed = new Color(1f, 1f, 1f, 0.04f),
             SurfaceOverlay = UiPrimitives.Hex("131313"),
-            SurfaceWell = Transparent,
-            SurfaceThumb = Transparent,
-            SurfaceBand = Transparent,
+            SurfaceWell = UiPrimitives.Hex("242428"),
+            SurfaceThumb = UiPrimitives.Hex("2A2A2E"),
+            SurfaceBand = UiPrimitives.Hex("2C2C2E"),
             SurfaceTopBand = UiPrimitives.Hex("151515"),
 
-            TextPrimary = UiPrimitives.Hex("F48862"),
-            TextSecondary = UiPrimitives.Hex("B8B8B8"),
-            TextMuted = UiPrimitives.Hex("8A8A8A"),
+            ModuleBorder = UiPrimitives.Hex("2D2D30"),
+            PillFill = UiPrimitives.Hex("34343A"),
+            PillFillSubtle = UiPrimitives.Hex("26262A"),
+            PillSelectedFill = UiPrimitives.Hex("3A3A42"),
+            FieldFill = UiPrimitives.Hex("29292C"),
+            FieldBorder = UiPrimitives.Hex("3A3A3C"),
+            FieldPlaceholder = UiPrimitives.Hex("676768"),
+            TextPrimary = UiPrimitives.Hex("F3F3F4"),
+            TextSecondary = UiPrimitives.Hex("A5A49B"),
+            TextMuted = UiPrimitives.Hex("605F55"),
             TextDisabled = UiPrimitives.Hex("5C5C5C"),
             TextEmphasis = UiPrimitives.Hex("FFFFFF"),
             TextOnAccent = UiPrimitives.Hex("151515"),
@@ -207,7 +340,11 @@ namespace ADOFAIEditorStudio.Ui
             SelectedFill = new Color(1f, 1f, 1f, 0.14f),
             SelectedHoverFill = new Color(1f, 1f, 1f, 0.22f),
 
-            FeedbackDanger = UiPrimitives.Hex("E8E8E8"),
+            // 危险色保留一点暖红 —— 这一套本来就是暖色主题，红不算破格。
+            FeedbackDanger = UiPrimitives.Hex("D9534F"),
+            FeedbackDangerHover = UiPrimitives.Hex("E86B67"),
+            FeedbackDangerPressed = UiPrimitives.Hex("B03A36"),
+            TextOnDanger = UiPrimitives.Hex("FFFFFF"),
             FeedbackWarning = UiPrimitives.Hex("C4C4C4"),
             FeedbackSuccess = UiPrimitives.Hex("FFFFFF"),
 
@@ -233,15 +370,28 @@ namespace ADOFAIEditorStudio.Ui
             {
                 return Ember;
             }
+            if (string.Equals(id, Studio.Id, System.StringComparison.OrdinalIgnoreCase))
+            {
+                return Studio;
+            }
             return null;
         }
 
+        /// <summary>
+        /// 全部可选主题，顺序即设置里下拉的显示顺序。
+        ///
+        /// 加一套新主题 = 在 <see cref="All"/> 里加一项，两处下拉
+        /// （uGUI 设置页与 UITK 设置窗）都从这份表取 —— 不各自写一份数组，
+        /// 否则加第三套时必有一处漏掉。
+        /// </summary>
+        internal static readonly UiTheme[] All = { Mono, Studio, Ember };
+
         private static UiTheme current;
 
-        /// <summary>当前主题。**默认黑白**（用户 2026-11-06 定的）。</summary>
+        /// <summary>当前主题。**默认录音室**（用户 2026-11-26 挑的第 5 套）。</summary>
         internal static UiTheme Current
         {
-            get { return current ?? (current = Mono); }
+            get { return current ?? (current = Studio); }
         }
 
         /// <summary>

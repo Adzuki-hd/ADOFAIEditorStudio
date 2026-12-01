@@ -36,12 +36,10 @@ namespace ADOFAIEditorStudio.Preview.Domains
             internal Type FilterType;
             internal FieldInfo[] Fields;
             /// <summary>
-            /// 背景平面的滤镜要同时挂到两台背景相机上。
+            /// 这条滤镜挂在哪几台相机上。
             ///
-            /// 原版只挂 `BGcam`（移动背景那台），但编辑器场景里静态背景
-            /// 由 `Bgcamstatic` 画 —— 只挂一台的话，画面上看到的背景
-            /// 不会被染色（本谱 2019 的 YUV 就是“原版蓝、预览紫”）。
-            /// 两台各画各的层，不会重复染色。
+            /// **背景平面只有一台**（`BGcam`），和原版逐字相同 —— 见
+            /// `EnsureTrack` 里那段说明，不要再往这里塞 `Bgcamstatic`。
             /// </summary>
             internal readonly List<MonoBehaviour> Components = new List<MonoBehaviour>();
             internal readonly List<bool> ComponentAdded = new List<bool>();
@@ -144,7 +142,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
                 AdvancedEvent latest = FindLatestEvent(track.Events, frame.Time);
                 bool enabled = latest != null && latest.Enabled;
-                if (enabled && IsSuppressedByAnotherTrack(track, frame.Time, (float)latest.Start))
+                if (enabled && IsSuppressedByAnotherTrack(track, frame.Time, latest.Start))
                 {
                     enabled = false;
                 }
@@ -298,22 +296,33 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
             else
             {
-                // **背景滤镜只能挂背景相机。**
+                // **背景滤镜只挂 BGcam，和原版逐字相同。**
                 //
-                // 试过挂主相机（camobj）：整谱画面会被重复/错误染色 ——
-                // 编辑器里主相机也参与合成，背景滤镜上去就是全屏乱套。
-                // 原版同样只挂 BGcam；Bgcamstatic 是补静态背景那层。
+                // 原版 ffxSetFilterAdvancedPlus:85-89：
+                //     case FilterPlane.Foreground: value = scrCamera.instance.camobj; break;
+                //     case FilterPlane.Background: value = scrCamera.instance.BGcam;  break;
+                // Background 平面只有一台，没有 `Bgcamstatic`。
+                //
+                // **以前这里多挂了一台 Bgcamstatic**，注释理由是「编辑器里
+                // 看到的那层静态背景是它画的，只挂一台会看不到染色」。那个
+                // 补偿对 YUV 那类「整体染色」的滤镜是对的，但它把「编辑器里
+                // 能看见」和「和原版一致」当成了同一件事：
+                //
+                // 对 Atmosphere_Rain 这种**依赖相机画面内容**的滤镜，多挂一台
+                // 反而制造了原版没有的效果 —— 雨叠在**有内容**的静态背景层上
+                // 就明显可见，而原版只挂在 BGcam（画移动背景层，本谱 bgImage
+                // 为空、showDefaultBGTile 关闭，那层几乎是空的），Blit 一块空
+                // 画面出来，观感极淡。用户报的「1436 格氛围雨原版看不见、
+                // AES 看得见」就是这个。
+                //
+                // 画面保真优先：先回到原版的一台，两边至少一致。
+                // YUV 那类之后会退化（原版同样看不见），那是另一件事，
+                // 不能靠「多挂一台」来绕 —— 正确做法是先测出编辑器里背景
+                // 最终由哪台相机合成，再决定挂谁。
                 scrCamera scr = scrCamera.instance;
-                if (scr != null)
+                if (scr != null && scr.BGcam != null)
                 {
-                    if (scr.BGcam != null)
-                    {
-                        cameras.Add(scr.BGcam);
-                    }
-                    if (scr.Bgcamstatic != null && scr.Bgcamstatic != scr.BGcam)
-                    {
-                        cameras.Add(scr.Bgcamstatic);
-                    }
+                    cameras.Add(scr.BGcam);
                 }
             }
 
@@ -349,6 +358,35 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 {
                     continue;
                 }
+
+                // **补调一次 `Start()`。**
+                //
+                // CameraFilterPack 这一族滤镜的着色器只在 `Start()` 里赋值：
+                //
+                //     public Shader SCShader;                      // 字段默认 null
+                //     private void Start() {
+                //         SCShader = Shader.Find("CameraFilterPack/…");
+                //     }
+                //     private void OnRenderImage(src, dst) {
+                //         if (SCShader != null) { …滤镜… }
+                //         else                  { Graphics.Blit(src, dst); }  // 原样放过
+                //     }
+                //
+                // 而 Unity **只在组件第一次启用时才调 `Start()`**。
+                // 我们是 `AddComponent` 出来之后立刻 `enabled = false`，
+                // 于是 `Start()` 一次都不会跑，`SCShader` 恒为 null ——
+                // 字段值全写对了、组件也 enabled，画面就是一点效果没有。
+                //
+                // 实测（One Way Street，179 格 TV_WideScreenHorizontal）：
+                //     t=0.00 ~ t=59.62  enabled=False  SCShader=null
+                //     t=65.59           enabled=True   SCShader=CameraFilterPack/…
+                // 前一段 `Size` 已经是 0.52（值对），画面完全没有宽比效果。
+                //
+                // 不能改成「先 enabled=true 再等一帧」——那会让滤镜提前生效一帧。
+                // 反射直接调 `Start()` 是幂等的（只是 `Shader.Find` 赋值），
+                // 而且不必猜「类名 → shader 名」的规律（`CameraFilterPack_3D_Anomaly`
+                // / `Lut_2_Lut` 这些并不符合 `CameraFilterPack/` + 去前缀）。
+                EnsureFilterInitialized(component, filterType);
 
                 track.Components.Add(behaviour);
                 track.ComponentAdded.Add(added);
@@ -401,10 +439,44 @@ namespace ADOFAIEditorStudio.Preview.Domains
             return track;
         }
 
-        private void ApplyField(FilterTrack track, FieldInfo field, float time)
+        /// <summary>
+        /// 一个字段在 `time` 时刻该是什么值。
+        ///
+        /// **淡入起点必须照抄原版的 `flag` 规则，不能拿「上一条事件的值」代替。**
+        ///
+        /// 原版 `ffxSetFilterAdvancedPlus.StartEffect`（:160、:177、:200、:216）：
+        ///
+        ///     bool flag  = initializedFilters[targetObject].Contains(filterName);
+        ///     bool flag2 = monoBehaviour.enabled;
+        ///     ...
+        ///     num3      = (flag ? num2 : 0f);                 // 目标值
+        ///     currValue = ((flag &amp; flag2) ? num2 : 0f);         // 淡入起点
+        ///
+        /// `flag` 是「这条滤镜在这台相机上**之前触发过任何事件**」
+        /// （`initializedFilters[...].Add(filterName)` 在每条事件的末尾都会执行，
+        /// 不管 `enableFilter` 是真是假）。`flag2` 是「当前事件开始那一刻
+        /// 组件是否启用」，而每条事件结束都会写 `enabled = enableFilter`，
+        /// 所以那一刻的状态就是**上一条事件**的启用标志。
+        ///
+        /// 两条合起来的意思是：
+        ///
+        ///   · 从来没触发过（flag=false）→ 所有字段从 0 淡入；
+        ///   · 触发过但组件当时关着（flag &amp;&amp; !flag2）→ 也是从 0 淡入；
+        ///   · 触发过且组件当时开着 → 接着组件上的当前值。
+        ///
+        /// 本谱 1436 格的 `Atmosphere_Rain_Pro` 是第一次启用（flag=false），
+        /// 原版 16 拍从 0 淡到目标值 —— 而预览原来用的是组件的默认字段值
+        /// （Fade=1、Intensity=0.5、Size=1.5…），一开始就比原版亮得多。
+        /// 取证见 `AES预览偏差取证-2026-11-22.md` 的 Bug 2。
+        /// </summary>
+        private void ApplyField(FilterTrack track, FieldInfo field, double time)
         {
-            AdvancedEvent currentEvent = null;
-            AdvancedEvent previousEvent = null;
+            // 原版是**每个启用事件都会遍历所有字段**，不管那条事件的
+            // filterProperties 里写没写它 —— 没写的字段用「当前值或 0」
+            // 驱动（见下面 num2 那段）。所以这里要找的是
+            // 「最后一条**启用**且已经开始的事件」，不是「最后一条写过
+            // 这个字段的事件」。
+            int enabledIndex = -1;
             for (int i = 0; i < track.Events.Count; i++)
             {
                 AdvancedEvent candidate = track.Events[i];
@@ -412,49 +484,162 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 {
                     break;
                 }
+                if (candidate.Enabled)
+                {
+                    enabledIndex = i;
+                }
+            }
 
-                object ignored;
-                if (!candidate.Properties.TryGetValue(field.Name, out ignored))
+            if (enabledIndex < 0)
+            {
+                // 还没有任何启用的触发：字段保持加载时的值。
+                // 禁用事件在原生里完全不碰字段（`if (!enableFilter) { ...kill tween... }`）。
+                object untouched;
+                if (track.OriginalValues.TryGetValue(field.Name, out untouched))
+                {
+                    SetField(track, field, untouched);
+                }
+                return;
+            }
+
+            AdvancedEvent currentEvent = track.Events[enabledIndex];
+
+            // `flag`：这次触发之前，这条滤镜在这台相机上有没有被触发过。
+            // 事件已按 Start 排好，所以就是「不是第一条事件」。
+            bool initialized = enabledIndex > 0;
+
+            // `flag2`：当前事件开始那一刻组件是否启用 —— 就是**上一条事件**
+            // 的启用标志（每条事件末尾都写 `enabled = enableFilter`）。
+            bool wasEnabled = enabledIndex > 0
+                ? track.Events[enabledIndex - 1].Enabled
+                : track.OriginalEnabled;
+
+            // `num2`：那一刻组件上这个字段的值。
+            //
+            // 在纯函数里它等于「上一次启用留下的终值」：上一次启用如果写了
+            // 这个字段，就是那个值；没写就是 `flag ? num2 : 0` 一路回推，
+            // 最终落到「第一次启用把它归零」或「从没启用过 → 加载时的值」。
+            object settled = SettledValue(track, field, enabledIndex);
+
+            // 目标值：事件写了就用它的值；没写时 `flag ? num2 : 0`。
+            object toValue = null;
+            object rawValue;
+            if (currentEvent.Properties.TryGetValue(field.Name, out rawValue))
+            {
+                if (!TryConvertProperty(rawValue, field.FieldType, field.Name, out toValue))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                toValue = initialized ? settled : DefaultValueFor(field.FieldType);
+            }
+
+            // 淡入起点：`(flag &amp;&amp; flag2) ? num2 : 0`。
+            object fromValue = (initialized && wasEnabled)
+                ? settled
+                : DefaultValueFor(field.FieldType);
+
+            // 时间全程用 `double` 算比例，只在最后收成 `float`。
+            // 途中 `(float)currentEvent.Start` 会把起点截小一截，
+            // 于是「刚开始那一帧」的进度不是 0 而是极小的正数 ——
+            // Flash 那类没有终点短路的缓动会把它放大成可见的错位。
+            float ratio = currentEvent.Duration <= 0f
+                ? 1f
+                : (float)Mathf.Clamp01((float)((time - currentEvent.Start) / currentEvent.Duration));
+            float eased = PreviewEase.EasedValue(0f, 1f, ratio, currentEvent.Ease);
+            SetField(track, field, Interpolate(fromValue, toValue, field.FieldType, eased));
+        }
+
+        /// <summary>
+        /// 第 `enabledIndex` 条启用事件开始时，这个字段在组件上的值。
+        ///
+        /// 三种情况，和 `ffxSetFilterAdvancedPlus` 逐条对应：
+        ///   · 之前没有任何启用事件 → 加载时的值（`OriginalValues`）；
+        ///   · 之前有启用事件且写过这个字段 → 那个事件的终值；
+        ///   · 之前有启用事件但没写过 → **0**（第一次启用时
+        ///     `num3 = flag ? num2 : 0f` 把它归零了，之后一直沿用它）。
+        /// </summary>
+        private static object SettledValue(FilterTrack track, FieldInfo field, int enabledIndex)
+        {
+            int previousEnabled = -1;
+            for (int i = enabledIndex - 1; i >= 0; i--)
+            {
+                if (track.Events[i].Enabled)
+                {
+                    previousEnabled = i;
+                    break;
+                }
+            }
+
+            if (previousEnabled < 0)
+            {
+                object original;
+                return track.OriginalValues.TryGetValue(field.Name, out original)
+                    ? original
+                    : DefaultValueFor(field.FieldType);
+            }
+
+            for (int i = previousEnabled; i >= 0; i--)
+            {
+                AdvancedEvent candidate = track.Events[i];
+                if (!candidate.Enabled)
                 {
                     continue;
                 }
 
-                previousEvent = currentEvent;
-                currentEvent = candidate;
-            }
-
-            object original;
-            if (currentEvent == null || !track.OriginalValues.TryGetValue(field.Name, out original))
-            {
-                return;
-            }
-
-            object fromValue = original;
-            if (previousEvent != null)
-            {
                 object previousRaw;
-                if (previousEvent.Properties.TryGetValue(field.Name, out previousRaw))
+                if (!candidate.Properties.TryGetValue(field.Name, out previousRaw))
                 {
-                    object convertedPrevious;
-                    if (TryConvertProperty(previousRaw, field.FieldType, field.Name, out convertedPrevious))
-                    {
-                        fromValue = convertedPrevious;
-                    }
+                    continue;
+                }
+
+                object converted;
+                if (TryConvertProperty(previousRaw, field.FieldType, field.Name, out converted))
+                {
+                    return converted;
                 }
             }
 
-            object toValue;
-            object rawValue = currentEvent.Properties[field.Name];
-            if (!TryConvertProperty(rawValue, field.FieldType, field.Name, out toValue))
+            return DefaultValueFor(field.FieldType);
+        }
+
+        /// <summary>
+        /// 原版在 `flag == false` 时用的「零值」。
+        ///
+        /// 逐字段类型各一个：float/int 是 0，`Color` 是 `Color.white`，
+        /// `Vector2` 是 `Vector2.zero` —— 和 `ffxSetFilterAdvancedPlus`
+        /// 里那三个分支的 `: 0f` / `: Color.white` / `: Vector2.zero` 一致。
+        /// </summary>
+        private static object DefaultValueFor(Type type)
+        {
+            if (type == typeof(float))
+            {
+                return 0f;
+            }
+            if (type == typeof(int))
+            {
+                return 0;
+            }
+            if (type == typeof(Color))
+            {
+                return Color.white;
+            }
+            if (type == typeof(Vector2))
+            {
+                return Vector2.zero;
+            }
+            return null;
+        }
+
+        private void SetField(FilterTrack track, FieldInfo field, object value)
+        {
+            if (value == null)
             {
                 return;
             }
 
-            float ratio = currentEvent.Duration <= 0f
-                ? 1f
-                : Mathf.Clamp01((time - (float)currentEvent.Start) / currentEvent.Duration);
-            float eased = PreviewEase.EasedValue(0f, 1f, ratio, currentEvent.Ease);
-            object value = Interpolate(fromValue, toValue, field.FieldType, eased);
             try
             {
                 for (int c = 0; c < track.Components.Count; c++)
@@ -472,7 +657,79 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
         }
 
-        private bool IsSuppressedByAnotherTrack(FilterTrack target, float time, float ownStart)
+        /// <summary>
+        /// 补调一次组件的 `Start()`，让它在被 `enabled = false` 冻住之前
+        /// 先把着色器拿到手。
+        ///
+        /// 背景：CameraFilterPack 这一族的 `SCShader` 只在 `Start()` 里
+        /// `Shader.Find(...)` 赋值，而 Unity 只在组件**第一次启用**时
+        /// 调一次 `Start()`。我们 `AddComponent` 之后马上把 enabled 关掉，
+        /// `Start()` 就永远不跑，`SCShader` 恒 null —— `OnRenderImage`
+        /// 每帧走 else 分支原样放过，滤镜「存在但毫无效果」。
+        ///
+        /// 为什么用反射调 `Start()` 而不是自己算 shader 名：
+        /// `CameraFilterPack_3D_Anomaly` / `CameraFilterPack_Lut_2_Lut`
+        /// 这些的名字和 `Shader.Find` 里的字符串并不构成统一规律
+        /// （有的根本没有 `Shader.Find`），自己映射会在别的谱面上错。
+        ///
+        /// `Start()` 是幂等的（只做一次 `Shader.Find` 赋值），
+        /// 对已经有着色器的组件再调一次没有副作用。
+        ///
+        /// 找不到 `Start` 方法时静默跳过：有些滤镜用别的初始化方式，
+        /// 那些本来就正常。
+        /// </summary>
+        private static void EnsureFilterInitialized(Component component, Type filterType)
+        {
+            if (component == null || filterType == null)
+            {
+                return;
+            }
+
+            try
+            {
+                MethodInfo start = filterType.GetMethod("Start",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                    null, Type.EmptyTypes, null);
+                if (start == null || start.GetParameters().Length != 0)
+                {
+                    return;
+                }
+
+                // 基类 `MonoBehaviour.Start` 不存在，所以不需要判 DeclaringType ——
+                // 拿到了就是滤镜自己的（或它自己继承链上写的）那个。
+                start.Invoke(component, null);
+            }
+            catch (Exception exception)
+            {
+                // 单个滤镜初始化失败不该让整个域失效。
+                Main.Logger.Log("[StaticPreview/FilterAdvanced] Start() invoke failed for "
+                    + filterType.Name + ": " + exception.Message);
+            }
+        }
+
+        /// <summary>
+        /// 这条滤镜是不是被另一条 `disableOthers` 事件压住了。
+        ///
+        /// **时间参数必须是 `double`，不能图省事收成 `float`。**
+        ///
+        /// 事件的 `Start` 是 `double`（由格入场时间递推算出来的），而同格的
+        /// 多条事件共享同一个 `Start`。一旦在调用处 `(float)latest.Start`，
+        /// 同一个时刻会被分别截成两个不同的值：
+        ///
+        ///     52.8 as double = 52.799999999999997
+        ///     52.8 as float  = 52.79999923706055   ← 更小
+        ///
+        /// 于是 `candidate.Start > ownStart` 把「同一时刻」判成了「之后」，
+        /// 同格那条 `disableOthers` 事件就把本条压掉了。
+        ///
+        /// 实测（One Way Street 179 格）：`TV_WideScreenHorizontal`
+        /// （start 52.800, enabled=true）被同格的
+        /// `AAA_SuperComputer`（start 52.800, disableOthers=true, enabled=false）
+        /// 压制，画面完全没有宽比效果 —— 而原版两条同刻、后者不该压前者。
+        ///
+        /// 全用 `double` 时两条严格相等，`>` 不成立，误压消失。
+        /// </summary>
+        private bool IsSuppressedByAnotherTrack(FilterTrack target, double time, double ownStart)
         {
             foreach (FilterTrack other in tracks.Values)
             {
@@ -509,7 +766,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
         }
 
-        private static AdvancedEvent FindLatestEvent(List<AdvancedEvent> source, float time)
+        private static AdvancedEvent FindLatestEvent(List<AdvancedEvent> source, double time)
         {
             AdvancedEvent latest = null;
             for (int i = 0; i < source.Count; i++)

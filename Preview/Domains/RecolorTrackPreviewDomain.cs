@@ -91,38 +91,46 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// 每格**在被我们接管之前**的 baked 颜色状态，回退到"这一格还没有任何
         /// recolor 事件"时用来还原。
         ///
-        /// 不还原的话：播放走过 575 格的 RecolorTrack 之后往回拖，求值器对
-        /// "当前时刻之前没有事件"的格直接跳过 —— 而我们上一帧已经把
-        /// `specialColor*` / `glowMultiplier` 改成事件那一套了，`scrFloor.Update`
-        /// 会继续按那套算，格就永远停在事件的颜色上（实测症状就是
-        /// "经过 575 格再退回 575 之前，轨道颜色不还原"）。
+        /// **这些值现在全部由谱面数据算出来，不再读组件的当前值。**
+        ///
+        /// 读组件（`floor.specialColorType` / `floorRenderer.color` 之类）有个
+        /// 致命问题：时机。`Analyze` 会在**上一轮求值还没还原**的时候跑
+        /// （`PreviewEvaluationEngine` 的重建链是 `End() → RefreshDomains()
+        /// → new Context → Analyze`，而 `RebakeFloors` 只在交接原生 / 退出
+        /// 预览时才跑，重建时不跑）。抓到的就是脏值。
+        ///
+        /// 实测症状（Chroma 1900~1924）：第一次播放颜色正常，拖回去再播
+        /// 变成谱面默认色 —— 因为 `RestoreBakedState` 用的是
+        /// `floorBaseColor`（settings 里的 `trackColor`），而这个谱在
+        /// 1900/1924/1925/1926 有一串 `ColorTrack` 把轨道从 `Neon/glow:0`
+        /// 改成 `Gems/glow:10`、再改成 `Gems/红/glow:100`……那些格的真实
+        /// 底色根本不是 `debb7b`。
+        ///
+        /// 原版加载时按格号顺序遍历事件，`ColorTrack` 就地改一组累积变量
+        /// （`scnGame.cs:388-462` 的 `temp*`），每格 `SetColor` 用的是「该格
+        /// 之前最后一条 `ColorTrack` 留下的值」（`:645-650`）。所以这里照
+        /// 同一个模型逐格算一遍，结果就是纯谱面数据的函数，与 Analyze 的
+        /// 时机无关。
         /// </summary>
         private TrackColorType[] bakedSpecialType = new TrackColorType[0];
         private Color[] bakedSpecialColor1 = new Color[0];
         private Color[] bakedSpecialColor2 = new Color[0];
         private float[] bakedSpecialAnimDuration = new float[0];
         private float[] bakedSpecialTimeOffset = new float[0];
-        /// <summary>格子在加载时被赋予的轨道样式（`initialTrackStyle`）。</summary>
+        /// <summary>格子在加载时被赋予的轨道样式（同样从 `ColorTrack` 算）。</summary>
         private TrackStyle[] bakedStyle = new TrackStyle[0];
         /// <summary>
-        /// 接管前格子渲染器上的颜色（`floorRenderer.color` 的快照）。
+        /// 【已删除】`bakedRendererColor` / `bakedRendererGlow`。
         ///
-        /// **只给 EndSession 一处用**，和 <see cref="floorBaseColor"/> 不是一回事：
-        /// floorBaseColor 是谱面设置里的基础轨道色（我们做 Lerp 的起点），
-        /// 这一份是"游戏当时真正画在屏幕上的那个色"。
+        /// 它们原来是「接管前 `floorRenderer.color` 的快照」，只在
+        /// `EndSession` 里用。现在这两个用途并进了 `floorBaseColor` /
+        /// `floorBaseGlow`：那两个值改成**由谱面数据算**（见
+        /// `CaptureFloorBaselines`），和这里本来想要的「游戏真正画在屏幕上的
+        /// 颜色」是同一个数，而且不受 Analyze 时机影响。
         ///
-        /// 为什么结束时要它：我们把类型改成了 Single，游戏的 Update 就不再
-        /// 碰这一格的颜色了。对 baked 类型本来就是 Single/Stripes 的格，
-        /// 还原类型之后**没有任何东西会去重写颜色** —— 就这样放着的话，
-        /// 轨道会停在我们最后一帧写的预览色上（比如编辑器里看起来还是特效色，
-        /// 实际谱面底色是别的）。所以那种格要连颜色一起退回快照。
-        /// 反过来 baked 类型是会动的（Glow/Blink/…），Update 下一帧自己就会
-        /// 重算，不能碰，碰了反而闪一下。
+        /// 留这一段注释是为了说明它们**为什么不需要了**，不是遗留。
         /// </summary>
-        private Color[] bakedRendererColor = new Color[0];
-        /// <summary>接管前格子的辉度（`glowMultiplier` 的快照），和
-        /// <see cref="bakedRendererColor"/> 同一处用处、同一个时刻抓。</summary>
-        private float[] bakedRendererGlow = new float[0];
+
         /// <summary>这一格被我们写过没有。没写过就别碰它 —— 游戏自己管得好好的。</summary>
         private bool[] touched = new bool[0];
 
@@ -358,50 +366,190 @@ namespace ADOFAIEditorStudio.Preview.Domains
             bakedSpecialAnimDuration = new float[count];
             bakedSpecialTimeOffset = new float[count];
             bakedStyle = new TrackStyle[count];
-            bakedRendererColor = new Color[count];
-            bakedRendererGlow = new float[count];
             touched = new bool[count];
             typeClaimed = new bool[count];
             // 位置缓存与格对象表一起在这里建：两者都按格号对齐，
             // 而这里是唯一一次遍历全部格的地方。
             cachedFloorPosition = new Vector2[count];
             boundFloors = new scrFloor[count];
+
             for (int i = 0; i < count; i++)
             {
                 scrFloor floor = context.GetFloorBinding(i);
                 boundFloors[i] = floor;
-                // 基线取谱面设置，而不是 floorRenderer.color 的快照。
-                //
-                // 快照取决于 Analyze 跑的那一刻游戏有没有把轨道色烤进格子里，
-                // 没烤到就抓到白色/默认值，之后 Lerp(base, target, eased) 在
-                // eased < 1 的区间就会整体偏亮——而且随刷新时机时好时坏。
-                // 谱面设置是确定的，不受时机影响。
-                floorBaseColor[i] = defaultTrackColor;
-                floorBaseGlow[i] = defaultGlowIntensity / 100f;
-
-                // **这四个字段是求值器自己会改写的**，所以要留一份原件。
-                // 拿不到格对象时留默认值 —— 那种格本来也不会被求值（见 Evaluate
-                // 里的 null 判断），还原分支同样碰不到它。
-                if (floor == null)
-                {
-                    continue;
-                }
-                bakedSpecialType[i] = floor.specialColorType;
-                bakedSpecialColor1[i] = floor.specialColor1;
-                bakedSpecialColor2[i] = floor.specialColor2;
-                bakedSpecialAnimDuration[i] = floor.specialAnimDuration;
-                bakedSpecialTimeOffset[i] = floor.specialTimeOffset;
-                bakedStyle[i] = floor.initialTrackStyle;
-                // 渲染器可能是空的（还没 Awake 完的格），GetColor 在那种情况下
-                // 会打一条错误日志再返回品红 —— 先判空。
-                if (floor.floorRenderer != null)
-                {
-                    bakedRendererColor[i] = floor.floorRenderer.color;
-                }
-                bakedRendererGlow[i] = floor.glowMultiplier;
-                Vector3 position = floor.transform.position;
+                Vector3 position = floor == null ? Vector3.zero : floor.transform.position;
                 cachedFloorPosition[i] = new Vector2(position.x, position.y);
             }
+
+            // 所有颜色基线都由谱面数据算，一格都不读组件当前值。
+            BuildColourBaselinesFromEvents(context, count);
+        }
+
+        /// <summary>
+        /// 按原版 `scnGame.ApplyEventsToFloors` 的模型，逐格推出「这一格在加载时
+        /// 被赋予的颜色状态」。
+        ///
+        /// 原版的规则（`scnGame.cs:388-462` 的 `ColorTrack` 分支 + `:645-650`
+        /// 的 `SetColor` + `:683` 的 `MoveColorTrackTempValues`）：
+        ///
+        ///   · `temp*` 是一组**跨格累积**的变量，初值是谱面 settings；
+        ///   · 每格遍历它自己的事件表，`ColorTrack` 就地改 `temp*`；
+        ///   · 该格 `justThisTile` 为假（改了全局色）时，把 `temp*` 提交给
+        ///     那组「全局色」变量 `color1/color2/colorType/.../glowMult`；
+        ///   · 然后 `MoveColorTrackTempValues()` 把全局值抄回 `temp*`
+        ///     （`justThisTile` 的格不会改全局值，所以下一格 `temp*` 回到全局值）；
+        ///   · 该格最终 `SetColor(tempColorType 的规则选出的色)`。
+        ///
+        /// 注意 `tempStartOfColorChange` 在 `ColorTrack` 改了 `trackColorType`
+        /// 时被设成 `floor4.seqID`（`:411-414`），`Stripes` 的奇偶就从它算起。
+        ///
+        /// **这个函数只读谱面事件，不碰场景。** 所以不论 Analyze 在什么时机跑，
+        /// 结果都一样 —— 这正是它取代「快照组件当前值」的理由。
+        /// </summary>
+        private void BuildColourBaselinesFromEvents(PreviewTimelineContext context, int count)
+        {
+            // 全局色状态，初值 = 谱面 settings。
+            Color globalColor1 = defaultTrackColor;
+            Color globalColor2 = defaultSecondaryColor;
+            TrackColorType globalType = defaultColorType;
+            float globalAnimDuration = defaultAnimationDuration;
+            TrackColorPulse globalPulse = defaultPulse;
+            float globalPulseLength = Mathf.Max(1f, defaultPulseLength);
+            int globalStartOfChange = 0;
+            TrackStyle globalStyle = defaultStyle;
+            float globalGlow = defaultGlowIntensity / 100f;
+
+            // 每格按 (格号, 数组顺序) 遍历自己的事件。事件流已经在
+            // `AddEventsToIndex` 里按原始顺序编好了 `Sequence`，用它当第二键。
+            List<PreviewEventSnapshot> colourEvents = CollectColorTrackEvents(context);
+            int cursor = 0;
+
+            for (int floorIndex = 0; floorIndex < count; floorIndex++)
+            {
+                // 这一格的 temp 从全局值起。
+                Color tempColor1 = globalColor1;
+                Color tempColor2 = globalColor2;
+                TrackColorType tempType = globalType;
+                float tempAnimDuration = globalAnimDuration;
+                TrackColorPulse tempPulse = globalPulse;
+                float tempPulseLength = globalPulseLength;
+                int tempStartOfChange = globalStartOfChange;
+                TrackStyle tempStyle = globalStyle;
+                float tempGlow = globalGlow;
+
+                while (cursor < colourEvents.Count
+                    && colourEvents[cursor].Floor == floorIndex)
+                {
+                    PreviewEventSnapshot ev = colourEvents[cursor];
+                    cursor++;
+
+                    if (context.IsPropertyEnabled(ev, "trackColor"))
+                    {
+                        tempColor1 = context.GetValue(ev, "trackColor", tempColor1);
+                    }
+                    if (context.IsPropertyEnabled(ev, "secondaryTrackColor"))
+                    {
+                        tempColor2 = context.GetValue(ev, "secondaryTrackColor", tempColor2);
+                    }
+                    if (context.IsPropertyEnabled(ev, "trackColorAnimDuration"))
+                    {
+                        tempAnimDuration = context.GetValue(ev, "trackColorAnimDuration", tempAnimDuration);
+                    }
+                    if (context.IsPropertyEnabled(ev, "trackColorType"))
+                    {
+                        tempType = context.GetValue(ev, "trackColorType", tempType);
+                        // `num16` 为真时原生把 startOfColorChange 设成本格。
+                        tempStartOfChange = floorIndex;
+                    }
+                    if (context.IsPropertyEnabled(ev, "trackColorPulse"))
+                    {
+                        tempPulse = context.GetValue(ev, "trackColorPulse", tempPulse);
+                    }
+                    if (context.IsPropertyEnabled(ev, "trackPulseLength"))
+                    {
+                        tempPulseLength = Mathf.Max(1f,
+                            context.GetValue(ev, "trackPulseLength", (int)tempPulseLength));
+                    }
+                    if (context.IsPropertyEnabled(ev, "trackStyle"))
+                    {
+                        tempStyle = context.GetValue(ev, "trackStyle", tempStyle);
+                    }
+                    if (context.IsPropertyEnabled(ev, "trackGlowIntensity"))
+                    {
+                        tempGlow = context.GetValue(ev, "trackGlowIntensity", tempGlow * 100f) / 100f;
+                    }
+
+                    // `justThisTile` 为真只影响这一格，不回写全局。
+                    if (!context.GetValue(ev, "justThisTile", false))
+                    {
+                        globalColor1 = tempColor1;
+                        globalColor2 = tempColor2;
+                        globalType = tempType;
+                        globalAnimDuration = tempAnimDuration;
+                        globalPulse = tempPulse;
+                        globalPulseLength = tempPulseLength;
+                        globalStartOfChange = tempStartOfChange;
+                        globalStyle = tempStyle;
+                        globalGlow = tempGlow;
+                    }
+                }
+
+                // 该格最终写下的值：`ColorTrack` 分支里被提交的是全局值
+                // （`justThisTile` 的格改的只是 temp，但 `SetColor` 用的仍是 temp）。
+                bakedSpecialType[floorIndex] = tempType;
+                bakedSpecialColor1[floorIndex] = tempColor1;
+                bakedSpecialColor2[floorIndex] = tempColor2;
+                bakedSpecialAnimDuration[floorIndex] = Mathf.Max(0.0001f, tempAnimDuration);
+                bakedStyle[floorIndex] = tempStyle;
+                floorBaseGlow[floorIndex] = Mathf.Max(0f, tempGlow);
+
+                // `specialTimeOffset` 是 `ColorFloor` 按 `pulseType` 算的
+                // （`scrFloor.cs:1861-1874`）。
+                float animDuration = bakedSpecialAnimDuration[floorIndex];
+                switch (tempPulse)
+                {
+                    case TrackColorPulse.Forward:
+                        bakedSpecialTimeOffset[floorIndex] =
+                            (1f - 1f / tempPulseLength
+                                * (floorIndex % tempPulseLength)) * animDuration;
+                        break;
+                    case TrackColorPulse.Backward:
+                        bakedSpecialTimeOffset[floorIndex] =
+                            1f / tempPulseLength
+                                * (floorIndex % tempPulseLength) * animDuration;
+                        break;
+                    default:
+                        bakedSpecialTimeOffset[floorIndex] = 0f;
+                        break;
+                }
+
+                // `SetColor` 的取值规则（`scnGame.cs:645-650`）。
+                floorBaseColor[floorIndex] = tempType == TrackColorType.Stripes
+                    ? ((((floorIndex - tempStartOfChange) % 2) + 2) % 2 == 0
+                        ? tempColor1 : tempColor2)
+                    : (tempType == TrackColorType.Rainbow ? Color.white : tempColor1);
+            }
+        }
+
+        /// <summary>
+        /// 收集 `ColorTrack` 事件并按 (格号, 原始顺序) 排好。
+        /// 只取启用的、且真的可能改颜色的那些。
+        /// </summary>
+        private static List<PreviewEventSnapshot> CollectColorTrackEvents(
+            PreviewTimelineContext context)
+        {
+            IList<PreviewEventSnapshot> source = context.GetEvents(LevelEventType.ColorTrack);
+            List<PreviewEventSnapshot> result = new List<PreviewEventSnapshot>(source.Count);
+            for (int i = 0; i < source.Count; i++)
+            {
+                result.Add(source[i]);
+            }
+            PreviewStableSort.Sort(result, (left, right) =>
+            {
+                int byFloor = left.Floor.CompareTo(right.Floor);
+                return byFloor != 0 ? byFloor : left.Sequence.CompareTo(right.Sequence);
+            });
+            return result;
         }
 
         private Color BaselineColor(int floorIndex)
@@ -524,7 +672,21 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     : Mathf.Clamp01((frame.Time - (float)current.StartTime) / current.Duration);
                 float eased = PreviewEase.EasedValue(0f, 1f, ratio, current.Ease);
                 Color target = GenerateColor(floorIndex, current, frame.Time);
-                Color baseline = floorBaseColor[Mathf.Clamp(floorIndex, 0, floorBaseColor.Length - 1)];
+                // **起点必须是「这一条事件开始那一刻的颜色」，不是谱面默认色。**
+                //
+                // 原版 `scrFloor.TweenColor` 抓的是 `floorRenderer.color` ——
+                // 也就是补间开始那一刻场景里真实是什么色。而颜色是**链式**的：
+                // 前一条事件（可能是 8 拍渐变，也可能是 Glow 那种一直在变的）
+                // 决定的颜色，才是这一条的起点。
+                //
+                // 以前这里取 `floorBaseColor[i]`（谱面设置里的默认轨道色），
+                // 于是 China-混 第 49 格那条 8 拍渐变，第一帧就从默认色
+                // `debb7b` 开始而不是前一条写下的 `e3e3e3` —— 看起来就是
+                // 「突然变成默认色，然后再慢慢变色」。
+                //
+                // 提示探针（一次性）：把这个谱面第 49 格事件开始前后两帧的
+                // 起点和结果打出来，用于确认修对了。
+                Color baseline = OriginColorAt(floorIndex, current);
                 Color color = Color.LerpUnclamped(baseline, target, eased);
 
                 // SetTrackStyle 是这里最贵的调用（十次材质写入加
@@ -543,10 +705,11 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     floor.SetTrackStyle(current.Style, false, null);
                 }
 
-                float glow = Mathf.LerpUnclamped(
-                    floorBaseGlow[Mathf.Clamp(floorIndex, 0, floorBaseGlow.Length - 1)],
-                    current.GlowIntensity / 100f,
-                    eased);
+                // 辉度同理：起点是「这一条事件开始那一刻的辉度」。
+                // 原版 `ffxRecolorFloorPlus.StartEffect` 里辉度也是一条
+                // `DOTween.To(() => target.glowMultiplier, ...)`。
+                float glowOrigin = OriginGlowAt(floorIndex, current);
+                float glow = Mathf.LerpUnclamped(glowOrigin, current.GlowIntensity / 100f, eased);
 
                 // 【临时探针】第一段（读绑定 + 二分 + 算颜色）到这里结束。
                 long probeTake = probe ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -872,29 +1035,38 @@ namespace ADOFAIEditorStudio.Preview.Domains
             // 用 boundFloors 而不是 floorsWithEvents 去取格对象：这里没有
             // 求值帧，拿不到 context；boundFloors 是 Analyze 时按格号存下的
             // 同一批引用。
-            for (int i = 0; i < boundFloors.Length; i++)
+            //
+            // **重建期间不还原。** 还原是"把格子的控制权还给原生游戏"用的；
+            // 内部重建时预览根本没结束（下一帧就有新会话接管同一批格），
+            // 这时还原等于让轨道闪一下原色 —— 大谱面上烘焙要一两秒，
+            // 那一下就是一两秒的「轨道颜色异常」。判据见
+            // `PreviewEvaluationEngine.EndingForRebuild`。
+            if (!PreviewEvaluationEngine.EndingForRebuild)
             {
-                scrFloor floor = boundFloors[i];
-                if (floor == null)
+                for (int i = 0; i < boundFloors.Length; i++)
                 {
-                    continue;
-                }
-                bool claimed = (i < touched.Length && touched[i])
-                    || (i < typeClaimed.Length && typeClaimed[i]);
-                if (!claimed)
-                {
-                    continue;
-                }
-                RestoreBakedColourFields(i, floor);
-                if (i < bakedSpecialType.Length
-                    && !IsAnimatedColor(bakedSpecialType[i])
-                    && i < bakedRendererColor.Length
-                    && floor.floorRenderer != null)
-                {
-                    floor.SetColor(bakedRendererColor[i]);
-                    if (i < bakedRendererGlow.Length)
+                    scrFloor floor = boundFloors[i];
+                    if (floor == null)
                     {
-                        floor.glowMultiplier = bakedRendererGlow[i];
+                        continue;
+                    }
+                    bool claimed = (i < touched.Length && touched[i])
+                        || (i < typeClaimed.Length && typeClaimed[i]);
+                    if (!claimed)
+                    {
+                        continue;
+                    }
+                    RestoreBakedColourFields(i, floor);
+                    if (i < bakedSpecialType.Length
+                        && !IsAnimatedColor(bakedSpecialType[i])
+                        && i < floorBaseColor.Length
+                        && floor.floorRenderer != null)
+                    {
+                        floor.SetColor(floorBaseColor[i]);
+                        if (i < floorBaseGlow.Length)
+                        {
+                            floor.glowMultiplier = floorBaseGlow[i];
+                        }
                     }
                 }
             }
@@ -1004,6 +1176,92 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             return candidates[low];
+        }
+
+        /// <summary>
+        /// 这一条事件**开始那一刻**，这一格是什么颜色。
+        ///
+        /// **这就是「根治」那一处。** 原版 `scrFloor.TweenColor`：
+        ///
+        /// ```csharp
+        /// Color currentColor = floorRenderer.color;   // ← 补间起点
+        /// DOTween.To(() => currentColor, ...);
+        /// ```
+        ///
+        /// `floorRenderer.color` 在那一刻是**前面所有事件累积出来的结果**。
+        /// 所以起点不能存成常量，得在 `current.StartTime` 现算，并且往前递归。
+        /// 递归深度 = 这一格的事件条数（本谱最多 5 条），代价可忽略。
+        /// </summary>
+        private Color OriginColorAt(int floorIndex, RecolorEvent current)
+        {
+            RecolorEvent previous = FindPreviousAffectingEvent(floorIndex, current);
+            if (previous == null)
+            {
+                // 这一格在这一条之前没有 recolor 事件 —— 起点就是它加载时
+                // 被赋予的底色，也就是 `floorBaseColor`（由谱面数据算出，
+                // 已经把 ColorTrack 的累积效果考虑进去了）。
+                return floorBaseColor[Mathf.Clamp(floorIndex, 0, floorBaseColor.Length - 1)];
+            }
+            return ColorOfEventAt(floorIndex, previous, (float)current.StartTime);
+        }
+
+        /// <summary>
+        /// 只考虑事件 `entry`（及其之前的历史），求这一格在 `t` 时刻的颜色。
+        ///
+        /// **注意 `t` 可以大于 `entry` 的结束时刻。** Glow / Blink / Switch /
+        /// Rainbow 这几种颜色类型在 duration 跑完之后**还在继续变化**——
+        /// 它们的值本来就带时间，不是一次性的过渡。所以不能拿
+        /// 「事件结束时刻」把 `t` 截断，否则脉冲会被冻结在 duration 末尾。
+        /// </summary>
+        private Color ColorOfEventAt(int floorIndex, RecolorEvent entry, float t)
+        {
+            Color target = GenerateColor(floorIndex, entry, t);
+            if (entry.Duration <= 0f)
+            {
+                return target;
+            }
+            float ratio = Mathf.Clamp01((t - (float)entry.StartTime) / entry.Duration);
+            if (ratio >= 1f)
+            {
+                // 过渡跑完了：这一格就停在它自己的值上（脉冲类继续脉冲）。
+                return target;
+            }
+            float eased = PreviewEase.EasedValue(0f, 1f, ratio, entry.Ease);
+            return Color.LerpUnclamped(OriginColorAt(floorIndex, entry), target, eased);
+        }
+
+        /// <summary>辉度的起点。辉度是常量，不随时间变，所以不用递归求值。</summary>
+        private float OriginGlowAt(int floorIndex, RecolorEvent current)
+        {
+            RecolorEvent previous = FindPreviousAffectingEvent(floorIndex, current);
+            if (previous == null)
+            {
+                return floorBaseGlow[Mathf.Clamp(floorIndex, 0, floorBaseGlow.Length - 1)];
+            }
+            return previous.GlowIntensity / 100f;
+        }
+
+        /// <summary>
+        /// 这一格的候选列表里，`current` 前面那一条。没有就 null。
+        ///
+        /// 用引用比较找位置：`RecolorEvent` 是类，同一格的多条事件共享同一批
+        /// 实例，所以引用相等就是「同一条事件」。
+        /// </summary>
+        private RecolorEvent FindPreviousAffectingEvent(int floorIndex, RecolorEvent current)
+        {
+            if (floorIndex < 0 || floorIndex >= eventsByFloor.Length)
+            {
+                return null;
+            }
+            List<RecolorEvent> candidates = eventsByFloor[floorIndex];
+            for (int i = candidates.Count - 1; i >= 0; i--)
+            {
+                if (ReferenceEquals(candidates[i], current))
+                {
+                    return i > 0 ? candidates[i - 1] : null;
+                }
+            }
+            return null;
         }
 
         /// <summary>

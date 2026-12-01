@@ -216,6 +216,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     i,
                     snapshot.EntryTime,
                     GetCrotchet(source, i),
+                    snapshot.Speed,
                     snapshot.StartPosition.x,
                     snapshot.StartPosition.y,
                     snapshot.StartRotation.z,
@@ -252,11 +253,22 @@ namespace ADOFAIEditorStudio.Preview.Domains
             for (int i = 0; i < events.Count; i++)
             {
                 PreviewEventSnapshot levelEvent = events[i];
+                // **「有没有写这个键」和「值是什么」是两件事。**
+                //
+                // 原生 `flag2 = !item5.disabled["trackAnimation"]` 决定两件事：
+                //   · 写了的才更新 `beatsAhead`，没写的沿用上一个值；
+                //   · 锚点速度在「写了」时用当前格（num17），
+                //     在「没写」时退回上一条事件格（num18）。
+                // 把缺失当成 None 会把两条都弄错。
+                bool wroteAppear = source.IsPropertyEnabled(levelEvent, "trackAnimation");
+                bool wroteDisappear = source.IsPropertyEnabled(levelEvent, "trackDisappearAnimation");
                 TrackAnimationType appear = source.GetValue(levelEvent, "trackAnimation", TrackAnimationType.None);
                 TrackAnimationType2 disappear = source.GetValue(levelEvent, "trackDisappearAnimation", TrackAnimationType2.None);
                 float ahead = source.GetValue(levelEvent, "beatsAhead", 0f);
                 float behind = source.GetValue(levelEvent, "beatsBehind", 0f);
-                translator.AddEvent(levelEvent.Floor, ToKind(appear), ahead, ToKind(disappear), behind);
+                translator.AddEvent(levelEvent.Floor,
+                    wroteAppear, ToKind(appear), ahead,
+                    wroteDisappear, ToKind(disappear), behind);
             }
 
             List<MoveTrackFragment> fragments = translator.Translate();
@@ -305,6 +317,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
             // （理由见 PreviewEvaluationEngine.TickEditorScaffoldingLate
             // 里那段注释），这也是那个域一直没这个延迟的原因。
             int animated = 0;
+            double time = frame.Time;
             for (int i = 0; i < count; i++)
             {
                 scrFloor binding = frame.Context.GetFloorBinding(i);
@@ -319,7 +332,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 }
 
                 pendingFloors[i] = binding;
-                pendingPoses[i] = floors[i].Evaluate(frame.Time);
+                pendingPoses[i] = floors[i].EvaluatePose(time);
                 evaluatedCount++;
             }
 
@@ -468,7 +481,28 @@ namespace ADOFAIEditorStudio.Preview.Domains
             Vector3 scale = transform.localScale;
             transform.localScale = new Vector3(pose.ScaleX / 100f, pose.ScaleY / 100f, scale.z);
 
-            floor.SetOpacity(Mathf.Clamp01(pose.Opacity));
+            // **不要让上限钳制。**
+            //
+            // 谱面写 `MoveTrack(opacity: 400)` 时，原生
+            // `ffxMoveFloorPlus.Decode` 得到的是 `targetOpacity = 400/100 = 4.0`，
+            // `scrFloor.TweenOpacity` 把它**原样**写进 `this.opacity`，
+            // `LateUpdate` 再原样 `material.SetFloat("_Alpha", opacity)`。
+            // 整条路径上一处钳制都没有。
+            //
+            // shader 最终是 `_Alpha × _Color.a`，所以作者用
+            // 「opacity 400 + 半透明颜色 alpha 0.784」得到 3.14，被 GPU
+            // 饱和成 1.0 —— 轨道实心不透明。这是 CANVAS/Jipper 那类谱面
+            // 拆亮度层的常用手法。
+            //
+            // 一旦在这里 Clamp01，4.0 变 1.0，乘积只剩 0.784，
+            // 轨道就比原版暗 22%。Chroma 这张谱的 1947 / 2106 / 2556 /
+            // 2731 / 2816 / 2827 / 2880~2964 / 3096 共 8 段全是这个形状，
+            // 后面几段颜色 alpha 只有 0.596，偏差 40%。
+            //
+            // 负数仍然要挡住：原版 shader 里负 alpha 也是不可见，
+            // 但 `opacity` 这个字段还被图标 / 辉光 / 轮廓几处共用，
+            // 负数传进去没有意义。
+            floor.SetOpacity(Mathf.Max(0f, pose.Opacity));
         }
 
         /// <summary>

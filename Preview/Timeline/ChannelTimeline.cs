@@ -49,6 +49,54 @@ namespace ADOFAIEditorStudio.Preview.Timeline
             get { return entries.Count; }
         }
 
+        /// <summary>
+        /// `t` 时刻这个通道是不是**常量**，以及这个常量能保持到什么时候。
+        ///
+        /// **这才是能缓存的那个判据。** 一开始我用的是「最后一个事件跑完的时刻」
+        /// （`t >= 全部结束`），在本谱上等于白改：2620 格里绝大多数格的事件
+        /// 都在播放头**后面**还没开始，按那个判据全算「没收敛」，
+        /// 缓存一次都命中不了 —— 实测域耗时 0.710 → 0.700，纹丝不动。
+        ///
+        /// 真正的判据是「此刻有没有事件正在跑」：
+        ///   · 有 → 值随 t 连续变化，不能缓存；
+        ///   · 没有 → 值是上一段跑完的终值（或事件还没开始时的 baseline），
+        ///     一直保持到下一条事件开始。
+        ///
+        /// 所以返回两样：能不能缓存，以及缓存到哪个时刻为止。
+        /// 播放头在事件间隙里扫过去时全是命中，只有真正经过事件窗口才现算。
+        /// </summary>
+        internal bool TryGetConstantUntil(double t, out double until)
+        {
+            until = double.PositiveInfinity;
+            if (entries.Count == 0)
+            {
+                // 一条事件都没有：这个通道永远等于 baseline。
+                return true;
+            }
+
+            int index = FindLastStarted(t);
+            if (index < 0)
+            {
+                // 第一条事件还没开始：等于 fallback，保持到那条事件开始。
+                until = entries[0].Start;
+                return true;
+            }
+
+            Entry current = entries[index];
+            // 散开段从负无穷开始、时长 0 —— 它本身就是常量。
+            if (!double.IsNegativeInfinity(current.Start)
+                && t < current.Start + current.Duration)
+            {
+                // 正在插值：值每帧都在变。
+                return false;
+            }
+
+            until = index + 1 < entries.Count
+                ? entries[index + 1].Start
+                : double.PositiveInfinity;
+            return true;
+        }
+
         /// <summary>加入一个事件。加完要调一次 <see cref="Sort"/>。</summary>
         internal void Add(double start, float duration, float value, Func<float, float> ease)
         {
@@ -164,29 +212,27 @@ namespace ADOFAIEditorStudio.Preview.Timeline
         }
 
         /// <summary>
-        /// 第 `index` 条事件的插值起点：它之前最近一条**已经跑完**的事件的终值，
-        /// 没有就用 `fallback`。
+        /// 第 `index` 条事件的插值起点：**紧邻的那一条的终值**，没有就用 `fallback`。
         ///
-        /// 往回找最近一条已结束的，而不是直接取 `index - 1` 的值——因为
-        /// `index - 1` 可能还和当前这条重叠着（两条同时进行的事件），
-        /// 那时该接的是更早那条跑完留下的值。
+        /// **不要加「前一条已经跑完」这个条件。** 那是错的，而且错得能看见。
+        ///
+        /// 原生 `ffxMoveDecorationsPlus.StartEffect` 建新 tween 之前会先
+        ///     value.Kill(complete: true);
+        /// 而 `Kill(complete:true)` 在 DOTween 里是**同步**执行 OnComplete 的
+        /// （`TweenManager.Complete` → `Tween.DoGoto(→∞)` → 写终值并回调），
+        /// 于是紧接着读的 `dec.pivotPosVec` / `dec.rotAngle` / `dec.scaleVec`
+        /// 已经是**前一条事件的终值**——前一条跑没跑完都一样，没跑完就被
+        /// 强行拽到终点。
+        ///
+        /// 所以重叠事件的语义是「后一条从前一条的**终点**起步」。
+        /// 原来写成「往回找最近一条已经跑完的」，于是一段重叠里它会越过
+        /// 所有还在插值的前驱、接上更早那条留下的值，起点整个错掉。
+        /// 杪夏实测（767 万个采样点，对比原生语义）：现状偏 1407 点、
+        /// 最大差 150°（tag `p2.2` 的三重重叠旋转：原生 60，旧写法 -90）。
         /// </summary>
         private float OriginValue(int index, float fallback)
         {
-            Entry current = entries[index];
-            for (int i = index - 1; i >= 0; i--)
-            {
-                Entry previous = entries[i];
-                if (double.IsNegativeInfinity(previous.Start))
-                {
-                    return previous.Value;
-                }
-                if ((float)current.Start >= previous.Start + previous.Duration)
-                {
-                    return previous.Value;
-                }
-            }
-            return fallback;
+            return index <= 0 ? fallback : entries[index - 1].Value;
         }
     }
 }
