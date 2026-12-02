@@ -445,28 +445,9 @@ namespace ADOFAIEditorStudio
             VisualElement slot = AddRow(label);
             bool value = read();
 
-            VisualElement box = new VisualElement();
-            box.style.width = 18f;
-            box.style.height = 18f;
-            box.style.backgroundColor = value
-                ? UiTheme.Current.ActionPrimary : UiTheme.Current.SurfaceWell;
-            box.pickingMode = PickingMode.Position;
+            // 和参数栏共用同一套勾选框（未勾选也有可见描边）。
+            VisualElement box = UiToolkitHost.MakeCheckBox(value, true);
             slot.Add(box);
-
-            if (value)
-            {
-                Label check = new Label("✓");
-                check.style.position = Position.Absolute;
-                check.style.left = 0f;
-                check.style.top = 0f;
-                check.style.width = 18f;
-                check.style.height = 18f;
-                check.style.fontSize = 12f;
-                check.style.color = UiTheme.Current.TextOnAccent;
-                check.style.unityTextAlign = TextAnchor.MiddleCenter;
-                check.pickingMode = PickingMode.Ignore;
-                box.Add(check);
-            }
 
             box.RegisterCallback<MouseDownEvent>(delegate
             {

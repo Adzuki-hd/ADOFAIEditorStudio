@@ -51,6 +51,10 @@ namespace ADOFAIEditorStudio
 
         private const float PollInterval = 0.12f;
 
+        // 双输入框之间「Tab 复制」胶囊的配色。和标签胶囊同一个深灰（用户指定）。
+        private static readonly Color CopyHintFill = new Color32(0x43, 0x43, 0x46, 0xFF);
+        private static readonly Color CopyHintText = new Color32(0xF3, 0xF3, 0xF4, 0xFF);
+
         /// <summary>
         /// 钉死在某一个设置页上（左栏传送带里的 6 个实例各钉一页）。
         ///
@@ -614,6 +618,9 @@ namespace ADOFAIEditorStudio
                         panel.SetEventActive(target, index == 1);
                         Rebuild();
                     });
+                // 顶部这一行是 Row：`AddSegment` 里的靠左只是给参数值列用的，
+                // 这里要的是垂直居中。
+                activeGroup.style.alignSelf = Align.Center;
                 if (!(overlay != null && overlay.IsEditMode))
                 {
                     activeGroup.style.opacity = 0.5f;
@@ -749,39 +756,26 @@ namespace ADOFAIEditorStudio
             // 勾选框（canBeDisabled 才有）
             if (canDisable)
             {
-                VisualElement check = new VisualElement();
-                check.style.width = 18f;
-                check.style.height = 18f;
+                // 统一勾选框：未勾选也有可见描边（见 `UiToolkitHost.MakeCheckBox`）。
+                bool checkEnabled = overlay != null && overlay.IsEditMode;
+                VisualElement check = UiToolkitHost.MakeCheckBox(!disabled, checkEnabled);
                 check.style.marginRight = 8f;
-                check.style.flexShrink = 0f;
-                Color borderColor = disabled
-                    ? UiTheme.Current.BorderHairline : UiTheme.Current.BorderStrong;
-                check.style.backgroundColor = disabled
-                    ? Color.clear : UiTheme.Current.SelectedFill;
-                check.style.alignItems = Align.Center;
-                check.style.justifyContent = Justify.Center;
-                // **勾是画出来的，不是靠底色。** 只给底色时「启用」和「禁用」
-                // 只是深浅不同，扫一眼分不清是勾上了还是没勾。
-                Label tick = new Label(disabled ? string.Empty : "✓");
-                tick.style.fontSize = 12f;
-                tick.style.color = UiTheme.Current.TextSecondary;
-                tick.style.unityTextAlign = TextAnchor.MiddleCenter;
-                tick.pickingMode = PickingMode.Ignore;
-                check.Add(tick);
-                check.RegisterCallback<MouseDownEvent>(delegate
+                if (checkEnabled)
                 {
-                    if (overlay != null && !overlay.AllowEdit())
+                    check.RegisterCallback<MouseDownEvent>(delegate
                     {
-                        return;
-                    }
-                    panel.SetDisabled(target, info.name,
-                        !EditorPropertyPanel.IsDisabled(target, info.name));
-                    Rebuild();
-                });
-                if (!(overlay != null && overlay.IsEditMode))
+                        if (overlay != null && !overlay.AllowEdit())
+                        {
+                            return;
+                        }
+                        panel.SetDisabled(target, info.name,
+                            !EditorPropertyPanel.IsDisabled(target, info.name));
+                        Rebuild();
+                    });
+                }
+                else
                 {
                     // 只读下连「生效勾选框」也点不动 —— 那一项同样改谱面数据。
-                    check.style.opacity = 0.5f;
                     check.SetEnabled(false);
                 }
                 row.Add(check);
@@ -1228,6 +1222,14 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private void BuildText(VisualElement host, ADOFAI.PropertyInfo info, string key)
         {
+            // `tag` 是「空格分隔的多个标签」，不是一整串自由文本：
+            // 非编辑态画成一排胶囊，编辑态才退回普通输入框。
+            if (IsTagField(info, key))
+            {
+                BuildTagValue(host, info, key);
+                return;
+            }
+
             if (UiInspectorPane.IsAdvancedFilterKey(target, key))
             {
                 BuildEnum(host, info, key);
@@ -1278,6 +1280,996 @@ namespace ADOFAIEditorStudio
             };
             row.Add(browse);
             host.Add(row);
+        }
+
+        // ── 标签胶囊 ─────────────────────────────────────────────────
+        //
+        // `tag` 的值是「空格分隔的多个标签」（原生解码同一条约定：
+        // `ffxMoveDecorationsPlus.Decode` 里的 `evnt["tag"].Split(' ')`）。
+        // 一整串文本看不出边界、也删不掉单个标签，所以这里换一种画法：
+        //   · 非编辑态：一颗标签一个胶囊，hover 出 `×`（删除不进编辑态）；
+        //   · 点值区域：换成普通 TextField，可以整串改；
+        //   · 编辑态按 Tab：按前缀补全，浅蓝小胶囊提示，再按 Tab 循环候选。
+        //
+        // 写入**只走 `owner.Commit`**（参数栏唯一的写入路径），不另开一条。
+
+        private static bool IsTagField(ADOFAI.PropertyInfo info, string key)
+        {
+            // 只收字符串类：`tag` 在游戏元数据里是 String / LongString 两种之一，
+            // 不是文件、颜色、枚举（那些即使同键也不该按标签处理）。
+            if (info == null
+                || (info.type != PropertyType.String && info.type != PropertyType.LongString))
+            {
+                return false;
+            }
+            string name = string.IsNullOrEmpty(key) ? info.name : key;
+            // 游戏侧事件、装饰物、粒子都用 `tag` 这个键。将来出现 `xxxTags`
+            // 之类的多标签字段，在这里放宽判定即可，不要在每个调用点各判一次。
+            return string.Equals(name, "tag", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void BuildTagValue(VisualElement host, ADOFAI.PropertyInfo info, string key)
+        {
+            TagFieldEditor editor = new TagFieldEditor(this, info, key);
+            editor.Build(host);
+        }
+
+        /// <summary>
+        /// 一个 `tag` 字段的整套视图。**状态是局部的**：编辑态、补全循环都在
+        /// 这一个控件里，面板重建（切换选中）时整体丢掉重来，不需要外部同步。
+        /// </summary>
+        private sealed class TagFieldEditor
+        {
+            private const float PillHeight = 20f;
+            private const float FieldHeight = 24f;
+            private const float RemoveWidth = 13f;
+            private const float LoopSize = 11f;
+
+            // 标签胶囊：用户指定的深灰 #434346。hover 提亮一档，
+            // 文字用近白、`×` 用次要灰，删除态用深底上的红。
+            private static readonly Color PillFillColor =
+                new Color32(0x43, 0x43, 0x46, 0xFF);
+            private static readonly Color PillHoverColor =
+                new Color32(0x4E, 0x4E, 0x52, 0xFF);
+            private static readonly Color PillTextColor =
+                new Color32(0xF3, 0xF3, 0xF4, 0xFF);
+            private static readonly Color PillMutedColor =
+                new Color32(0xA5, 0xA4, 0x9B, 0xCC);
+            private static readonly Color PillDeleteHot =
+                new Color32(0xEF, 0x44, 0x44, 0xFF);
+
+            // 补全提示的浅蓝。**半透明**，和上面的实心标签胶囊区分开。
+            private static readonly Color SuggestFill = new Color(0.42f, 0.69f, 1f, 0.24f);
+            private static readonly Color SuggestBorder = new Color(0.56f, 0.78f, 1f, 0.50f);
+            private static readonly Color SuggestTextColor = new Color(0.80f, 0.91f, 1f, 1f);
+
+            private readonly UiToolkitPropertyPane owner;
+            private readonly ADOFAI.PropertyInfo info;
+            private readonly string key;
+
+            private VisualElement root;
+            private VisualElement pillLayer;
+            private VisualElement emptyBox;
+            private TextField field;
+
+            // 输入时的自动下拉。**挂在 `rowHost` 上**（不是本行里）：
+            // 挂在本行里会被后面的行盖住，也画不出输入框的范围。
+            private VisualElement dropdown;
+            private readonly List<string> candidates = new List<string>(6);
+            private int dropdownIndex;
+
+            private bool editing;
+            /// <summary>
+            /// 上一次画胶囊时数据里的那个值。撤回 / 联机修改不会重建面板，
+            /// 靠定时比较它和 `ReadValue()` 来发现变化。
+            /// </summary>
+            private string shownValue;
+
+            internal TagFieldEditor(UiToolkitPropertyPane owner,
+                ADOFAI.PropertyInfo info, string key)
+            {
+                this.owner = owner;
+                this.info = info;
+                this.key = key;
+            }
+
+            internal void Build(VisualElement host)
+            {
+                root = new VisualElement();
+                root.style.flexGrow = 1f;
+                root.style.flexShrink = 1f;
+                root.style.minHeight = FieldHeight;
+                root.style.justifyContent = Justify.Center;
+
+                // 编辑态：就是参数栏里那个普通输入框，外观和别的字符串字段一致。
+                field = new TextField();
+                owner.StyleField(field);
+                field.style.display = DisplayStyle.None;
+                field.style.flexGrow = 1f;
+                field.style.flexShrink = 1f;
+                field.RegisterCallback<FocusOutEvent>(delegate { EndEdit(); });
+                field.RegisterCallback<KeyDownEvent>(OnKeyDown, TrickleDown.TrickleDown);
+                field.RegisterCallback<ChangeEvent<string>>(delegate
+                {
+                    if (!editing)
+                    {
+                        return;
+                    }
+                    // 用户自己改了字：按新的前缀重新拉一次下拉。
+                    RefreshDropdown();
+                });
+                field.RegisterCallback<KeyUpEvent>(delegate (KeyUpEvent evt)
+                {
+                    // Tab / 上下 / 回车在 KeyDown 里已经处理过，别再重算把
+                    // 循环位置冲掉；其余键（打字、退格、左右移动）都重算。
+                    if (!editing || evt.keyCode == KeyCode.Tab
+                        || evt.keyCode == KeyCode.UpArrow
+                        || evt.keyCode == KeyCode.DownArrow
+                        || evt.keyCode == KeyCode.Return
+                        || evt.keyCode == KeyCode.KeypadEnter)
+                    {
+                        return;
+                    }
+                    RefreshDropdown();
+                });
+                field.RegisterCallback<PointerDownEvent>(delegate
+                {
+                    // 点一下换了光标位置：候选按新位置重新算。
+                    if (editing)
+                    {
+                        RefreshDropdown();
+                    }
+                });
+                root.Add(field);
+
+                // 非编辑态：**输入框外框 + 框内一排标签胶囊**。空值时框里放占位字。
+                pillLayer = new VisualElement();
+                pillLayer.style.flexDirection = FlexDirection.Row;
+                pillLayer.style.flexWrap = Wrap.Wrap;
+                pillLayer.style.alignItems = Align.Center;
+                pillLayer.style.minHeight = FieldHeight;
+                // 和 TextField 同一套外观（FieldFill / FieldBorder / Sm 圆角），
+                // 切进编辑态时只换内容、不换框，视觉上不跳。
+                pillLayer.style.paddingLeft = 5f;
+                pillLayer.style.paddingRight = 5f;
+                pillLayer.style.backgroundColor = UiTheme.Current.FieldFill;
+                Border(pillLayer, UiTheme.Current.FieldBorder);
+                owner.Round(pillLayer, UiRadius.Sm);
+                // 点胶囊层的任意空白 / 胶囊本身都进入编辑（`×` 会自己截停事件）。
+                pillLayer.RegisterCallback<MouseDownEvent>(delegate (MouseDownEvent evt)
+                {
+                    if (evt.button == 0)
+                    {
+                        BeginEdit();
+                    }
+                });
+                root.Add(pillLayer);
+
+                emptyBox = BuildEmptyHint();
+                pillLayer.Add(emptyBox);
+
+                // 下拉先建好，等编辑态第一次有候选时再挂到 rowHost（见 ShowDropdown）。
+                dropdown = BuildDropdown();
+
+                RefreshPills();
+                host.Add(root);
+
+                // **撤回 / 联机改值不会重建面板**：`TickPane` 只比较选中项引用，
+                // 数据被外部改回时同一个 `LevelEvent` 还在，面板不会动。
+                // 胶囊自己盯一下数据：变了就重画（只重画胶囊层，不重建行）。
+                root.schedule.Execute(delegate (TimerState state)
+                {
+                    if (editing)
+                    {
+                        return;
+                    }
+                    string current = ReadValue();
+                    if (!string.Equals(current, shownValue, StringComparison.Ordinal))
+                    {
+                        RefreshPills();
+                    }
+                }).Every(150);
+            }
+
+            // ── 非编辑态 ─────────────────────────────────────────────
+
+            /// <summary>
+            /// 空值占位。**它只负责一行字** —— 输入框外框已经由 `pillLayer`
+            /// 自己画好了，再套一层框会变成双边框。
+            /// </summary>
+            private VisualElement BuildEmptyHint()
+            {
+                Label hint = new Label("点击添加标签");
+                hint.style.height = FieldHeight;
+                hint.style.flexGrow = 1f;
+                // 占位也按编辑态字号来，否则点进去字会「变大一档」。
+                hint.style.fontSize = 13f;
+                hint.style.color = UiTheme.Current.FieldPlaceholder;
+                hint.style.unityTextAlign = TextAnchor.MiddleLeft;
+                hint.style.paddingLeft = 1f;
+                hint.pickingMode = PickingMode.Ignore;
+                return hint;
+            }
+
+            private void RefreshPills()
+            {
+                if (pillLayer == null)
+                {
+                    return;
+                }
+                // 标签数量很少，整层重建比做差量更不容易漏状态。
+                pillLayer.Clear();
+                string value = ReadValue();
+                shownValue = value;
+                string[] tags = TagText.Split(value);
+                emptyBox.style.display = tags.Length == 0
+                    ? DisplayStyle.Flex : DisplayStyle.None;
+                pillLayer.Add(emptyBox);
+                for (int i = 0; i < tags.Length; i++)
+                {
+                    pillLayer.Add(BuildPill(tags[i], i));
+                }
+            }
+
+            private VisualElement BuildPill(string tag, int index)
+            {
+                VisualElement pill = new VisualElement();
+                pill.style.height = PillHeight;
+                pill.style.flexDirection = FlexDirection.Row;
+                pill.style.alignItems = Align.Center;
+                pill.style.paddingLeft = 8f;
+                pill.style.marginRight = 4f;
+                // 上下各 2：20 高的胶囊 + 4 = 24，正好贴满输入框内高。
+                pill.style.marginTop = 2f;
+                pill.style.marginBottom = 2f;
+                pill.style.backgroundColor = PillFillColor;
+                // 不收缩：flex 默认会先把它压窄，永远走不到换行那一步。
+                pill.style.flexShrink = 0f;
+                owner.Round(pill, PillHeight * 0.5f);
+
+                Label text = new Label(tag);
+                // **和编辑态 TextField 同字号**：切进切出时文字不能跳大小。
+                text.style.fontSize = 13f;
+                text.style.color = PillTextColor;
+                text.style.maxWidth = 200f;
+                text.style.overflow = Overflow.Hidden;
+                text.style.textOverflow = TextOverflow.Ellipsis;
+                text.style.whiteSpace = WhiteSpace.NoWrap;
+                text.style.flexShrink = 0f;
+                text.pickingMode = PickingMode.Ignore;
+                pill.Add(text);
+
+                // `×` 平时**隐藏但保留宽度**：不留宽度的话鼠标一进胶囊就变宽，
+                // 整排标签会跟着抖一下。删除动作自己截停事件，不进入编辑态。
+                VisualElement remove = new VisualElement();
+                remove.style.width = RemoveWidth;
+                remove.style.height = PillHeight;
+                remove.style.alignItems = Align.Center;
+                remove.style.justifyContent = Justify.Center;
+                remove.style.flexShrink = 0f;
+                remove.style.visibility = Visibility.Hidden;
+                remove.pickingMode = PickingMode.Position;
+
+                Label cross = new Label("×");
+                cross.style.fontSize = 13f;
+                cross.style.color = PillMutedColor;
+                cross.style.unityTextAlign = TextAnchor.MiddleCenter;
+                cross.pickingMode = PickingMode.Ignore;
+                remove.Add(cross);
+                pill.Add(remove);
+
+                pill.RegisterCallback<MouseEnterEvent>(delegate
+                {
+                    remove.style.visibility = Visibility.Visible;
+                    cross.style.color = PillDeleteHot;
+                    pill.style.backgroundColor = PillHoverColor;
+                });
+                pill.RegisterCallback<MouseLeaveEvent>(delegate
+                {
+                    remove.style.visibility = Visibility.Hidden;
+                    cross.style.color = PillMutedColor;
+                    pill.style.backgroundColor = PillFillColor;
+                });
+                remove.RegisterCallback<MouseDownEvent>(delegate (MouseDownEvent evt)
+                {
+                    // 关键：停在这里，不能再冒泡到 pillLayer —— 否则删完标签
+                    // 顺手把输入框也切进了编辑态。
+                    evt.StopPropagation();
+                    RemoveTag(index);
+                });
+                return pill;
+            }
+
+            private void RemoveTag(int index)
+            {
+                if (owner.overlay != null && !owner.overlay.AllowEdit())
+                {
+                    return;
+                }
+                List<string> tags = new List<string>(TagText.Split(ReadValue()));
+                if (index < 0 || index >= tags.Count)
+                {
+                    return;
+                }
+                tags.RemoveAt(index);
+                owner.Commit(key, TagText.Join(tags));
+                RefreshPills();
+            }
+
+            // ── 编辑态 ───────────────────────────────────────────────
+
+            private void BeginEdit()
+            {
+                if (editing)
+                {
+                    return;
+                }
+                if (owner.overlay != null && !owner.overlay.AllowEdit())
+                {
+                    return;
+                }
+                editing = true;
+                dropdownIndex = 0;
+                candidates.Clear();
+                field.SetValueWithoutNotify(ReadValue() ?? string.Empty);
+                field.style.display = DisplayStyle.Flex;
+                pillLayer.style.display = DisplayStyle.None;
+                HideDropdown();
+                // 点击事件还在派发，等这一帧过完再抢焦点；同一帧里抢会被
+                // 点击的默认处理顶掉（光标不出现，只能再点一次）。
+                // 参数写成 `TimerState`：`IVisualElementScheduler` 有两个 `Execute`
+                // 重载，无参的委托会报 CS0121 二义性（实测）。
+                field.schedule.Execute(delegate (TimerState state)
+                {
+                    if (!editing)
+                    {
+                        return;
+                    }
+                    field.Focus();
+                    SelectCaret(field.value == null ? 0 : field.value.Length);
+                    RefreshDropdown();
+                }).ExecuteLater(16);
+            }
+
+            /// <summary>
+            /// 退出编辑态：把文本规范化后写回，再换回胶囊。
+            ///
+            /// **主路径是失焦**（用户原话「改完点下一个参数栏的」），Enter 也走这里；
+            /// 点进来又原样点出去时值没变，不写、不占撤销。
+            /// </summary>
+            private void EndEdit()
+            {
+                if (!editing)
+                {
+                    return;
+                }
+                string raw = ReadValue() ?? string.Empty;
+                string entered = field.value ?? string.Empty;
+                string value = TagText.Normalize(entered);
+                editing = false;
+                candidates.Clear();
+                dropdownIndex = 0;
+                HideDropdown();
+                field.style.display = DisplayStyle.None;
+                pillLayer.style.display = DisplayStyle.Flex;
+
+                // **文本一个字都没动就不写**：只是点进来看一眼再点出去，
+                // 不该因为「顺手把双空格规范成单空格」白占一步撤销。
+                if (!string.Equals(entered, raw, StringComparison.Ordinal))
+                {
+                    owner.Commit(key, value);
+                }
+                RefreshPills();
+
+                // 元素已经藏起来了，但键盘焦点可能还挂在它身上 ——
+                // 不主动放掉的话，退出编辑后继续敲字会改到隐藏的框里。
+                try
+                {
+                    field.Blur();
+                }
+                catch (Exception)
+                {
+                    // 已经失焦（本次就是 FocusOut 触发的）时会走到这里，忽略。
+                }
+            }
+
+            private void OnKeyDown(KeyDownEvent evt)
+            {
+                if (evt.keyCode == KeyCode.Tab && !evt.shiftKey)
+                {
+                    // 下拉里有候选：Tab = 接受当前选中项，并把选中项移到下一个
+                    // （连续 Tab 就是循环）。没有候选时不拦截，让 Tab 正常移焦点。
+                    if (TryAcceptSuggestion())
+                    {
+                        // 捕获阶段就截停：事件到不了 `__input`，TextField 那套
+                        // 「Tab 移焦点 / 插入制表符」的处理因此不会跑。
+                        // （不需要 `PreventDefault`，它在 UITK 里已标过时。）
+                        evt.StopPropagation();
+                        evt.StopImmediatePropagation();
+                    }
+                    return;
+                }
+                if (evt.keyCode == KeyCode.DownArrow && candidates.Count > 0)
+                {
+                    // 上下键只移动下拉的选中项，不写文本；Tab 才真正落下去。
+                    dropdownIndex = (dropdownIndex + 1) % candidates.Count;
+                    RenderDropdown();
+                    evt.StopPropagation();
+                    evt.StopImmediatePropagation();
+                    return;
+                }
+                if (evt.keyCode == KeyCode.UpArrow && candidates.Count > 0)
+                {
+                    dropdownIndex = (dropdownIndex - 1 + candidates.Count) % candidates.Count;
+                    RenderDropdown();
+                    evt.StopPropagation();
+                    evt.StopImmediatePropagation();
+                    return;
+                }
+                if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                {
+                    // 回车：有候选先接受，再提交并结束编辑。
+                    if (candidates.Count > 0)
+                    {
+                        AcceptCandidate(dropdownIndex);
+                    }
+                    evt.StopPropagation();
+                    evt.StopImmediatePropagation();
+                    EndEdit();
+                    return;
+                }
+                if (evt.keyCode == KeyCode.Escape && candidates.Count > 0)
+                {
+                    // 第一次 Esc 只收下拉；再按一次才走 UITK 默认的「恢复文本并退出」。
+                    candidates.Clear();
+                    HideDropdown();
+                    evt.StopPropagation();
+                    evt.StopImmediatePropagation();
+                }
+            }
+
+            // ── 补全 ─────────────────────────────────────────────────
+
+            /// <summary>
+            /// 按 Tab：接受下拉里当前高亮的候选。
+            ///
+            /// **高亮不预先跳到下一项**：补完后高亮仍停在刚补的那一项，
+            /// 这样「输入框里的值」和「下拉里高亮的行」永远是同一条。
+            /// 只有当前 token 已经等于高亮项时（刚补过），这一下才轮到下一项 ——
+            /// 连续 Tab 仍然能循环，只是高亮跟着结果走。
+            ///
+            /// 返回 false = 没有可补全的，调用方不要拦截 Tab（让焦点正常走）。
+            /// </summary>
+            private bool TryAcceptSuggestion()
+            {
+                if (candidates.Count == 0)
+                {
+                    return false;
+                }
+                int index = Mathf.Clamp(dropdownIndex, 0, candidates.Count - 1);
+
+                // 上一次 Tab 刚把这一项补进去：这次换下一个（循环）。
+                if (candidates.Count > 1
+                    && string.Equals(CurrentToken(), candidates[index],
+                        StringComparison.Ordinal))
+                {
+                    index = (index + 1) % candidates.Count;
+                }
+
+                AcceptCandidate(index);
+                dropdownIndex = index;
+                if (candidates.Count <= 1)
+                {
+                    // 只有一个候选：补完就没什么可循环的，收起下拉。
+                    candidates.Clear();
+                    HideDropdown();
+                    return true;
+                }
+                RenderDropdown();
+                return true;
+            }
+
+            /// <summary>光标所在的那一段（空格分隔的 token），用于判断「刚补过没有」。</summary>
+            private string CurrentToken()
+            {
+                string text = field.value ?? string.Empty;
+                int caret = GetCaret(text.Length);
+                int start = caret;
+                while (start > 0 && !char.IsWhiteSpace(text[start - 1]))
+                {
+                    start--;
+                }
+                int end = caret;
+                while (end < text.Length && !char.IsWhiteSpace(text[end]))
+                {
+                    end++;
+                }
+                return text.Substring(start, end - start);
+            }
+
+            /// <summary>
+            /// 把候选写进输入框，替换光标所在的那个 token。
+            /// **不重算候选**：连续 Tab 要在同一批候选里循环。
+            /// </summary>
+            private void AcceptCandidate(int index)
+            {
+                if (index < 0 || index >= candidates.Count)
+                {
+                    return;
+                }
+                string candidate = candidates[index];
+                string text = field.value ?? string.Empty;
+                int caret = GetCaret(text.Length);
+                int start = caret;
+                while (start > 0 && !char.IsWhiteSpace(text[start - 1]))
+                {
+                    start--;
+                }
+                int end = caret;
+                while (end < text.Length && !char.IsWhiteSpace(text[end]))
+                {
+                    end++;
+                }
+                string updated = text.Substring(0, start) + candidate + text.Substring(end);
+                field.SetValueWithoutNotify(updated);
+                SelectCaret(start + candidate.Length);
+            }
+
+            /// <summary>
+            /// 重算候选并显示下拉。文本变化、光标移动、进入编辑态时都会调。
+            ///
+            /// 和 `AcceptCandidate` 分开：接受候选后不重算，才能连续 Tab 循环。
+            /// </summary>
+            private void RefreshDropdown()
+            {
+                if (!editing || dropdown == null)
+                {
+                    HideDropdown();
+                    return;
+                }
+                string text = field.value ?? string.Empty;
+                int caret = GetCaret(text.Length);
+                int start = caret;
+                while (start > 0 && !char.IsWhiteSpace(text[start - 1]))
+                {
+                    start--;
+                }
+                int end = caret;
+                while (end < text.Length && !char.IsWhiteSpace(text[end]))
+                {
+                    end++;
+                }
+                string typed = text.Substring(start, caret - start);
+                string whole = text.Substring(start, end - start);
+
+                candidates.Clear();
+                dropdownIndex = 0;
+                if (typed.Length > 0)
+                {
+                    candidates.AddRange(MatchCandidates(typed, whole));
+                }
+                if (candidates.Count == 0)
+                {
+                    HideDropdown();
+                    return;
+                }
+                ShowDropdown();
+            }
+
+            /// <summary>
+            /// 前缀匹配。**当前事件的第一个标签置顶**（用户要的「上次点击的
+            /// 事件的标签，取首标签」），其余按全谱出现次数从多到少。
+            /// </summary>
+            private List<string> MatchCandidates(string typed, string whole)
+            {
+                // 最多 6 个：下拉只显示 6 行，列表本身也截到 6，
+                // 高亮索引永远不会因为「超出行数被重置」而跳回第一项。
+                List<string> result = new List<string>(6);
+                string primary = TagText.First(ReadValue());
+                if (!string.IsNullOrEmpty(primary)
+                    && primary.StartsWith(typed, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(primary, whole, StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(primary);
+                }
+
+                List<string> order = TagVocabulary.Ordered();
+                for (int i = 0; i < order.Count && result.Count < 6; i++)
+                {
+                    string candidate = order[i];
+                    if (string.Equals(candidate, primary, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    if (!candidate.StartsWith(typed, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(candidate, whole, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    result.Add(candidate);
+                }
+                return result;
+            }
+
+            /// <summary>
+            /// 下拉浮层。**挂在 `owner.rowHost` 上**（不是本行里）：
+            /// 挂行里会被后面的参数行盖住。宽度跟输入框一致，位置由 `ShowDropdown` 算。
+            /// </summary>
+            private VisualElement BuildDropdown()
+            {
+                VisualElement box = new VisualElement();
+                box.style.position = Position.Absolute;
+                box.style.backgroundColor = UiTheme.Current.SurfaceRaised;
+                Border(box, UiTheme.Current.ModuleBorder);
+                owner.Round(box, UiRadius.Sm);
+                box.style.paddingTop = 3f;
+                box.style.paddingBottom = 3f;
+                box.style.display = DisplayStyle.None;
+                // **不接鼠标**：点它会把焦点从输入框抢走（FocusOut 直接退出编辑）。
+                // 选择和接受都在键盘上完成（上下键 / Tab / 回车）。
+                box.pickingMode = PickingMode.Ignore;
+                return box;
+            }
+
+            private void ShowDropdown()
+            {
+                if (dropdown == null || owner.rowHost == null || candidates.Count == 0)
+                {
+                    HideDropdown();
+                    return;
+                }
+                if (dropdown.parent == null)
+                {
+                    // 追加到 rowHost 末尾：绘制顺序在最后，才能盖住下面的参数行。
+                    owner.rowHost.Add(dropdown);
+                }
+
+                Rect host = owner.rowHost.worldBound;
+                Rect fieldRect = root.worldBound;
+                if (fieldRect.width < 1f || host.width < 1f)
+                {
+                    // 布局还没跑完：等一帧再摆，别把下拉放到错误的位置。
+                    root.schedule.Execute(delegate (TimerState state)
+                    {
+                        if (editing)
+                        {
+                            ShowDropdown();
+                        }
+                    }).ExecuteLater(16);
+                    return;
+                }
+                // 绝对定位的 `left/top` 相对**父元素 padding box**，
+                // 而 `worldBound` 是 border box —— 要减掉 rowHost 的 padding。
+                dropdown.style.left = fieldRect.x - host.x - owner.rowHost.resolvedStyle.paddingLeft;
+                dropdown.style.top = fieldRect.y - host.y - owner.rowHost.resolvedStyle.paddingTop
+                    + FieldHeight + 2f;
+                dropdown.style.width = Mathf.Max(150f, fieldRect.width);
+                dropdown.style.display = DisplayStyle.Flex;
+                RenderDropdown();
+            }
+
+            private void RenderDropdown()
+            {
+                if (dropdown == null)
+                {
+                    return;
+                }
+                dropdown.Clear();
+                int limit = candidates.Count; // MatchCandidates 已截到 6
+                // 绝对定位元素的 auto 高度不稳，显式给：行数 × 24 + 上下 3。
+                dropdown.style.height = limit * 24f + 6f;
+                for (int i = 0; i < limit; i++)
+                {
+                    bool selected = i == dropdownIndex;
+                    VisualElement row = new VisualElement();
+                    row.style.height = 24f;
+                    row.style.flexDirection = FlexDirection.Row;
+                    row.style.alignItems = Align.Center;
+                    row.style.paddingLeft = 8f;
+                    row.style.paddingRight = 6f;
+                    row.style.marginLeft = 2f;
+                    row.style.marginRight = 2f;
+                    if (selected)
+                    {
+                        row.style.backgroundColor = UiTheme.Current.SelectedFill;
+                        owner.Round(row, 4f);
+                    }
+
+                    Label name = new Label(candidates[i]);
+                    name.style.fontSize = 13f;
+                    name.style.color = UiTheme.Current.TextPrimary;
+                    name.style.flexGrow = 1f;
+                    name.style.minWidth = 0f;
+                    name.style.whiteSpace = WhiteSpace.NoWrap;
+                    name.style.overflow = Overflow.Hidden;
+                    name.style.textOverflow = TextOverflow.Ellipsis;
+                    name.pickingMode = PickingMode.Ignore;
+                    row.Add(name);
+
+                    // 每一行都有 Tab 提示；当前选中项带循环图标
+                    // （表示再按 Tab 会换下一个，连续 Tab 就是循环）。
+                    row.Add(BuildTabHint(selected));
+                    dropdown.Add(row);
+                }
+            }
+
+            private VisualElement BuildTabHint(bool selected)
+            {
+                VisualElement pill = new VisualElement();
+                pill.style.height = 14f;
+                pill.style.flexDirection = FlexDirection.Row;
+                pill.style.alignItems = Align.Center;
+                pill.style.paddingLeft = 5f;
+                pill.style.paddingRight = 5f;
+                pill.style.marginLeft = 6f;
+                pill.style.flexShrink = 0f;
+                pill.style.backgroundColor = selected
+                    ? SuggestFill
+                    : new Color(SuggestFill.r, SuggestFill.g, SuggestFill.b, 0.10f);
+                Border(pill, selected
+                    ? SuggestBorder
+                    : new Color(SuggestBorder.r, SuggestBorder.g, SuggestBorder.b, 0.20f));
+                owner.Round(pill, 7f);
+                pill.pickingMode = PickingMode.Ignore;
+
+                Label tab = new Label("Tab");
+                tab.style.fontSize = 9f;
+                tab.style.color = selected
+                    ? SuggestTextColor
+                    : new Color(SuggestTextColor.r, SuggestTextColor.g,
+                        SuggestTextColor.b, 0.55f);
+                tab.style.whiteSpace = WhiteSpace.NoWrap;
+                tab.pickingMode = PickingMode.Ignore;
+                pill.Add(tab);
+
+                if (selected)
+                {
+                    // 循环图标：用 `Painter2D` 画，不引图片资源。
+                    VisualElement loop = new VisualElement();
+                    loop.style.width = LoopSize;
+                    loop.style.height = LoopSize;
+                    loop.style.marginLeft = 3f;
+                    loop.style.flexShrink = 0f;
+                    loop.pickingMode = PickingMode.Ignore;
+                    loop.generateVisualContent += DrawLoopGlyph;
+                    pill.Add(loop);
+                }
+                return pill;
+            }
+
+            private void HideDropdown()
+            {
+                if (dropdown == null)
+                {
+                    return;
+                }
+                dropdown.style.display = DisplayStyle.None;
+                if (dropdown.parent != null)
+                {
+                    dropdown.RemoveFromHierarchy();
+                }
+            }
+
+            /// <summary>
+            /// 上横线 + 右箭头、下横线 + 左箭头（用户给的 SVG 语义）。
+            /// 坐标都按 11×11 的小方格算，不随字号变。
+            /// </summary>
+            private static void DrawLoopGlyph(MeshGenerationContext mgc)
+            {
+                Painter2D painter = mgc.painter2D;
+                painter.strokeColor = SuggestTextColor;
+                painter.fillColor = SuggestTextColor;
+                painter.lineWidth = 1.2f;
+
+                painter.BeginPath();
+                painter.MoveTo(new Vector2(1.5f, 3.2f));
+                painter.LineTo(new Vector2(8.6f, 3.2f));
+                painter.Stroke();
+
+                painter.BeginPath();
+                painter.MoveTo(new Vector2(9.6f, 3.2f));
+                painter.LineTo(new Vector2(6.6f, 1.4f));
+                painter.LineTo(new Vector2(6.6f, 5.0f));
+                painter.ClosePath();
+                painter.Fill();
+
+                painter.BeginPath();
+                painter.MoveTo(new Vector2(2.4f, 7.8f));
+                painter.LineTo(new Vector2(9.5f, 7.8f));
+                painter.Stroke();
+
+                painter.BeginPath();
+                painter.MoveTo(new Vector2(1.4f, 7.8f));
+                painter.LineTo(new Vector2(4.4f, 6.0f));
+                painter.LineTo(new Vector2(4.4f, 9.6f));
+                painter.ClosePath();
+                painter.Fill();
+            }
+
+            // ── 取值 / 光标 ──────────────────────────────────────────
+
+            private string ReadValue()
+            {
+                return EditorPropertyPanel.SafeGet(owner.target, info, string.Empty) ?? string.Empty;
+            }
+
+            private ITextSelection Selection()
+            {
+                // 真正装字的是 `__input` 里那个 TextElement；直接 Q<TextElement>()
+                // 会先命中外面那个标签（见 UiToolkitHost.FieldTextElement 的注释）。
+                TextElement text = UiToolkitHost.FieldTextElement(field);
+                return text as ITextSelection;
+            }
+
+            private int GetCaret(int fallback)
+            {
+                ITextSelection selection = Selection();
+                int caret = selection == null ? fallback : selection.cursorIndex;
+                if (caret < 0 || caret > fallback)
+                {
+                    caret = fallback;
+                }
+                return caret;
+            }
+
+            private void SelectCaret(int position)
+            {
+                ITextSelection selection = Selection();
+                if (selection == null)
+                {
+                    return;
+                }
+                try
+                {
+                    // 参数是 (cursorIndex, selectIndex)：两个都给同一位 = 光标。
+                    selection.SelectRange(position, position);
+                }
+                catch (Exception)
+                {
+                    // 元素还没进面板时会抛，忽略（下一帧还有机会）。
+                }
+            }
+
+            private static void Border(VisualElement element, Color color)
+            {
+                element.style.borderLeftWidth = 1f;
+                element.style.borderRightWidth = 1f;
+                element.style.borderTopWidth = 1f;
+                element.style.borderBottomWidth = 1f;
+                element.style.borderLeftColor = color;
+                element.style.borderRightColor = color;
+                element.style.borderTopColor = color;
+                element.style.borderBottomColor = color;
+            }
+        }
+
+        /// <summary>
+        /// 标签文本的拆分 / 合并。游戏侧按空格切，这里读的时候宽容一点
+        /// （制表符、全角空格都算分隔），写回去统一用单个半角空格。
+        /// </summary>
+        private static class TagText
+        {
+            internal static string[] Split(string value)
+            {
+                if (string.IsNullOrEmpty(value))
+                {
+                    return new string[0];
+                }
+                List<string> parts = new List<string>();
+                int i = 0;
+                while (i < value.Length)
+                {
+                    while (i < value.Length && char.IsWhiteSpace(value[i]))
+                    {
+                        i++;
+                    }
+                    int start = i;
+                    while (i < value.Length && !char.IsWhiteSpace(value[i]))
+                    {
+                        i++;
+                    }
+                    if (i > start)
+                    {
+                        parts.Add(value.Substring(start, i - start));
+                    }
+                }
+                return parts.ToArray();
+            }
+
+            internal static string Join(List<string> tags)
+            {
+                if (tags == null || tags.Count == 0)
+                {
+                    return string.Empty;
+                }
+                return string.Join(" ", tags.ToArray());
+            }
+
+            internal static string Normalize(string value)
+            {
+                return Join(new List<string>(Split(value)));
+            }
+
+            /// <summary>取第一个标签（当前事件的「首标签」，补全时置顶的那一个）。</summary>
+            internal static string First(string value)
+            {
+                string[] tags = Split(value);
+                return tags.Length == 0 ? null : tags[0];
+            }
+        }
+
+        /// <summary>
+        /// 全谱标签词库。**缓存 1 秒**：每敲一个键都遍历几千个事件不划算，
+        /// 而补全对「刚刚在别处新增的标签」晚一个键出现完全可以接受。
+        /// </summary>
+        private static class TagVocabulary
+        {
+            private static List<string> ordered;
+            private static int eventCount = -1;
+            private static object cacheOwner;
+            private static float expire;
+
+            internal static List<string> Ordered()
+            {
+                scnEditor editor = scnEditor.instance;
+                if (editor == null || editor.events == null)
+                {
+                    return new List<string>();
+                }
+                float now = Time.unscaledTime;
+                if (ordered != null && ReferenceEquals(cacheOwner, editor)
+                    && eventCount == editor.events.Count && now < expire)
+                {
+                    return ordered;
+                }
+
+                Dictionary<string, int> frequency =
+                    new Dictionary<string, int>(StringComparer.Ordinal);
+                for (int i = 0; i < editor.events.Count; i++)
+                {
+                    LevelEvent item = editor.events[i];
+                    if (item == null)
+                    {
+                        continue;
+                    }
+                    string raw;
+                    if (!item.TryGet<string>("tag", out raw) || string.IsNullOrEmpty(raw))
+                    {
+                        continue;
+                    }
+                    string[] tags = TagText.Split(raw);
+                    for (int t = 0; t < tags.Length; t++)
+                    {
+                        int uses;
+                        frequency.TryGetValue(tags[t], out uses);
+                        frequency[tags[t]] = uses + 1;
+                    }
+                }
+
+                List<KeyValuePair<string, int>> pairs =
+                    new List<KeyValuePair<string, int>>(frequency);
+                pairs.Sort(delegate (KeyValuePair<string, int> a, KeyValuePair<string, int> b)
+                {
+                    // 用得多的优先；同样多时按字典序，保证每次顺序一致
+                    // （顺序不稳的话 Tab 循环会「跳来跳去」）。
+                    int byCount = b.Value.CompareTo(a.Value);
+                    return byCount != 0 ? byCount : string.CompareOrdinal(a.Key, b.Key);
+                });
+
+                List<string> next = new List<string>(pairs.Count);
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    next.Add(pairs[i].Key);
+                }
+                ordered = next;
+                eventCount = editor.events.Count;
+                cacheOwner = editor;
+                expire = now + 1f;
+                return ordered;
+            }
         }
 
         /// <summary>
@@ -1431,6 +2423,9 @@ namespace ADOFAIEditorStudio
             // 画出来的画，不参与排版 —— 里面塞不进第二个元素。
             Button button = new Button();
             StyleButton(button);
+            // **所有下拉（枚举 / 缓速 / 滤镜）统一描边。** 用户 2026-12-03 指定：
+            // 1px `#3A3A3C` + 圆角，和输入框同一套；补全下拉是另一套浮层，不在这里。
+            ApplyFieldOutline(button);
             button.text = string.Empty;
             button.style.paddingLeft = 0f;
             button.style.paddingRight = 0f;
@@ -1835,6 +2830,24 @@ namespace ADOFAIEditorStudio
             blocker.style.backgroundColor = new Color(0f, 0f, 0f, 0.001f);
             layer.Add(blocker);
 
+            // **弹层打开期间挡住手动滚轮。** 滚轮不走 UITK 事件链，
+            // 透明遮罩只能挡点击、挡不住 `Input.mouseScrollDelta` ——
+            // 不加这道闸，滚轮会穿透弹层继续滚下面的参数栏。
+            UiToolkitHost.PushManualWheelBlock();
+            bool wheelReleased = false;
+            Action releaseWheel = delegate
+            {
+                if (wheelReleased)
+                {
+                    return;
+                }
+                wheelReleased = true;
+                UiToolkitHost.PopManualWheelBlock();
+            };
+            // 兜底：blocker 被任何路径摘下（关层 / 宿主销毁）都要放闸，
+            // 否则滚轮会永久停住。
+            blocker.RegisterCallback<DetachFromPanelEvent>(delegate { releaseWheel(); });
+
             if (caret != null)
             {
                 // 箭头转到 −90°（尖朝右，即「已展开」）。关弹层时转回去。
@@ -1849,6 +2862,7 @@ namespace ADOFAIEditorStudio
                 {
                     caret.SpinTo(0f, ArrowSpinSeconds);
                 }
+                releaseWheel();
                 layer.Remove(blocker);
             };
 
@@ -1905,16 +2919,17 @@ namespace ADOFAIEditorStudio
             panel.style.top = top;
             panel.style.width = width;
             panel.style.maxHeight = maxHeight;
-            // 参数栏的弹层（下拉 / 搜索候选）：实底。
-            panel.style.backgroundColor = UiTheme.Current.SurfaceOverlay;
+            // 参数栏的弹层（下拉 / 搜索候选）：**比面板亮一档的实底**。
+            // 原来用 `SurfaceOverlay`（Studio 下几乎是黑色），在暗紫参数栏旁边
+            // 看起来像上一套主题；`SurfaceRaised` 才是「浮在当前面板之上」那一档。
+            panel.style.backgroundColor = UiTheme.Current.SurfaceRaised;
             panel.style.paddingTop = padding;
             panel.style.paddingBottom = padding;
             panel.style.paddingLeft = padding;
             panel.style.paddingRight = padding;
             Round(panel, 6f);
-            // 描边只用来把浮层从深色画布上分出来，和 uGUI 版一样是 10% 白，
-            // 用 `BorderStrong` 那种浅灰会显得像一块按键。
-            Border(panel, UiTheme.Current.ModuleBorder);
+            // 描边和下拉按钮、输入框统一（#3A3A3C），不再用 10% 白那种旧规格。
+            Border(panel, UiTheme.Current.FieldBorder);
             blocker.Add(panel);
             // 弹层自己的点击不再往外冒泡，免得被遮罩当成「点空白」关掉。
             panel.RegisterCallback<MouseDownEvent>(delegate (MouseDownEvent evt)
@@ -1928,6 +2943,8 @@ namespace ADOFAIEditorStudio
             // 也有十几项的（缓速、相机、图层）。多一个空输入框不碍事，
             // 少了就得靠眼睛在长列表里爬。
             TextField search = MakeSearchField("搜索…");
+            // 浮层比输入框亮一档，搜索框要再「沉下去」才看得出是个输入框。
+            search.style.backgroundColor = UiTheme.Current.SurfaceWell;
             search.style.marginBottom = 6f;
             panel.Add(search);
 
@@ -1941,6 +2958,19 @@ namespace ADOFAIEditorStudio
             listScroll.verticalScrollerVisibility = ScrollerVisibility.Auto;
             UiToolkitHost.MakeClipping(listScroll);
             panel.Add(listScroll);
+
+            // 弹层自己的长列表也要能用滚轮滚。背景滚动区已经被闸门挡住，
+            // 这里用 `bypassBlock = true` 单独放行。
+            Action popupWheel = UiToolkitHost.MakeManualWheel(
+                listScroll, UiToolkitHost.ManualWheelStep, true);
+            if (popupWheel != null)
+            {
+                // 弹层没有自己的 Tick：挂一个每帧调度，元素销毁时自动停。
+                blocker.schedule.Execute(delegate (TimerState state)
+                {
+                    popupWheel();
+                }).Every(16);
+            }
 
             VisualElement list = new VisualElement();
             // **宽度必须显式撑满。** 没有主题样式表时滚动视图的内容层宽度是
@@ -2016,8 +3046,10 @@ namespace ADOFAIEditorStudio
                     row.style.paddingRight = 8f;
                     // **行底透明、不加边框。** 每行都套一圈底色/圆角就成了一排卡片，
                     // 几十行叠起来比什么都不画更乱。只有当前项给一块实底。
+                    // 弹层提到 `SurfaceRaised` 之后，选中行也要跟着提亮一档，
+                    // 否则紫底紫行几乎分不出来。
                     row.style.backgroundColor = selected
-                        ? UiTheme.Current.SelectedFill : Color.clear;
+                        ? UiTheme.Current.SelectedHoverFill : Color.clear;
                     list.Add(row);
 
                     // **缓速枚举每项左边配一条自己的缩略曲线。**
@@ -2275,7 +3307,7 @@ namespace ADOFAIEditorStudio
             yField.style.flexGrow = 1f;
             row.Add(yField);
 
-            EventCallback<FocusOutEvent> commit = delegate
+            Action commit = delegate
             {
                 float x, y;
                 if (!EditorPropertyPanel.TryParseNumber(xField.value, out x))
@@ -2288,8 +3320,9 @@ namespace ADOFAIEditorStudio
                 }
                 Commit(key, new Vector2(x, y));
             };
-            xField.RegisterCallback(commit);
-            yField.RegisterCallback(commit);
+            xField.RegisterCallback<FocusOutEvent>(delegate { commit(); });
+            yField.RegisterCallback<FocusOutEvent>(delegate { commit(); });
+            AttachCopyHint(row, xField, yField, commit);
         }
 
         /// <summary>
@@ -2320,7 +3353,7 @@ namespace ADOFAIEditorStudio
 
             // **提交时另一头现读，不用建行时的快照。**
             // 连续改两格时，后一格会把前一格刚写进去的值覆写回旧值。
-            EventCallback<FocusOutEvent> commit = delegate
+            Action commit = delegate
             {
                 Tuple<float, float> current =
                     EditorPropertyPanel.SafeGet<Tuple<float, float>>(target, info, null)
@@ -2329,8 +3362,9 @@ namespace ADOFAIEditorStudio
                 float b = ParseOrNaN(high.value, current.Item2);
                 Commit(key, new Tuple<float, float>(a, b));
             };
-            low.RegisterCallback(commit);
-            high.RegisterCallback(commit);
+            low.RegisterCallback<FocusOutEvent>(delegate { commit(); });
+            high.RegisterCallback<FocusOutEvent>(delegate { commit(); });
+            AttachCopyHint(row, low, high, commit);
         }
 
         /// <summary>
@@ -2345,6 +3379,23 @@ namespace ADOFAIEditorStudio
 
             // 宽度交给 `BuildRow` 的宿主，这里不写死。
             TextField[] fields = new TextField[4];
+
+            // 先定义提交：`fields` 在循环里才填满，但闭包捕获的是数组引用，
+            // 回调真正执行时（失焦 / Tab 复制）四个框都已经就位。
+            Action commit = delegate
+            {
+                Tuple<Vector2, Vector2> current =
+                    EditorPropertyPanel.SafeGet<Tuple<Vector2, Vector2>>(target, info, null)
+                    ?? new Tuple<Vector2, Vector2>(Vector2.zero, Vector2.zero);
+                Vector2 a = current.Item1;
+                Vector2 b = current.Item2;
+                a.x = ParseOrNaN(fields[0].value, a.x);
+                b.x = ParseOrNaN(fields[1].value, b.x);
+                a.y = ParseOrNaN(fields[2].value, a.y);
+                b.y = ParseOrNaN(fields[3].value, b.y);
+                Commit(key, new Tuple<Vector2, Vector2>(a, b));
+            };
+
             string[] axes = { "X", "Y" };
             for (int axis = 0; axis < 2; axis++)
             {
@@ -2368,14 +3419,6 @@ namespace ADOFAIEditorStudio
                 low.style.flexGrow = 1f;
                 row.Add(low);
 
-                Label dash = new Label("-");
-                dash.style.width = 12f;
-                dash.style.fontSize = 11f;
-                dash.style.color = UiTheme.Current.TextMuted;
-                dash.style.unityTextAlign = TextAnchor.MiddleCenter;
-                dash.pickingMode = PickingMode.Ignore;
-                row.Add(dash);
-
                 TextField high = new TextField();
                 high.value = EditorPropertyPanel.FormatFloat(
                     axis == 0 ? range.Item2.x : range.Item2.y);
@@ -2385,25 +3428,150 @@ namespace ADOFAIEditorStudio
 
                 fields[axis * 2] = low;
                 fields[axis * 2 + 1] = high;
+                // 中间原来的 `-` 换成「Tab 复制」胶囊：左值 → 右值。
+                AttachCopyHint(row, low, high, commit);
             }
 
-            EventCallback<FocusOutEvent> commit = delegate
-            {
-                Tuple<Vector2, Vector2> current =
-                    EditorPropertyPanel.SafeGet<Tuple<Vector2, Vector2>>(target, info, null)
-                    ?? new Tuple<Vector2, Vector2>(Vector2.zero, Vector2.zero);
-                Vector2 a = current.Item1;
-                Vector2 b = current.Item2;
-                a.x = ParseOrNaN(fields[0].value, a.x);
-                b.x = ParseOrNaN(fields[1].value, b.x);
-                a.y = ParseOrNaN(fields[2].value, a.y);
-                b.y = ParseOrNaN(fields[3].value, b.y);
-                Commit(key, new Tuple<Vector2, Vector2>(a, b));
-            };
             for (int i = 0; i < fields.Length; i++)
             {
-                fields[i].RegisterCallback(commit);
+                fields[i].RegisterCallback<FocusOutEvent>(delegate { commit(); });
             }
+        }
+
+        /// <summary>
+        /// 给一对输入框接上「Tab 把左边复制到右边」的提示。
+        ///
+        /// 中间的 `Tab` 胶囊**常驻占位**（只切 `visibility`，不改布局），
+        /// 右边框内右对齐叠一个暗色 ghost，值随左边实时更新。
+        /// 只有**左边聚焦且有内容**时提示才出现；Tab 复制完保持提示，
+        /// 方便连续改左值再复制。
+        ///
+        /// `apply` 是调用方自己的提交动作（读两个框现值再写数据），
+        /// 复制时不走 `FocusOut`，所以必须手动调一次。
+        /// </summary>
+        private void AttachCopyHint(VisualElement row, TextField source, TextField destination,
+            Action apply)
+        {
+            if (row == null || source == null || destination == null)
+            {
+                return;
+            }
+
+            // ── ① 中间固定的空位：胶囊显隐都不改两个框的宽度 ──
+            VisualElement gap = new VisualElement();
+            gap.style.width = 34f;
+            gap.style.flexShrink = 0f;
+            gap.style.alignItems = Align.Center;
+            gap.style.justifyContent = Justify.Center;
+            gap.pickingMode = PickingMode.Ignore;
+            int sourceIndex = row.IndexOf(source);
+            row.Insert(sourceIndex + 1, gap);
+
+            VisualElement pill = new VisualElement();
+            pill.style.height = 18f;
+            pill.style.paddingLeft = 6f;
+            pill.style.paddingRight = 6f;
+            pill.style.backgroundColor = CopyHintFill;
+            pill.style.alignItems = Align.Center;
+            pill.style.justifyContent = Justify.Center;
+            pill.style.visibility = Visibility.Hidden;
+            pill.pickingMode = PickingMode.Ignore;
+            Round(pill, 9f);
+
+            Label tab = new Label("Tab");
+            tab.style.fontSize = 9f;
+            tab.style.color = CopyHintText;
+            tab.style.whiteSpace = WhiteSpace.NoWrap;
+            tab.pickingMode = PickingMode.Ignore;
+            pill.Add(tab);
+            gap.Add(pill);
+
+            // ── ② 右边框外面套一层，ghost 右对齐叠在框内 ──
+            VisualElement wrap = new VisualElement();
+            wrap.style.flexGrow = 1f;
+            wrap.style.flexShrink = 1f;
+            wrap.style.flexDirection = FlexDirection.Row;
+            int destinationIndex = row.IndexOf(destination);
+            row.Remove(destination);
+            wrap.Add(destination);
+            row.Insert(destinationIndex, wrap);
+
+            Label ghost = new Label();
+            ghost.style.position = Position.Absolute;
+            ghost.style.right = 6f;
+            ghost.style.top = 0f;
+            ghost.style.height = 24f;
+            ghost.style.fontSize = 13f;
+            Color ghostColor = UiTheme.Current.TextSecondary;
+            ghostColor.a = 0.55f;
+            ghost.style.color = ghostColor;
+            ghost.style.unityTextAlign = TextAnchor.MiddleRight;
+            ghost.style.whiteSpace = WhiteSpace.NoWrap;
+            ghost.style.display = DisplayStyle.None;
+            ghost.pickingMode = PickingMode.Ignore;
+            wrap.Add(ghost);
+
+            bool focused = false;
+            Action refresh = delegate
+            {
+                string value = source.value ?? string.Empty;
+                bool show = focused && !string.IsNullOrEmpty(value);
+                pill.style.visibility = show ? Visibility.Visible : Visibility.Hidden;
+                ghost.text = value;
+                ghost.style.display = show ? DisplayStyle.Flex : DisplayStyle.None;
+            };
+
+            source.RegisterCallback<FocusInEvent>(delegate
+            {
+                focused = true;
+                refresh();
+            });
+            source.RegisterCallback<FocusOutEvent>(delegate
+            {
+                focused = false;
+                refresh();
+            });
+            // 边打边更新 ghost：提示里的值必须是「现在按下 Tab 会复制过去的东西」。
+            source.RegisterCallback<ChangeEvent<string>>(delegate { refresh(); });
+
+            source.RegisterCallback<KeyDownEvent>(delegate (KeyDownEvent evt)
+            {
+                if (evt.keyCode != KeyCode.Tab || evt.shiftKey)
+                {
+                    return;
+                }
+                if (!focused || string.IsNullOrEmpty(source.value))
+                {
+                    return;
+                }
+                // 复制到右边框，再手动提交一次（不是失焦，FocusOut 不会来）。
+                destination.SetValueWithoutNotify(source.value);
+                if (apply != null)
+                {
+                    apply();
+                }
+                // 复制完直接把焦点交给右边框（进它的输入态），光标放末尾。
+                // 左边框随之失焦，上面的 FocusOut 会把胶囊和 ghost 收掉。
+                destination.Focus();
+                string copied = destination.value ?? string.Empty;
+                ITextSelection selection =
+                    UiToolkitHost.FieldTextElement(destination) as ITextSelection;
+                if (selection != null)
+                {
+                    try
+                    {
+                        selection.SelectRange(copied.Length, copied.Length);
+                    }
+                    catch (Exception)
+                    {
+                        // 元素还没进面板时会抛，忽略。
+                    }
+                }
+                refresh();
+                // 捕获阶段截停，TextField 不会把 Tab 当成「移焦点」。
+                evt.StopPropagation();
+                evt.StopImmediatePropagation();
+            }, TrickleDown.TrickleDown);
         }
 
         /// <summary>
@@ -2697,6 +3865,10 @@ namespace ADOFAIEditorStudio
             VisualElement group = new VisualElement();
             group.style.flexDirection = FlexDirection.Row;
             group.style.flexShrink = 0f;
+            // **不要被父容器在交叉轴上拉满。** 参数栏值列是 Column，
+            // 默认 `alignItems: stretch` 会把轨道拉到整行宽 ——
+            // 右边就多出一大块空轨道。按内容宽就够了。
+            group.style.alignSelf = Align.FlexStart;
             // 分段按钮组的轨道：**沉下去**的一档，和选中块区分开。
             group.style.backgroundColor = UiTheme.Current.SurfaceWell;
             group.style.paddingTop = 2f;
@@ -2706,27 +3878,55 @@ namespace ADOFAIEditorStudio
             Round(group, 7f);
             parent.Add(group);
 
+            Label[] chips = new Label[options.Length];
             for (int i = 0; i < options.Length; i++)
             {
                 int index = i;
-                bool on = i == selected;
                 Label chip = new Label(options[i]);
                 chip.style.height = 24f;
                 chip.style.paddingLeft = 12f;
                 chip.style.paddingRight = 12f;
                 chip.style.fontSize = 12f;
                 chip.style.unityTextAlign = TextAnchor.MiddleCenter;
-                chip.style.backgroundColor = on
-                    ? UiTheme.Current.SelectedFill : Color.clear;
-                chip.style.color = on
-                    ? UiTheme.Current.TextPrimary : UiTheme.Current.TextMuted;
-                chip.style.unityFontStyleAndWeight = on ? FontStyle.Bold : FontStyle.Normal;
+                // 不被压窄：窄面板下宁可整组换行，也别把「关/开」挤成一坨。
+                chip.style.flexShrink = 0f;
                 Round(chip, 5f);
                 chip.pickingMode = PickingMode.Position;
-                chip.RegisterCallback<MouseDownEvent>(delegate { onPick(index); });
+                chip.RegisterCallback<MouseDownEvent>(delegate
+                {
+                    // **先改外观、再提交。** `Commit` 只写数据，UITK 参数栏
+                    // 不会因此重建 —— 原来点完「关」看着还是「开」在选中，
+                    // 用户以为没生效（2026-12-03 实测）。
+                    ApplySegmentSelection(chips, index);
+                    if (onPick != null)
+                    {
+                        onPick(index);
+                    }
+                });
                 group.Add(chip);
+                chips[i] = chip;
             }
+            ApplySegmentSelection(chips, selected);
             return group;
+        }
+
+        /// <summary>把一组分段按钮的选中态刷成第 `selected` 项。</summary>
+        private void ApplySegmentSelection(Label[] chips, int selected)
+        {
+            if (chips == null)
+            {
+                return;
+            }
+            for (int i = 0; i < chips.Length; i++)
+            {
+                bool on = i == selected;
+                chips[i].style.backgroundColor = on
+                    ? UiTheme.Current.SelectedFill : Color.clear;
+                chips[i].style.color = on
+                    ? UiTheme.Current.TextPrimary : UiTheme.Current.TextMuted;
+                chips[i].style.unityFontStyleAndWeight =
+                    on ? FontStyle.Bold : FontStyle.Normal;
+            }
         }
 
         private void StyleField(TextField field)
@@ -2778,6 +3978,24 @@ namespace ADOFAIEditorStudio
             element.style.borderTopRightRadius = radius;
             element.style.borderBottomLeftRadius = radius;
             element.style.borderBottomRightRadius = radius;
+        }
+
+        /// <summary>
+        /// 输入框那一套 1px 描边 + Sm 圆角。下拉这类「看起来该是输入框」的
+        /// 控件直接复用，别各写一份颜色。
+        /// </summary>
+        private void ApplyFieldOutline(VisualElement element)
+        {
+            Color border = UiTheme.Current.FieldBorder;
+            element.style.borderLeftWidth = 1f;
+            element.style.borderRightWidth = 1f;
+            element.style.borderTopWidth = 1f;
+            element.style.borderBottomWidth = 1f;
+            element.style.borderLeftColor = border;
+            element.style.borderRightColor = border;
+            element.style.borderTopColor = border;
+            element.style.borderBottomColor = border;
+            Round(element, UiRadius.Sm);
         }
     }
 

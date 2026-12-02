@@ -21,14 +21,18 @@ namespace ADOFAIEditorStudio
         private static VisualElement card;
         private static bool open;
 
-        /// <summary>页签标题。**AI 模块关掉时这一页整个不列出来**，页签也就没有入口。</summary>
+        /// <summary>
+        /// 页签标题。**AI 模块关掉时这一页整个不列出来**，页签也就没有入口。
+        ///
+        /// 2026-12-03：开发者页关闭 —— 探针入口不再给用户，排查时由代码里直接开。
+        /// </summary>
         private static string[] PageTitles
         {
             get
             {
                 return Main.AiModuleEnabled
-                    ? new[] { "常规设置", "偏好", "AI", "开发者" }
-                    : new[] { "常规设置", "偏好", "开发者" };
+                    ? new[] { "常规设置", "偏好", "AI" }
+                    : new[] { "常规设置", "偏好" };
             }
         }
         private static ScrollView scroll;
@@ -37,7 +41,6 @@ namespace ADOFAIEditorStudio
         private static VisualElement page;
         private static VisualElement pageGeneral;
         private static VisualElement pagePrefs;
-        private static VisualElement pageDeveloper;
         private static VisualElement pageAi;
         private static Label pageTitle;
         private static int pageIndex;
@@ -131,7 +134,6 @@ namespace ADOFAIEditorStudio
             pageGeneral = null;
             pagePrefs = null;
             pageAi = null;
-            pageDeveloper = null;
             pageTitle = null;
             scroll = null;
             scrollWheel = null;
@@ -294,7 +296,7 @@ namespace ADOFAIEditorStudio
             // **顺序必须和 PageTitles 一致**，见 Pages()。
             pageGeneral = new VisualElement();
             pagePrefs = new VisualElement();
-            pageDeveloper = new VisualElement();
+            // 开发者页已关闭（2026-12-03）：内容不再建，页签也不列。
             page.Add(pageGeneral);
             page.Add(pagePrefs);
 
@@ -310,8 +312,6 @@ namespace ADOFAIEditorStudio
             {
                 pageAi = null;
             }
-            page.Add(pageDeveloper);
-            BuildDeveloperPage(pageDeveloper);
 
             SelectPage(0);
         }
@@ -341,34 +341,7 @@ namespace ADOFAIEditorStudio
                     }
                 });
 
-            // 选项与当前值都从 `UiTheme.All` 取 —— 加新主题时这里不用改。
-            string[] themeNames = new string[UiTheme.All.Length];
-            for (int i = 0; i < UiTheme.All.Length; i++)
-            {
-                themeNames[i] = UiTheme.All[i].DisplayName;
-            }
-            AddChoiceRow(page, "界面主题",
-                "录音室是暗紫底配橙色强调（默认）；烈炎是暖橙正文；默认是纯灰阶。",
-                themeNames,
-                delegate
-                {
-                    for (int i = 0; i < UiTheme.All.Length; i++)
-                    {
-                        if (UiTheme.Current != null
-                            && UiTheme.Current.Id == UiTheme.All[i].Id)
-                        {
-                            return i;
-                        }
-                    }
-                    return 0;
-                },
-                delegate (int index)
-                {
-                    if (Main.Overlay != null)
-                    {
-                        Main.Overlay.ApplyUiThemeFromUiToolkit(index);
-                    }
-                });
+            // 2026-12-03：只剩「录音室」一套主题，主题设置在用户要求下移除。
 
             AddChoiceRow(page, "滚轮灵敏度",
                 "拖动装饰物时滚轮每一格的步子。1× 是原手感。",
@@ -872,8 +845,8 @@ namespace ADOFAIEditorStudio
                 pageTitle.text = PageTitles[index];
             }
             VisualElement[] pages = Main.AiModuleEnabled
-                ? new[] { pageGeneral, pagePrefs, pageAi, pageDeveloper }
-                : new[] { pageGeneral, pagePrefs, pageDeveloper };
+                ? new[] { pageGeneral, pagePrefs, pageAi }
+                : new[] { pageGeneral, pagePrefs };
             for (int i = 0; i < pages.Length; i++)
             {
                 if (pages[i] != null)

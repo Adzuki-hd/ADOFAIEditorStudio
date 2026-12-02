@@ -1893,6 +1893,12 @@ namespace ADOFAIEditorStudio
         private void Update()
         {
             long __watch = System.Diagnostics.Stopwatch.GetTimestamp();
+            // 粒子对拍探针：**必须与工作台可见性无关**。
+            // `UpdateCore` 在 `!visible` 时会提前返回，而全屏预览时
+            // 工作台正是隐藏的 —— 所以这一句放在它外面，
+            // 作为 UMM `OnUpdate` 之外的第二道保险（两边都有 in-frame 去重）。
+            Preview.ParticleProbe.TickFromConductor();
+
             UpdateCore();
             PreviewDiagnostics.RecordPart("Overlay.U",
                 (System.Diagnostics.Stopwatch.GetTimestamp() - __watch)
@@ -3783,7 +3789,8 @@ namespace ADOFAIEditorStudio
         /// 左列的分页顺序。以后加页只往这两个数组后面接 —— 顺序、标题、说明
         /// 放在一起，免得"列表上有一项、右边却打开另一页"这种错位。
         /// </summary>
-        private static readonly string[] SettingsPageTitles = { "常规设置", "偏好", "开发者" };
+        // 2026-12-03：开发者页关闭 —— 探针入口不再给用户，排查时由代码里直接开。
+        private static readonly string[] SettingsPageTitles = { "常规设置", "偏好" };
 
         /// <summary>
         /// 「滚轮灵敏度」的几档。显示名和值一一对应，改档时按下标写值。
@@ -3800,8 +3807,6 @@ namespace ADOFAIEditorStudio
             // 常规页有自己的控件（时间轴排版），这一行留空，不再写占位说明。
             string.Empty,
             "偏好暂时不收任何东西。",
-            // 开发者页的说明写在页面里（和常规页一样），这里留空。
-            string.Empty,
         };
 
         /// <summary>
@@ -3919,10 +3924,8 @@ namespace ADOFAIEditorStudio
                 contentX, navTop + 44f, contentWidth, 300f);
             BuildSettingsGeneralPage(contentWidth);
 
-            // 「开发者」页：探针 / 简化遮罩 / 旧版遮罩 / 帧率日志 / 导出。
-            settingsDeveloperPage = CreateTopLeftRect("SettingsDeveloperPage", card,
-                contentX, navTop + 44f, contentWidth, 440f);
-            BuildSettingsDeveloperPage(contentWidth);
+            // 开发者页已关闭（2026-12-03）：不建内容、不列页签。
+            settingsDeveloperPage = null;
 
             SelectSettingsPage(0);
         }
@@ -3943,32 +3946,12 @@ namespace ADOFAIEditorStudio
                 delegate { return Main.Settings != null && Main.Settings.FixedTimelineLayout; },
                 ApplyLayoutMode);
 
-            // 主题：**下拉菜单**，不是开关 —— 三套主题开关已经装不下了。
-            // 选项和当前值都从 `UiTheme.All` 取，加第四套时这里不用改。
-            string[] themeNames = new string[UiTheme.All.Length];
-            for (int i = 0; i < UiTheme.All.Length; i++)
-            {
-                themeNames[i] = UiTheme.All[i].DisplayName;
-            }
-            AddSettingsDropdown(settingsGeneralPage, "界面主题", 44f, themeNames,
-                delegate
-                {
-                    for (int i = 0; i < UiTheme.All.Length; i++)
-                    {
-                        if (UiTheme.Current != null
-                            && UiTheme.Current.Id == UiTheme.All[i].Id)
-                        {
-                            return i;
-                        }
-                    }
-                    return 0;
-                },
-                delegate (int index) { ApplyUiTheme(index); });
+            // 2026-12-03：主题只剩「录音室」一套，主题设置项按用户要求移除。
 
             // 滚轮调装饰物的灵敏度。**用下拉给几档，不做滑动条** ——
             // 这是个手感项，作者要的是「快一点 / 慢一点」，不是精确到小数；
             // 而滑条要新写一套控件和拖拽逻辑，几档就够用。
-            AddSettingsDropdown(settingsGeneralPage, "滚轮灵敏度", 88f,
+            AddSettingsDropdown(settingsGeneralPage, "滚轮灵敏度", 44f,
                 DecorationSensitivityLabels,
                 delegate
                 {
@@ -3998,9 +3981,8 @@ namespace ADOFAIEditorStudio
                 });
 
             TextMeshProUGUI hint = CreateText("LayoutHint", settingsGeneralPage,
-                0f, 134f, width - 8f, 110f,
+                0f, 90f, width - 8f, 110f,
                 "固定：按事件类型自动分层，自由：行号完全由你拖。\n"
-                + "主题：烈炎会把正文、面板标题和顶栏 logo 换成橙红；默认是纯灰阶。\n"
                 + "滚轮灵敏度：拖动装饰物时滚轮每一格的步子，1× 是原手感。\n"
                 + "排查用的开关（装饰物探针 / 简化遮罩 / 旧版遮罩）在「开发者」页。",
                 UiType.Body, TextMuted, TextAlignmentOptions.TopLeft, false);
@@ -4429,11 +4411,6 @@ namespace ADOFAIEditorStudio
             ApplyLayoutMode(fixedLayout);
         }
 
-        internal void ApplyUiThemeFromUiToolkit(int index)
-        {
-            ApplyUiTheme(index);
-        }
-
         /// <summary>
         /// 开关 uGUI 的射线。
         ///
@@ -4458,45 +4435,6 @@ namespace ADOFAIEditorStudio
                 TimelineView.SetFixedTimelineLayout(fixedLayout);
             }
             RefreshSettingsSwitches();
-        }
-
-        /// <summary>
-        /// 设置窗口里切主题。
-        ///
-        /// **必须重建整个工作台**：颜色是在建控件那一刻从 `UiTheme.Current`
-        /// 读进去的，改主题对象不会让已经建好的控件变色。`RebuildWorkbench`
-        /// 会销毁 uiRoot 再重新建一遍，主题就整套生效了。
-        ///
-        /// 重建会丢掉一些瞬时状态（选中、滚动位置、打开的子窗口），所以只在
-        /// 用户主动切换时做 —— 这也是它没做成"每帧检查"的原因。
-        /// </summary>
-        private void ApplyUiTheme(int index)
-        {
-            if (Main.Settings == null)
-            {
-                return;
-            }
-            if (index < 0 || index >= UiTheme.All.Length)
-            {
-                index = 0;
-            }
-            UiTheme theme = UiTheme.All[index];
-            if (string.Equals(Main.Settings.UiThemeId, theme.Id, System.StringComparison.Ordinal))
-            {
-                return;
-            }
-            Main.Settings.UiThemeId = theme.Id;
-            Main.SaveSettings();
-            UiTheme.Select(theme);
-            // 工作台没建起来时不用重建 —— 下次建的时候自然会读到新主题。
-            if (built)
-            {
-                RebuildWorkbench();
-            }
-            else
-            {
-                RefreshSettingsSwitches();
-            }
         }
 
         /// <summary>
@@ -4570,10 +4508,7 @@ namespace ADOFAIEditorStudio
             {
                 settingsGeneralPage.gameObject.SetActive(index == 0);
             }
-            if (settingsDeveloperPage != null)
-            {
-                settingsDeveloperPage.gameObject.SetActive(index == 2);
-            }
+            // 开发者页已关闭（2026-12-03），不再有第三页。
 
             // **切页横向滑动。**
             //
@@ -4582,9 +4517,7 @@ namespace ADOFAIEditorStudio
             //
             // 不做"旧页滑出"：两页叠在同一位置，同时动会互相穿透。
             // 新页滑入已经把方向表达清楚了。
-            RectTransform activePage = index == 0
-                ? settingsGeneralPage
-                : (index == 2 ? settingsDeveloperPage : null);
+            RectTransform activePage = index == 0 ? settingsGeneralPage : null;
             if (activePage != null)
             {
                 UiTransition pageTransition =

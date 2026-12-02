@@ -836,16 +836,31 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 // 所以同一开始时刻的两条事件谁在后面，会决定这一段是
                 // 「从 A 平滑走到 B」还是「先瞬跳到 A 再从 A 走到 B」。
                 //
-                // 原生不是按事件数组顺序触发的 —— `scrVfxPlus` 走的是
-                // `PrepVfx` 按**格号**铺出来的 `effects` 列表（同格内才是
-                // `floor.plusEffects` 的创建顺序，即数组顺序）。所以：
+                // 原生的排序在 `scnGame.cs:1804-1806`（`PrepVfx` 末尾）：
+                //
+                //     effects = effects
+                //         .OrderBy(fx => fx.startTime - fx.startEffectOffset)
+                //         .ThenBy(fx => fx.floor.seqID);
+                //
+                // `OrderBy` 是稳定排序，同格同刻保持 `PrepVfx` 的添加顺序
+                // （即事件数组顺序）。所以键序是：
                 //
                 //     键序 = (Start, Floor, Order)
+                //
+                // **曾经误以为这里是"按格号铺、单指针不排序"（`Update` 里的
+                // `break` 看着像），据此加过一段"前缀累计 Start"的折算。
+                // 那是错的：`PrepVfx` 确实排过序，折算把遮罩件的时间推乱，
+                // `bfbfbf1.png`（`Spcbge0`）该被裁掉却露了出来。已回退。**
                 //
                 // 只用 (Start, Order) 在 China-混 上就会错：格 57 的展开实例
                 // 和格 71 那条同刻（23.0 秒），桶下标恰好把 71 格那条排到前面，
                 // 于是 clone 赢、起点变成 -3，画面是「+3 瞬跳到 -3 再往上爬」；
                 // 原生是 71 格那条赢、起点 +3，平滑往下走。
+                //
+                // **注意 `MoveEvent` 是类（引用类型）**，`state.Events` 与
+                // `taggedEvents` 的桶共享同一个对象。这里只排序引用、不改字段，
+                // 所以安全；任何"改事件字段"的预处理都必须先 `Clone()`，
+                // 否则会污染共用这条事件的其他装饰物（2026-12-02 已踩过一次）。
                 PreviewStableSort.Sort(state.Events, (left, right) =>
                     PreviewEventOrder.Compare(
                         left.Start, left.Floor, left.Order,

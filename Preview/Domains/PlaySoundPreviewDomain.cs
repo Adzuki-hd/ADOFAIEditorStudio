@@ -63,6 +63,28 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// </summary>
         private const float PreScheduleAhead = 0.2f;
 
+        /// <summary>
+        /// 实际使用的预排窗口。
+        ///
+        /// **必须比 `calibration_i` 大。** 原版 `ffxPlaySound` 的音效时刻是
+        ///
+        ///     dsp = dspTimeSongPosZero + startTime / pitch
+        ///
+        /// 而 `dspTimeSongPosZero` 已经被 `calibration_i` 修正过，所以它等价于
+        /// "提前 `calibration_i` 秒排程"。窗口小于这个值，`targetDsp` 就落在
+        /// 过去，`PlayScheduled` 退化成"立即播"，提前量被卡在窗口长度上 ——
+        /// 实测（`calib=0.276`）只剩 190ms，差的那 86ms 就是用户听到的延迟。
+        ///
+        /// 把窗口放到 `|calib| + 0.25`（至少 0.35），`targetDsp` 一定落在未来，
+        /// 提前量才完整。多出来的 0.25 秒是排程余量，不影响响的时刻
+        /// —— `PlayScheduled` 收的是绝对时刻。
+        /// </summary>
+        private static float ScheduleAheadSeconds()
+        {
+            float calibration = Mathf.Abs((float)scrConductor.calibration_i);
+            return Mathf.Max(0.35f, calibration + 0.25f);
+        }
+
         private readonly List<SoundKeyframe> keyframes = new List<SoundKeyframe>();
 
         /// <summary>
@@ -187,7 +209,10 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 // 排到 dsp 时间轴上的**精确时刻**。`PlayScheduled` 收的是
                 // 绝对时刻，所以提前多久调不影响它什么时候响。
                 double remaining = key.StartTime - time;
-                bool shouldSchedule = remaining <= PreScheduleAhead && remaining > -CrossingMaxStep;
+                // 窗口要覆盖 `calibration_i`，否则提前量会卡在窗口长度上
+                // （见 `ScheduleAheadSeconds` 的说明）。
+                bool shouldSchedule = remaining <= ScheduleAheadSeconds()
+                    && remaining > -CrossingMaxStep;
                 if (!shouldSchedule)
                 {
                     continue;
@@ -273,7 +298,23 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
             try
             {
-                // 原样照抄：dspTimeSongPosZero + startTime / pitch
+                // **原版公式：`dspTimeSongPosZero + startTime / pitch`。**
+                //
+                // 这个锚点里已经带了 `calibration_i` 的修正，所以它天然就是
+                // "提前 `calibration_i` 秒排程" —— 那是原版刻意要的输入延迟
+                // 补偿，不是 bug。之前几轮改动（把 `calibration_i` 加回去、
+                // 改用 `songposition_minusi` 做差）都是在纠正这个"偏移"，
+                // 方向全反了，所以一次比一次更晚。
+                //
+                // 真正的问题在预排窗口：窗口 0.2 秒 < calib 0.276 秒，
+                // `targetDsp` 必然落在过去，`PlayScheduled` 退化成"立即播"，
+                // 提前量被截断到 190ms。窗口放大到覆盖 calib 之后
+                // （见 `ScheduleAheadSeconds`），这一项才能完整生效。
+                //
+                // **不要用 `frame.Time` 做差**：那是 `previewClockTime`，
+                // 它故意领先音频时钟最多 20ms（`MaxClockLeadSeconds`）、
+                // 落后 100ms 才硬贴，中间按 8% 每帧缓动追 —— 拿它做差会把
+                // 这条"随时在漂"的误差原样带进音效。
                 dspTime = conductor.dspTimeSongPosZero + sceneTime / pitch;
                 return true;
             }
@@ -346,6 +387,22 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 {
                     return;
                 }
+
+                // **必须把播放起点归零。**
+                //
+                // `AudioManager.MakeSource` 是从对象池 `reusableSources` 复用的
+                // AudioSource，而 `PlayScheduled` 只决定"什么时候开始播"，
+                // **不重置 clip 的播放位置**。上一位使用者留下的 `time` 会让
+                // 这一声从片段中间开始 —— 听感就是**随机延迟**，延迟量等于
+                // 池里那颗 source 上次停在哪；不同谱面池的状态不同，所以
+                // 有的谱面明显、有的听不出。
+                //
+                // 原版 `ffxPlaySound.StartEffect` 在 hitsound 分支显式写了
+                //     audioSource.time = Mathf.Max(value - startEffectOffset, 0f)
+                // 其中 `startEffectOffset = 1.0`、`value` 是 hitsound 偏移
+                // （远小于 1），结果恒为 0。自定义音效分支虽然没写，但同样
+                // 需要归零，否则一样会从中途开始。
+                source.time = 0f;
 
                 if (key.PlayDuration > 0.0)
                 {

@@ -554,6 +554,8 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 }
             }
 
+            // 粒子对拍探针：与原生模式输出同一格式（见 ParticleProbe）。
+            ParticleProbe.Tick("AES", time);
         }
 
         /// <summary>

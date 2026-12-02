@@ -305,7 +305,8 @@ namespace ADOFAIEditorStudio
             mediaGhostTexture = null;
 
             // 排序弹层挂在宿主层上，也要一起摘掉。
-            mediaSortMenuOpen = false;
+            // 先走 `Hide` 把滚轮闸放掉，再摘元素。
+            HideMediaSortMenu();
             if (mediaSortMenu != null && mediaSortMenu.parent != null)
             {
                 mediaSortMenu.parent.Remove(mediaSortMenu);
@@ -961,7 +962,16 @@ namespace ADOFAIEditorStudio
             mediaSortBox.style.position = Position.Absolute;
             mediaSortBox.style.height = MediaHeaderHeight;
             mediaSortBox.style.backgroundColor = UiTheme.Current.SurfaceRaised;
-            Round(mediaSortBox, 4f);
+            // 所有下拉统一描边（用户 2026-12-03 指定 #3A3A3C 1px + 圆角）。
+            mediaSortBox.style.borderLeftWidth = 1f;
+            mediaSortBox.style.borderRightWidth = 1f;
+            mediaSortBox.style.borderTopWidth = 1f;
+            mediaSortBox.style.borderBottomWidth = 1f;
+            mediaSortBox.style.borderLeftColor = UiTheme.Current.FieldBorder;
+            mediaSortBox.style.borderRightColor = UiTheme.Current.FieldBorder;
+            mediaSortBox.style.borderTopColor = UiTheme.Current.FieldBorder;
+            mediaSortBox.style.borderBottomColor = UiTheme.Current.FieldBorder;
+            Round(mediaSortBox, UiRadius.Sm);
             mediaPage.Add(mediaSortBox);
 
             mediaSortLabel = new Label("按时间");
@@ -1855,6 +1865,11 @@ namespace ADOFAIEditorStudio
             mediaSortMenu.style.top = paneY + mediaSortTop + MediaHeaderHeight + 2f;
             mediaSortMenu.style.width = MediaSortWidth;
             RefreshMediaSortMenuRows();
+            if (!mediaSortMenuOpen)
+            {
+                // 弹层开着时滚轮不能穿透去滚左栏 / 参数栏。
+                UiToolkitHost.PushManualWheelBlock();
+            }
             mediaSortBlocker.style.display = DisplayStyle.Flex;
             mediaSortMenu.style.display = DisplayStyle.Flex;
             mediaSortMenuOpen = true;
@@ -1862,7 +1877,11 @@ namespace ADOFAIEditorStudio
 
         private void HideMediaSortMenu()
         {
-            mediaSortMenuOpen = false;
+            if (mediaSortMenuOpen)
+            {
+                mediaSortMenuOpen = false;
+                UiToolkitHost.PopManualWheelBlock();
+            }
             if (mediaSortMenu != null)
             {
                 mediaSortMenu.style.display = DisplayStyle.None;
@@ -1903,11 +1922,20 @@ namespace ADOFAIEditorStudio
 
             mediaSortMenu = new VisualElement { name = "MediaSortMenu" };
             mediaSortMenu.style.position = Position.Absolute;
-            mediaSortMenu.style.backgroundColor = UiTheme.Current.SurfaceOverlay;
+            // 和参数栏的下拉弹层同一套：浮一档的实底 + #3A3A3C 描边。
+            mediaSortMenu.style.backgroundColor = UiTheme.Current.SurfaceRaised;
             mediaSortMenu.style.display = DisplayStyle.None;
             mediaSortMenu.style.paddingTop = 4f;
             mediaSortMenu.style.paddingBottom = 4f;
-            Round(mediaSortMenu, 4f);
+            mediaSortMenu.style.borderLeftWidth = 1f;
+            mediaSortMenu.style.borderRightWidth = 1f;
+            mediaSortMenu.style.borderTopWidth = 1f;
+            mediaSortMenu.style.borderBottomWidth = 1f;
+            mediaSortMenu.style.borderLeftColor = UiTheme.Current.FieldBorder;
+            mediaSortMenu.style.borderRightColor = UiTheme.Current.FieldBorder;
+            mediaSortMenu.style.borderTopColor = UiTheme.Current.FieldBorder;
+            mediaSortMenu.style.borderBottomColor = UiTheme.Current.FieldBorder;
+            Round(mediaSortMenu, UiRadius.Sm);
             layer.Add(mediaSortMenu);
         }
 
@@ -1935,7 +1963,7 @@ namespace ADOFAIEditorStudio
                 selected ? FontStyle.Bold : FontStyle.Normal;
             row.style.unityTextAlign = TextAnchor.MiddleLeft;
             row.style.backgroundColor = selected
-                ? UiTheme.Current.SelectedFill : Color.clear;
+                ? UiTheme.Current.SelectedHoverFill : Color.clear;
 
             Color idle = row.style.backgroundColor.value;
             row.RegisterCallback<MouseEnterEvent>(delegate

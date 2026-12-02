@@ -5,8 +5,9 @@ namespace ADOFAIEditorStudio.Ui
     /// <summary>
     /// 一套主题的全部语义取值。控件只读 <see cref="Current"/>，绝不直接引用 UiPrimitives。
     ///
-    /// 加一套新主题 = 再写一个 UiTheme 实例 + 调一次 <see cref="Select"/>，
-    /// **控件代码一行都不用改**。这是整个 token 分层存在的唯一理由。
+    /// **2026-12-03 起只剩「默认」黑色调一套**（用户要求删掉其余主题包）。
+    /// 字段结构保持原样，控件代码不用改；以后再想加主题，照着
+    /// <see cref="Mono"/> 再写一个实例并加进 <see cref="All"/> 即可。
     /// </summary>
     internal sealed class UiTheme
     {
@@ -103,8 +104,8 @@ namespace ADOFAIEditorStudio.Ui
         /// 第二强调色。这一套里它和主色**是同一个值**。
         ///
         /// 存在的理由只是让"标题/读数"和"按钮/选中"这两类位置各有一个名字，
-        /// 将来想在某一类上分开调色时不必再去改控件。雾蓝这一版刻意只留
-        /// 一个彩色——全屏只有一种蓝，界面才不会花。
+        /// 将来想在某一类上分开调色时不必再去改控件。黑白这一版刻意只留
+        /// 一个彩色——全屏没有彩色，界面才不会花。
         /// </summary>
         internal Color AccentSecondary;
 
@@ -116,9 +117,8 @@ namespace ADOFAIEditorStudio.Ui
         /// <summary>
         /// 危险（删除 / 断开 / 清空）的常态色。
         ///
-        /// 它**必须和主色区分开**。2026-11-26 之前 Dijkstra 这套里
-        /// `FeedbackDanger` 与 `ActionPrimary` 都是 `E8E8E8`，
-        /// 删除按钮和确认按钮长得一模一样 —— 那次改成了真正的红。
+        /// 黑白主题里它**仍然是灰的** —— 这是它「纯灰阶」的定义，靠
+        /// 「更暗 + 边框」和主按钮区分。
         /// </summary>
         internal Color FeedbackDanger;
         internal Color FeedbackDangerHover;
@@ -131,29 +131,24 @@ namespace ADOFAIEditorStudio.Ui
         // ── 品牌渐变（2026-11-06）──────────────────────────────────────────
         /// <summary>
         /// 顶栏 logo（「ADOFAI EDITOR STUDIO」）的左→右三色渐变。
-        /// 用户给的：E60013 → BF442E → 78141B，朱红到暗红。
+        /// 黑白主题里收敛成三档白 → 浅灰 → 中灰，仍然保留三档是为了让渐变
+        /// 那条路在两套主题下走同一段代码。
         /// </summary>
         internal Color[] BrandGradient;
 
         /// <summary>
         /// 面板标题（预览 / 参数 / 媒体 / 时间轴 …）的颜色。
-        /// 用户指定纯色 FB1F07（2026-11-06）。原来是双色渐变，改回单色。
+        /// 黑白主题里是近白。
         /// </summary>
         internal Color HeadingColor;
 
         // ── 阴影 ──────────────────────────────────────────────────────────
         internal Color Shadow;
 
-        /// <summary>完全透明。用于「这一层不再自己画底色」的表面。</summary>
-        private static readonly Color Transparent = new Color(0f, 0f, 0f, 0f);
-
         /// <summary>
-        /// 黑白 —— **默认主题**（用户 2026-11-06 定的）。
+        /// 黑白 —— **默认主题**（用户 2026-11-06 定的，2026-12-03 成为唯一一套）。
         ///
-        /// 就是加暖色之前那一版：纯灰阶，不带任何色相。
-        ///
-        /// **logo 和面板标题也必须是灰的**：它们是两套主题差别最明显的地方，
-        /// 留着红色的话"切到黑白"就只换了个底，看着像没生效。
+        /// 纯灰阶，不带任何色相。logo 和面板标题也是灰的。
         /// </summary>
         internal static readonly UiTheme Mono = new UiTheme
         {
@@ -171,7 +166,6 @@ namespace ADOFAIEditorStudio.Ui
             SurfaceBand = UiPrimitives.Hex("2C2C2E"),
             SurfaceTopBand = UiPrimitives.Hex("151515"),
 
-            // 加暖色之前那一版：正文近白、标题也近白。
             ModuleBorder = UiPrimitives.Hex("2D2D30"),
             PillFill = UiPrimitives.Hex("34343A"),
             PillFillSubtle = UiPrimitives.Hex("26262A"),
@@ -199,8 +193,6 @@ namespace ADOFAIEditorStudio.Ui
             SelectedFill = new Color(1f, 1f, 1f, 0.14f),
             SelectedHoverFill = new Color(1f, 1f, 1f, 0.22f),
 
-            // 黑白主题里危险色**仍然是灰的** —— 这是它「纯灰阶」的定义。
-            // 靠「更暗 + 边框」和主按钮区分，见 UiButtonSkin 的 Danger 变体。
             FeedbackDanger = UiPrimitives.Hex("A8A8A8"),
             FeedbackDangerHover = UiPrimitives.Hex("C4C4C4"),
             FeedbackDangerPressed = UiPrimitives.Hex("8A8A8A"),
@@ -208,9 +200,6 @@ namespace ADOFAIEditorStudio.Ui
             FeedbackWarning = UiPrimitives.Hex("C4C4C4"),
             FeedbackSuccess = UiPrimitives.Hex("FFFFFF"),
 
-            // 品牌渐变收敛成灰阶：三档白 → 浅灰 → 中灰。
-            // 仍然保留**三档**而不是合并成纯白，是为了让渐变那条路
-            // 在两套主题下走同一段代码，不用为黑白再分支。
             BrandGradient = new[]
             {
                 UiPrimitives.Hex("F2F2F2"),
@@ -219,185 +208,35 @@ namespace ADOFAIEditorStudio.Ui
             },
             HeadingColor = UiPrimitives.Hex("F2F2F2"),
 
-            Shadow = Transparent
+            Shadow = new Color(0f, 0f, 0f, 0f)
         };
 
         /// <summary>
-        /// 录音室 —— 暗紫底 + 橙强调（2026-11-26 从配色库里挑的第 5 套）。
-        ///
-        /// 底子取 DAW（音乐工作站）那一族的暗紫，强调色取橙 —— 橙是
-        /// ADOFAI 谱面里最常出现的色，放在 UI 上不和画面抢。
-        ///
-        /// **这一套是「表面可见」的**：`SurfaceRaised` 有实体色（不是透明），
-        /// 次要按钮因此能看出是个按钮。Mono/Ember 那两套继续保持透明底，
-        /// 那是它们原本的设计。
+        /// 按 Id 找主题。只剩一套：认不认识都回落到默认黑。
+        /// 保留这个方法是为了不改调用点，也不让旧配置里的 `"studio"` / `"ember"`
+        /// 把界面搞成一套不存在的颜色。
         /// </summary>
-        internal static readonly UiTheme Studio = new UiTheme
-        {
-            Id = "studio",
-            DisplayName = "录音室",
-
-            SurfacePage = UiPrimitives.Hex("1c1c1e"),
-            SurfacePanel = UiPrimitives.Hex("1B1B30"),
-            SurfaceRaised = UiPrimitives.Hex("27273B"),
-            SurfaceRaisedHover = UiPrimitives.Hex("33334C"),
-            SurfaceRaisedPressed = UiPrimitives.Hex("1E1E30"),
-            SurfaceOverlay = UiPrimitives.Hex("131326"),
-            SurfaceWell = UiPrimitives.Hex("0B0B1B"),
-            SurfaceThumb = UiPrimitives.Hex("27273B"),
-            SurfaceBand = UiPrimitives.Hex("1B1B30"),
-            SurfaceTopBand = UiPrimitives.Hex("1B1B30"),
-
-            ModuleBorder = UiPrimitives.Hex("2D2D30"),
-            PillFill = UiPrimitives.Hex("34343A"),
-            PillFillSubtle = UiPrimitives.Hex("26262A"),
-            PillSelectedFill = UiPrimitives.Hex("3A3A42"),
-            FieldFill = UiPrimitives.Hex("29292C"),
-            FieldBorder = UiPrimitives.Hex("3A3A3C"),
-            FieldPlaceholder = UiPrimitives.Hex("676768"),
-            TextPrimary = UiPrimitives.Hex("F3F3F4"),
-            TextSecondary = UiPrimitives.Hex("A5A49B"),
-            TextMuted = UiPrimitives.Hex("605F55"),
-            TextDisabled = UiPrimitives.Hex("64748B"),
-            TextEmphasis = UiPrimitives.Hex("FFFFFF"),
-            TextOnAccent = UiPrimitives.Hex("0F0F23"),
-
-            BorderHairline = UiPrimitives.Hex("312E81"),
-            BorderStrong = UiPrimitives.Hex("4338CA"),
-            BorderFocus = UiPrimitives.Hex("F97316"),
-
-            ActionPrimary = UiPrimitives.Hex("F97316"),
-            ActionPrimaryHover = UiPrimitives.Hex("EA580C"),
-            ActionPrimaryPressed = UiPrimitives.Hex("C2410C"),
-
-            AccentSecondary = UiPrimitives.Hex("F97316"),
-
-            SelectedFill = UiPrimitives.Hex("2D2D4A"),
-            SelectedHoverFill = UiPrimitives.Hex("3A3A5C"),
-
-            FeedbackDanger = UiPrimitives.Hex("EF4444"),
-            FeedbackDangerHover = UiPrimitives.Hex("DC2626"),
-            FeedbackDangerPressed = UiPrimitives.Hex("B91C1C"),
-            TextOnDanger = UiPrimitives.Hex("FFFFFF"),
-            FeedbackWarning = UiPrimitives.Hex("F59E0B"),
-            FeedbackSuccess = UiPrimitives.Hex("22C55E"),
-
-            BrandGradient = new[]
-            {
-                UiPrimitives.Hex("F97316"),
-                UiPrimitives.Hex("EA580C"),
-                UiPrimitives.Hex("9A3412")
-            },
-            HeadingColor = UiPrimitives.Hex("F97316"),
-
-            Shadow = new Color(0f, 0f, 0f, 0.45f)
-        };
-
-        /// <summary>
-        /// 暖色 —— 2026-11-06 那一套：橙红正文、红色标题、朱红 logo 渐变。
-        /// 用户在设置里手动切过来才用；默认是 <see cref="Mono"/>。
-        /// </summary>
-        internal static readonly UiTheme Ember = new UiTheme
-        {
-            Id = "ember",
-            DisplayName = "烈炎",
-
-            SurfacePage = UiPrimitives.Hex("1c1c1e"),
-            SurfacePanel = UiPrimitives.Hex("151515"),
-            SurfaceRaised = UiPrimitives.Hex("323234"),
-            SurfaceRaisedHover = UiPrimitives.Hex("3A3A40"),
-            SurfaceRaisedPressed = new Color(1f, 1f, 1f, 0.04f),
-            SurfaceOverlay = UiPrimitives.Hex("131313"),
-            SurfaceWell = UiPrimitives.Hex("242428"),
-            SurfaceThumb = UiPrimitives.Hex("2A2A2E"),
-            SurfaceBand = UiPrimitives.Hex("2C2C2E"),
-            SurfaceTopBand = UiPrimitives.Hex("151515"),
-
-            ModuleBorder = UiPrimitives.Hex("2D2D30"),
-            PillFill = UiPrimitives.Hex("34343A"),
-            PillFillSubtle = UiPrimitives.Hex("26262A"),
-            PillSelectedFill = UiPrimitives.Hex("3A3A42"),
-            FieldFill = UiPrimitives.Hex("29292C"),
-            FieldBorder = UiPrimitives.Hex("3A3A3C"),
-            FieldPlaceholder = UiPrimitives.Hex("676768"),
-            TextPrimary = UiPrimitives.Hex("F3F3F4"),
-            TextSecondary = UiPrimitives.Hex("A5A49B"),
-            TextMuted = UiPrimitives.Hex("605F55"),
-            TextDisabled = UiPrimitives.Hex("5C5C5C"),
-            TextEmphasis = UiPrimitives.Hex("FFFFFF"),
-            TextOnAccent = UiPrimitives.Hex("151515"),
-
-            BorderHairline = new Color(1f, 1f, 1f, 0.08f),
-            BorderStrong = UiPrimitives.Hex("8A8A8A"),
-            BorderFocus = UiPrimitives.Hex("FFFFFF"),
-
-            ActionPrimary = UiPrimitives.Hex("E8E8E8"),
-            ActionPrimaryHover = UiPrimitives.Hex("FFFFFF"),
-            ActionPrimaryPressed = UiPrimitives.Hex("C4C4C4"),
-
-            AccentSecondary = UiPrimitives.Hex("E8E8E8"),
-
-            SelectedFill = new Color(1f, 1f, 1f, 0.14f),
-            SelectedHoverFill = new Color(1f, 1f, 1f, 0.22f),
-
-            // 危险色保留一点暖红 —— 这一套本来就是暖色主题，红不算破格。
-            FeedbackDanger = UiPrimitives.Hex("D9534F"),
-            FeedbackDangerHover = UiPrimitives.Hex("E86B67"),
-            FeedbackDangerPressed = UiPrimitives.Hex("B03A36"),
-            TextOnDanger = UiPrimitives.Hex("FFFFFF"),
-            FeedbackWarning = UiPrimitives.Hex("C4C4C4"),
-            FeedbackSuccess = UiPrimitives.Hex("FFFFFF"),
-
-            BrandGradient = new[]
-            {
-                UiPrimitives.Hex("E60013"),
-                UiPrimitives.Hex("BF442E"),
-                UiPrimitives.Hex("78141B")
-            },
-            HeadingColor = UiPrimitives.Hex("FB1F07"),
-
-            Shadow = Transparent
-        };
-
-        /// <summary>按 Id 找主题；找不到返回 null（调用方负责回落到默认）。</summary>
         internal static UiTheme ById(string id)
         {
-            if (string.Equals(id, Mono.Id, System.StringComparison.OrdinalIgnoreCase))
-            {
-                return Mono;
-            }
-            if (string.Equals(id, Ember.Id, System.StringComparison.OrdinalIgnoreCase))
-            {
-                return Ember;
-            }
-            if (string.Equals(id, Studio.Id, System.StringComparison.OrdinalIgnoreCase))
-            {
-                return Studio;
-            }
-            return null;
+            return Mono;
         }
 
         /// <summary>
-        /// 全部可选主题，顺序即设置里下拉的显示顺序。
-        ///
-        /// 加一套新主题 = 在 <see cref="All"/> 里加一项，两处下拉
-        /// （uGUI 设置页与 UITK 设置窗）都从这份表取 —— 不各自写一份数组，
-        /// 否则加第三套时必有一处漏掉。
+        /// 全部可选主题。现在只有一套；保留数组形状，调用点不用改。
         /// </summary>
-        internal static readonly UiTheme[] All = { Mono, Studio, Ember };
+        internal static readonly UiTheme[] All = { Mono };
 
         private static UiTheme current;
 
-        /// <summary>当前主题。**默认录音室**（用户 2026-11-26 挑的第 5 套）。</summary>
+        /// <summary>当前主题。只剩默认黑白。</summary>
         internal static UiTheme Current
         {
-            get { return current ?? (current = Studio); }
+            get { return current ?? (current = Mono); }
         }
 
         /// <summary>
         /// 切换主题。**调用方必须重建整个工作台** —— 颜色是在建控件那一刻
         /// 读进去的，改 `Current` 不会让已经建好的控件变色。
-        /// 见 `EditorStudioOverlay.RebuildWorkbench()`。
         /// </summary>
         internal static void Select(UiTheme theme)
         {

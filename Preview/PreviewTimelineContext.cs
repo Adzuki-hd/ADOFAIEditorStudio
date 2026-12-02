@@ -50,6 +50,30 @@ namespace ADOFAIEditorStudio.Preview
         private readonly int eventSignature;
         private readonly int decorationSignature;
 
+        /// <summary>
+        /// 原版烘焙好的事件起始时间（`ffxPlusBase.startTime`），按源事件分组。
+        ///
+        /// **为什么不再自己算**：原生 `ApplyEventsToFloors` 已经把每个事件
+        /// （含 `RepeatEvents` 的每个副本）变成格上的效果组件，`SetStartTime`
+        /// 按它那套 `bpm × speed` 烤好了绝对秒数。求值器再用
+        /// `levelData.bpm × floor.speed` 重算一次，只要有一处折算和原版不同，
+        /// 就会差出零点几秒 —— 实测（NeruNeru-Chan travels to the Luminous
+        /// Stars，916 格）一条 `RepeatEvents` 副本因此落到 1093 的
+        /// `visible: false` 之后 0.14 秒，把已经藏掉的光斑又放回画面。
+        ///
+        /// 能对上原版效果对象的事件一律直接用烘焙值；对不上的
+        /// （`AddDecoration`、`Pause` 这类不产生效果的）保留公式结果。
+        /// 目前只对 `MoveDecorations` 启用：它的可见性/不透明度是"最后一条
+        /// 已开始事件说了算"，对几十分之一秒的偏差最敏感，而其他域先保持
+        /// 现有行为，避免一次改动波及全部通道。
+        /// </summary>
+        private readonly Dictionary<LevelEvent, List<double>> bakedStartTimes
+            = new Dictionary<LevelEvent, List<double>>();
+
+        /// <summary>每个源事件已经消费了几个烘焙值（与 `plusEffects` 的顺序对齐）。</summary>
+        private readonly Dictionary<LevelEvent, int> bakedStartCursor
+            = new Dictionary<LevelEvent, int>();
+
         internal PreviewTimelineContext(scnEditor editor)
         {
             Editor = editor;
@@ -99,6 +123,9 @@ namespace ADOFAIEditorStudio.Preview
                 floorTravelAngle[i] = floorBpm[i] * 3d
                     * (floor.NextEntryTime - floor.EntryTime);
             }
+
+            // 原版烘焙的起始时间要在建索引之前收齐 —— 事件快照会直接用它。
+            CollectBakedStartTimes(editor.floors);
 
             int sequence = 0;
             long afterTables = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -607,6 +634,77 @@ namespace ADOFAIEditorStudio.Preview
             return Mathf.Clamp(floor, 0, floors.Length - 1);
         }
 
+        /// <summary>
+        /// 把原版烘焙好的起始时间按源事件收集起来。
+        ///
+        /// 顺序必须与 `ApplyEventsToFloors` 创建效果对象的顺序一致：按格号
+        /// 遍历 `floor.plusEffects`，同格内按列表顺序。原版对 `RepeatEvents`
+        /// 的每个副本都单独建一个组件，所以同一事件的多个副本在这个列表里
+        /// 是连续的，和 `AddEventsToIndex` 里「原件 + rep 1..N」的顺序对齐。
+        ///
+        /// `sourceLevelEvent` 是原版 `LevelEvent` 的引用，AES 的事件快照
+        /// 也持有同一个对象，所以直接按引用分组即可，不需要格号/序号匹配。
+        /// </summary>
+        private void CollectBakedStartTimes(IList<scrFloor> floorsSource)
+        {
+            if (floorsSource == null)
+            {
+                return;
+            }
+            for (int i = 0; i < floorsSource.Count; i++)
+            {
+                scrFloor floor = floorsSource[i];
+                if (floor == null || floor.plusEffects == null)
+                {
+                    continue;
+                }
+                for (int j = 0; j < floor.plusEffects.Count; j++)
+                {
+                    ffxPlusBase effect = floor.plusEffects[j];
+                    if (effect == null || effect.sourceLevelEvent == null)
+                    {
+                        continue;
+                    }
+                    List<double> list;
+                    if (!bakedStartTimes.TryGetValue(effect.sourceLevelEvent, out list))
+                    {
+                        list = new List<double>(4);
+                        bakedStartTimes.Add(effect.sourceLevelEvent, list);
+                    }
+                    list.Add(effect.startTime);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 按顺序取一个烘焙好的起始时间；取不到返回 false，调用方保留公式结果。
+        ///
+        /// 每个源事件独立消费自己的游标，所以即使某个事件的副本数量对不上，
+        /// 也只会影响它自己，不会让别的装饰物拿到错位的时间。
+        /// </summary>
+        private bool TryTakeBakedStartTime(LevelEvent source, out double startTime)
+        {
+            startTime = 0d;
+            if (source == null)
+            {
+                return false;
+            }
+            List<double> list;
+            if (!bakedStartTimes.TryGetValue(source, out list) || list.Count == 0)
+            {
+                return false;
+            }
+            int cursor;
+            bakedStartCursor.TryGetValue(source, out cursor);
+            if (cursor >= list.Count)
+            {
+                return false;
+            }
+            bakedStartCursor[source] = cursor + 1;
+            startTime = list[cursor];
+            return true;
+        }
+
         private void AddEventsToIndex(IList<LevelEvent> source, ref int sequence)
         {
             if (source == null)
@@ -627,6 +725,15 @@ namespace ADOFAIEditorStudio.Preview
                 PreviewEventSnapshot snapshot = new PreviewEventSnapshot(levelEvent, currentSequence);
                 snapshot.StartTime = CalculateEventStartTime(snapshot);
                 snapshot.Duration = CalculateEventDuration(snapshot);
+                // `MoveDecorations` 的可见性/不透明度是「最后一条已开始事件
+                // 说了算」，对起始时间的几十毫秒偏差最敏感 —— 优先用原版
+                // `ffxPlusBase.startTime` 的烘焙值（见字段说明）。
+                double bakedStart;
+                if (levelEvent.eventType == LevelEventType.MoveDecorations
+                    && TryTakeBakedStartTime(levelEvent, out bakedStart))
+                {
+                    snapshot.StartTime = bakedStart;
+                }
                 AddEventToBucket(snapshot);
 
                 // RepeatEvents：原生 ApplyEvent 循环把作者写的一个
@@ -712,6 +819,14 @@ namespace ADOFAIEditorStudio.Preview
                     float degrees = eventAngleOffset + offsetDegrees;
                     expanded.StartTime = Mathf.Max(0f, Convert.ToSingle(targetEntryTime)
                         + degrees / 180f * 60f / GetFloorBpm(floors[targetFloor]));
+                    // 展开副本的顺序与 `plusEffects` 里同一事件的连续效果对齐，
+                    // 所以游标取到的就是这条副本原版烤出来的时间。
+                    double expandedBaked;
+                    if (levelEvent.eventType == LevelEventType.MoveDecorations
+                        && TryTakeBakedStartTime(levelEvent, out expandedBaked))
+                    {
+                        expanded.StartTime = expandedBaked;
+                    }
                     AddEventToBucket(expanded);
 
                     if (IsSoloType(snapshot.EventType))

@@ -44,9 +44,11 @@ namespace ADOFAIEditorStudio
             Settings = ModSettings.Load<Settings>(modEntry);
             // **主题必须在建任何 UI 之前定下来。** 颜色是建控件那一刻读进去的，
             // 之后改 `UiTheme.Current` 不会让已经建好的控件变色。
-            Ui.UiTheme.Select(Ui.UiTheme.ById(Settings.UiThemeId) ?? Ui.UiTheme.Studio);
+            // 2026-12-03 起只剩「默认」黑色调一套，不再读旧配置里的 `UiThemeId`。
+            Ui.UiTheme.Select(Ui.UiTheme.Mono);
             modEntry.OnToggle = OnToggle;
             modEntry.OnUnload = OnUnload;
+            modEntry.OnUpdate = OnUpdate;
             EditorPlaybackBridge.InstallInputPatch();
             // 版本闸门。低于清单要求的 min 就自动下载新版、
             // 覆盖、重启游戏，用户不用做任何事。
@@ -64,6 +66,17 @@ namespace ADOFAIEditorStudio
         /// 用户按过 `Ctrl+Alt+S`（或者菜单里的「保存工程」）的话这儿是空操作 ——
         /// 只有真存在未保存改动时才写。
         /// </summary>
+        /// <summary>
+        /// UMM 的每帧回调（与 UI 可见性无关）。
+        ///
+        /// 目前只用来驱动粒子对拍探针：它必须能读到**全屏预览**时的粒子状态，
+        /// 而 `EditorPlaybackBridge.TickPreview` 只在工作台可见时才被调用。
+        /// </summary>
+        private static void OnUpdate(ModEntry modEntry, float deltaTime)
+        {
+            Preview.ParticleProbe.TickFromConductor();
+        }
+
         private static bool OnUnload(ModEntry modEntry)
         {
             // 同上：关游戏也要把物理模式还给引擎。
@@ -368,10 +381,8 @@ namespace ADOFAIEditorStudio
         public float DecorationScrollSensitivity = 1f;
 
         /// <summary>
-        /// 界面主题 Id。空 = 默认（黑白）。
-        ///
-        /// 现有两套（见 `UiTheme.Mono` / `UiTheme.Ember`）：`"mono"` 黑白、
-        /// `"ember"` 暖色。**存 Id 不存枚举**，以后加主题不用改存档格式。
+        /// **已废弃（2026-12-03）**：只剩「录音室」一套主题，这个字段不再被读。
+        /// 保留只为旧 `Settings.xml` 里带的值不把反序列化搞乱。
         /// </summary>
         public string UiThemeId = string.Empty;
 

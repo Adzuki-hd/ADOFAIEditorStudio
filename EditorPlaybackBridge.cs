@@ -919,6 +919,17 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>
+        /// 求值器是否正在接管画面。
+        ///
+        /// 粒子对拍探针要靠它分流：接管时由求值器域自己输出，
+        /// 否则走原生那一路（见 `ParticleProbe.TickFromConductor`）。
+        /// </summary>
+        internal static bool IsEvaluatorOwned
+        {
+            get { return evaluatorOwnedActive; }
+        }
+
+        /// <summary>
         /// 求值器实际被驱动的那个时钟。预览时钟运行时，
         /// 每帧都会从 conductor 重读，所以把它和 conductor 的值并排记录，
         /// 就能看出抖动的场景时钟是传到了求值器，还是被滤掉了。
@@ -1186,6 +1197,18 @@ namespace ADOFAIEditorStudio
             HandoffProbe.Tick();
             TickHandoffWatch();
             ClearParticlesOnTeleport();
+
+            // 粒子对拍探针：原生播放时输出与求值器同格式的状态。
+            // 求值器接管（`evaluatorOwnedActive`）时由 `ParticlePreviewDomain`
+            // 自己输出，所以这里只走原生那一路，两边不会重复也不会漏。
+            if (!evaluatorOwnedActive)
+            {
+                scrConductor liveConductor = scrConductor.instance;
+                if (liveConductor != null)
+                {
+                    ParticleProbe.Tick("NATIVE", (float)liveConductor.songposition_minusi);
+                }
+            }
             // 启动窗口的逐帧快照，这样从尚未提交的 transport
             // 画出来的画面能作为数据看见，而不是靠推断。
             LogTrackBWindowFrame();

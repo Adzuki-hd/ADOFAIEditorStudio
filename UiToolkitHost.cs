@@ -38,6 +38,26 @@ namespace ADOFAIEditorStudio
         private static bool failed;
         private static string lastError;
 
+        /// <summary>
+        /// 手动滚轮的临时闸门。滚轮是我们每帧读 `Input.mouseScrollDelta` 自己推的，
+        /// **UITK 的透明遮罩挡不住它** —— 下拉弹层打开时不加这道闸，
+        /// 滚轮会穿透弹层继续滚下面的参数栏。
+        /// </summary>
+        private static int manualWheelBlockers;
+
+        internal static void PushManualWheelBlock()
+        {
+            manualWheelBlockers++;
+        }
+
+        internal static void PopManualWheelBlock()
+        {
+            if (manualWheelBlockers > 0)
+            {
+                manualWheelBlockers--;
+            }
+        }
+
         internal static bool IsReady
         {
             get { return document != null && document.rootVisualElement != null; }
@@ -230,6 +250,76 @@ namespace ADOFAIEditorStudio
         /// 打在 `TextField` 或它的 `__input` 容器上都不生效 ——
         /// 这就是「输入文字但显示不出来」的原因。
         /// </summary>
+        /// <summary>
+        /// 统一的勾选框：18×18、4 圆角。
+        ///
+        /// **未勾选也必须有可见的边框。** 原来只给一块 `SurfaceWell` 深底，
+        /// 在参数栏的深色面板上几乎看不见（用户原话「跟隐身一样」）。
+        /// 现在未勾选 = 深底 + `FieldBorder` 描边；勾选 = 选中紫 + 亮边框 + 勾。
+        /// 悬停时边框提亮成 `BorderFocus`，明确告诉用户这里能点。
+        /// </summary>
+        internal static VisualElement MakeCheckBox(bool on, bool enabled)
+        {
+            VisualElement box = new VisualElement();
+            box.style.width = 18f;
+            box.style.height = 18f;
+            box.style.flexShrink = 0f;
+            box.style.alignItems = Align.Center;
+            box.style.justifyContent = Justify.Center;
+            box.pickingMode = PickingMode.Position;
+            float radius = 4f;
+            box.style.borderTopLeftRadius = radius;
+            box.style.borderTopRightRadius = radius;
+            box.style.borderBottomLeftRadius = radius;
+            box.style.borderBottomRightRadius = radius;
+            box.style.borderLeftWidth = 1f;
+            box.style.borderRightWidth = 1f;
+            box.style.borderTopWidth = 1f;
+            box.style.borderBottomWidth = 1f;
+
+            Color idleBorder = on
+                ? UiTheme.Current.BorderStrong : UiTheme.Current.FieldBorder;
+            box.style.backgroundColor = on
+                ? UiTheme.Current.SelectedHoverFill : UiTheme.Current.SurfaceWell;
+            box.style.borderLeftColor = idleBorder;
+            box.style.borderRightColor = idleBorder;
+            box.style.borderTopColor = idleBorder;
+            box.style.borderBottomColor = idleBorder;
+
+            if (on)
+            {
+                Label tick = new Label("✓");
+                tick.style.fontSize = 12f;
+                tick.style.color = UiTheme.Current.TextPrimary;
+                tick.style.unityTextAlign = TextAnchor.MiddleCenter;
+                tick.pickingMode = PickingMode.Ignore;
+                box.Add(tick);
+            }
+
+            if (!enabled)
+            {
+                box.style.opacity = 0.5f;
+                return box;
+            }
+
+            Color hotBorder = UiTheme.Current.BorderFocus;
+            box.RegisterCallback<MouseEnterEvent>(delegate
+            {
+                box.style.borderLeftColor = hotBorder;
+                box.style.borderRightColor = hotBorder;
+                box.style.borderTopColor = hotBorder;
+                box.style.borderBottomColor = hotBorder;
+            });
+            box.RegisterCallback<MouseLeaveEvent>(delegate
+            {
+                box.style.borderLeftColor = idleBorder;
+                box.style.borderRightColor = idleBorder;
+                box.style.borderTopColor = idleBorder;
+                box.style.borderBottomColor = idleBorder;
+            });
+            return box;
+        }
+
         internal static void StyleTextField(TextField field)
         {
             if (field == null)
@@ -258,6 +348,24 @@ namespace ADOFAIEditorStudio
             field.style.fontSize = 13f;
             field.style.paddingLeft = 6f;
             field.style.paddingRight = 6f;
+
+            // ── 文字垂直居中 ──
+            //
+            // 没有主题样式表时，输入层 `__input` 按**内容高度**贴在 TextField 顶部。
+            // 24 高的框里，13 号字只占上面十几像素 —— 文字整体偏上，
+            // 和旁边 `MiddleLeft` 的 Label（非编辑态的标签胶囊）对不齐。
+            // 让输入层撑满高度并在垂直方向居中；单行输入框都适用。
+            VisualElement input = field.Q(className: TextField.inputUssClassName);
+            if (input != null)
+            {
+                // 明确写成纵向：`justifyContent` 只在主轴上生效，
+                // 不写方向的话换一个默认值就变成「水平居中」了。
+                input.style.flexDirection = FlexDirection.Column;
+                input.style.flexGrow = 1f;
+                input.style.justifyContent = Justify.Center;
+                input.style.paddingTop = 0f;
+                input.style.paddingBottom = 0f;
+            }
 
             TextElement text = FieldTextElement(field);
             if (text != null)
@@ -463,6 +571,17 @@ namespace ADOFAIEditorStudio
         /// </summary>
         internal static Action MakeManualWheel(ScrollView scroll, float step)
         {
+            return MakeManualWheel(scroll, step, false);
+        }
+
+        /// <summary>
+        /// 同上，`bypassBlock = true` 时**不受弹层闸门影响**。
+        ///
+        /// 弹层自己的列表就靠它：弹层打开时背景滚动区被闸住，
+        /// 但弹层里的长列表（缓速几十项）还得能用滚轮滚。
+        /// </summary>
+        internal static Action MakeManualWheel(ScrollView scroll, float step, bool bypassBlock)
+        {
             if (scroll == null)
             {
                 return null;
@@ -470,6 +589,11 @@ namespace ADOFAIEditorStudio
 
             return delegate
             {
+                // 弹层打开时统一停掉背景滚动区（见 `PushManualWheelBlock`）。
+                if (!bypassBlock && manualWheelBlockers > 0)
+                {
+                    return;
+                }
                 if (scroll.panel == null)
                 {
                     return;
