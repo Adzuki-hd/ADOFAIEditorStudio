@@ -320,26 +320,11 @@ namespace ADOFAIEditorStudio
         private static void BuildGeneralPage(VisualElement page)
         {
             // ── 三个设置项 ────────────────────────────────────────
-            AddChoiceRow(page, "时间轴排版",
-                "固定：按事件类型自动分层，自由：行号完全由你拖。",
-                new[] { "固定", "自由" },
-                delegate
-                {
-                    return Main.Settings != null && Main.Settings.FixedTimelineLayout ? 0 : 1;
-                },
-                delegate (int index)
-                {
-                    if (Main.Settings == null)
-                    {
-                        return;
-                    }
-                    Main.Settings.FixedTimelineLayout = index == 0;
-                    Main.SaveSettings();
-                    if (Main.Overlay != null)
-                    {
-                        Main.Overlay.ApplyLayoutModeFromUiToolkit(index == 0);
-                    }
-                });
+            // 「时间轴排版：固定 / 自由」已删除（2026-12-06）。
+            //
+            // 它唯一的作用是"切换后要不要重排"，而缩放触发的重排已经被删掉，
+            // 排版现在只由「打开谱面」和「工程 → 重置时间轴排版」决定 ——
+            // 这个开关切了也没有任何可见效果。
 
             // 2026-12-03：只剩「录音室」一套主题，主题设置在用户要求下移除。
 

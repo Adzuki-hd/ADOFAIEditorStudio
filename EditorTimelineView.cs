@@ -11589,10 +11589,10 @@ private static float MinimumPixelsPerSecond
             }
             Main.Settings.FixedTimelineLayout = fixedLayout;
             Main.SaveSettings();
-            if (fixedLayout)
-            {
-                RepackRowsByTypePriority();
-            }
+            // **切模式不再重排**（2026-12-06）。固定 / 自由这个开关已经删了，
+            // 但 Ctrl+L 和标题行按钮还可能走到这里 —— 保留它们的"翻转"语义，
+            // 不保留"翻转即重排"（那会让排版又变成"随手一按就变"）。
+            // 真要重排请用「工程 → 重置时间轴排版」。
             if (Main.Overlay != null)
             {
                 Main.Overlay.SetTransientStatus(fixedLayout

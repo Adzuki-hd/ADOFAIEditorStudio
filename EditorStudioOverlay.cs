@@ -3963,9 +3963,9 @@ namespace ADOFAIEditorStudio
             // 开关本体照参数栏那套「生效」开关搭：46×22 的轨道 + 16 的方块，
             // 亮 = 开、暗 = 关。**不用两个文字按钮** —— 那读起来像两条命令，
             // 而这个东西始终只有一个状态。
-            AddSettingsSwitch(settingsGeneralPage, "时间轴排版", 0f, "固定", "自由",
-                delegate { return Main.Settings != null && Main.Settings.FixedTimelineLayout; },
-                ApplyLayoutMode);
+            // 「时间轴排版：固定 / 自由」已删除（2026-12-06）—— 见
+            // `UiToolkitSettingsWindow.BuildGeneralPage` 里那段说明。
+            // 排版不再由"模式"决定，只由「打开谱面 / 重置时间轴排版」决定。
 
             // 2026-12-03：主题只剩「录音室」一套，主题设置项按用户要求移除。
 
