@@ -374,14 +374,31 @@ namespace ADOFAIEditorStudio
                 });
         }
 
-        /// <summary>「偏好」页：暂时没有内容，留一句说明。</summary>
+        /// <summary>「偏好」页。</summary>
         private static void BuildPrefsPage(VisualElement page)
         {
-            Label note = new Label("偏好暂时不收任何东西。");
-            note.style.fontSize = 13f;
-            note.style.color = UiTheme.Current.TextMuted;
-            note.style.whiteSpace = WhiteSpace.Normal;
-            page.Add(note);
+            AddChoiceRow(page, "自动重排 actions 顺序",
+                "开：改行号（拖块上下 / 键盘移行 / 模块推挤）之后，内存里的谱面事件顺序"
+                + "立刻按同格行号重排 —— 保存谱面时就是时间轴看到的上下顺序，"
+                + "不用再手动点「写回 actions 顺序」。"
+                + "关：改行号只影响排版，不动谱面。"
+                + "（自动装箱和缩放重排也会改行号，等排版重置功能对齐后再收细。）",
+                // **左关右开** —— 全项目开关的统一约定，别写反。
+                new[] { "关", "开" },
+                delegate
+                {
+                    // 设置还没读出来时按开启处理 —— 和服务端默认值一致。
+                    return Main.Settings == null || Main.Settings.AutoActionOrder ? 1 : 0;
+                },
+                delegate (int index)
+                {
+                    if (Main.Settings == null)
+                    {
+                        return;
+                    }
+                    Main.Settings.AutoActionOrder = index == 1;
+                    Main.SaveSettings();
+                });
         }
 
         /// <summary>「开发者」页：探针和遮罩逃生通道。</summary>
@@ -796,12 +813,22 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>开关行：标签 + 说明在左，开/关两个分段按钮在右。</summary>
+        /// <summary>
+        /// 一行「开 / 关」开关。
+        ///
+        /// **左关右开** —— 全项目统一约定（2026-12-06 用户定）。
+        ///
+        /// 原来这里写的是 `{ "开", "关" }`，于是所有走这个方法的开关左右都反着：
+        /// 左边是「开」、右边是「关」，想关掉要往右点 —— 和人的直觉相反。
+        /// 参数栏的 `UiToolkitInspector.BuildBool` 一直是 `{ "关", "开" }`，
+        /// 两处不一致，这里对齐到参数栏那一套。
+        /// </summary>
         private static void AddSwitchRow(VisualElement parent, string title, string note,
             Func<bool> read, Action<bool> write)
         {
-            AddChoiceRow(parent, title, note, new[] { "开", "关" },
-                delegate { return read() ? 0 : 1; },
-                delegate (int index) { write(index == 0); });
+            AddChoiceRow(parent, title, note, new[] { "关", "开" },
+                delegate { return read() ? 1 : 0; },
+                delegate (int index) { write(index == 1); });
         }
 
         private static void BuildNavItem(VisualElement parent, string text, int index)

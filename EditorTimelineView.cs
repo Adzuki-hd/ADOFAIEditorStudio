@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using ADOFAI;
@@ -12,7 +12,10 @@ using UnityEngine.UI;
 
 namespace ADOFAIEditorStudio
 {
-    internal sealed class EditorTimelineView : MonoBehaviour, IScrollHandler, IPointerDownHandler, IPointerUpHandler, IBeginDragHandler, IDragHandler, IEndDragHandler
+    internal sealed class EditorTimelineView : MonoBehaviour, IScrollHandler,
+        IPointerDownHandler, IPointerUpHandler,
+        IPointerMoveHandler, IPointerExitHandler,
+        IBeginDragHandler, IDragHandler, IEndDragHandler
     {
         private enum TimelineLane
         {
@@ -74,31 +77,6 @@ namespace ADOFAIEditorStudio
             internal int DisplayRow;
         }
 
-        private sealed class TimelineMarker
-        {
-            internal GameObject GameObject;
-            internal RectTransform Rect;
-            /// <summary>
-            /// 块底色。用 `Graphic` 而不是 `Image` —— 现在是矢量圆角组件
-            /// （`UiShapeGraphic`），尺寸变了要按新宽高重画圆角。
-            /// </summary>
-            internal Graphic Background;
-            internal EaseCurveImage Curve;
-            /// <summary>上一次绑的曲线数组。同一个数组不重复 SetCurve。</summary>
-            internal float[] CurveValues;
-            internal Image Icon;
-            internal TextMeshProUGUI Label;
-            // 精确选中时点亮的白色描边。常驻对象，只切换显隐，
-            // 尺寸由 BindMarker 按当前行高写——ALT+滚轮改行高后
-            // 下一帧就跟上。
-            internal Image Outline;
-            // 拖动交互。挂在块上，随池复用，所以创建一次就够。
-            internal TimelineBlockDrag Drag;
-            internal TimelineItem Item;
-            /// <summary>当前绑定的块 ID（-1 = 没绑）。回收时用它摘掉旧映射。</summary>
-            internal int BoundBlockId = -1;
-        }
-
         private struct RowInterval
         {
             internal float StartTime;
@@ -106,476 +84,7 @@ namespace ADOFAIEditorStudio
             internal TimelineItem Item;
         }
 
-        /// <summary>
-        /// 事件块的直接操作：左键拖块身改开始时间，瞄准左右边缘拖拽改时长。
-        ///
-        /// 做成 EditorTimelineView 的嵌套类，是为了能直接用
-        /// TimelineMarker / TimelineItem —— 两者都是这个类的私有嵌套类型，
-        /// 放到外面就得把可见性放宽，为了一个交互细节不值得。
-        ///
-        /// **只实现拖动相关的接口，不实现 IPointerDownHandler。**
-        /// marker 身上已经有一个 Button，它的 OnPointerDown 会 eventData.Use()。
-        /// Unity 派发 pointerDown 时，即使父级有处理器也会照常执行
-        /// （ExecuteHierarchy 会在第一个命中对象上把该接口的所有组件跑完），
-        /// 所以加一个自己的 IPointerDownHandler 并不能拦住
-        /// EditorTimelineView.OnPointerDown，只会多一处要协调的状态。
-        /// 而 IBeginDragHandler 是沿父链查找的：marker 自己实现了，
-        /// 视图的 OnBeginDrag 就不会被调用，这正是我们要的切入点。
-        /// 代价是按下点落在块上时视图什么也收不到，所以中键要由这里
-        /// 显式转交回去（见 OnBeginDrag 开头那段）。
-        /// </summary>
-        private sealed class TimelineBlockDrag : MonoBehaviour,
-            IPointerMoveHandler, IPointerExitHandler,
-            IBeginDragHandler, IDragHandler, IEndDragHandler
-        {
-            private enum Mode
-            {
-                None,
-                Move,
-                ResizeLeft,
-                ResizeRight
-            }
-
-            /// <summary>边缘多宽算「贴边」，够宽才好瞄准。</summary>
-            private const float EdgeZone = 6f;
-            /// <summary>拖出这个像素数才算拖动，避免点击时手抖被当成拖动。</summary>
-            private const float DragThreshold = 3f;
-
-            private EditorTimelineView view;
-            private TimelineMarker marker;
-
-            private Mode mode = Mode.None;
-            private bool dragging;
-            private float originalStartTime;
-            private float originalDuration;
-
-            internal void Initialize(EditorTimelineView owner, TimelineMarker target)
-            {
-                view = owner;
-                marker = target;
-            }
-
-            // ---------------------------------------------------------- 指针形状
-
-            public void OnPointerMove(PointerEventData eventData)
-            {
-                if (view == null || marker == null || marker.Item == null || dragging)
-                {
-                    return;
-                }
-
-                bool onLeftEdge;
-                bool onRightEdge;
-                DetectEdges(eventData.position, out onLeftEdge, out onRightEdge);
-                view.ApplyBlockDragCursor(onLeftEdge, onRightEdge);
-            }
-
-            public void OnPointerExit(PointerEventData eventData)
-            {
-                if (!dragging)
-                {
-                    view.RestoreCursor();
-                }
-            }
-
-            // ---------------------------------------------------------- 拖动
-
-            public void OnBeginDrag(PointerEventData eventData)
-            {
-                // 诊断：进这一帧时按没按 Ctrl、哪个键。用来对齐 OnEndDrag 那条。
-                if (Main.Settings != null && Main.Settings.VerboseDiagnostics)
-                {
-                    Main.Logger.Log("[TimelineDrag] marker.OnBeginDrag button=" + eventData.button
-                        + " ctrl=" + MarqueeModifierHeld
-                        + " marqueeActive=" + (view != null && view.MarqueeActive));
-                }
-
-                mode = Mode.None;
-                dragging = false;
-
-                // **按着 Ctrl 时不拖块** —— 那是在框选。
-                //
-                // 而且必须在这里把框选**接手过来**。块身上挂着 Button，而
-                // Button 自己就实现了 IPointerDownHandler，从块上按下时事件
-                // 被它吃掉 —— 视图的 OnPointerDown / OnDrag / OnPointerUp
-                // 一个都收不到，那条"视图自己拉框"的路压根没开始。
-                // 所以三个回合都得由这里转交（见下面 OnDrag / OnEndDrag）。
-                if (MarqueeModifierHeld)
-                {
-                    if (view != null)
-                    {
-                        view.MarqueeFromMarkerBegin(eventData);
-                    }
-                    return;
-                }
-
-                // 中键不是拖块的，是平移时间轴的。这里必须转交出去。
-                //
-                // 事件系统是按「按下点」去找拖拽处理者的（GetEventHandler 从
-                // pointerPress 沿父链往上找第一个实现 IDragHandler 的物体），
-                // 所以中键落在块身上时找到的是 marker，视图自己的 OnBeginDrag
-                // 根本不会被调用——它的中键平移也就无从触发，表现为
-                // 「在块上按中键拖不动」。落在空白处时链上只有视图，
-                // 于是照常平移，这正是不对称的来源。
-                //
-                // 借用视图那条现成的路径，不自己另写一套平移逻辑。
-                // 放在 marker 判空之前：平移跟这块还在不在没关系。
-                if (eventData.button == PointerEventData.InputButton.Middle)
-                {
-                    // 块身上挂着 Button，按下点又在它身上，所以事件系统
-                    // 认为这也可能是一次点击——拖动结束后会把 click
-                    // 派发给它，平移一次就顺手选中一个事件，参数栏跟着跳。
-                    // 拖过就算平移，点击在此作废。
-                    eventData.eligibleForClick = false;
-                    if (view != null)
-                    {
-                        view.OnBeginDrag(eventData);
-                    }
-                    return;
-                }
-
-                if (view == null || marker == null || marker.Item == null)
-                {
-                    return;
-                }
-
-                if (eventData.button != PointerEventData.InputButton.Left)
-                {
-                    return;
-                }
-
-                TimelineItem item = marker.Item;
-                if (item.Event == null)
-                {
-                    return;
-                }
-
-                // **拖一个属于模块的块 = 拖整个模块。**
-                //
-                // 用户要的语义：分组之后"左键拖动不再拖动事件块，而是拖整个模块"。
-                // 块身上挂着 Button 和这个拖动组件，从块上按下时事件被它们吃掉，
-                // 视图那条 OnPointerDown 根本收不到 —— 所以必须在**这里**转交，
-                // 否则在块上拖就还是只拖那一个块。
-                //
-                // 例外有两条：
-                //   · **按住 Shift 拖** = 把这一块单独拖出来，不动整个模块
-                //     （用户要的："shift+左键拖就能拖出来"）；
-                //   · 双击拎出来之后（`detachedEvent`），拖它也只拖它自己。
-                //
-                // **为什么不用 Ctrl：** 时间轴上的 Ctrl 已经被框选、加选占着，
-                // 而且 Ctrl+拖在别的编辑器里通常也是"复制" —— 撞得太多。
-                bool shiftDown = Input.GetKey(KeyCode.LeftShift)
-                    || Input.GetKey(KeyCode.RightShift);
-                if (view != null && !shiftDown
-                    && !ReferenceEquals(item.Event, view.DetachedEvent))
-                {
-                    TimelineModule owner = view.ModuleOfBlock(item);
-                    if (owner != null)
-                    {
-                        Vector2 local;
-                        if (view.TryGetViewportPoint(eventData.pressPosition, out local))
-                        {
-                            view.BeginModuleDragFromBlock(owner, local);
-                            eventData.eligibleForClick = false;
-                            return;
-                        }
-                    }
-                }
-
-                // **只读：块不能拖。** 拖动改的是事件的时间和时长，都是写谱面。
-                // 拦在这里而不是 Drag 里：一旦进入拖动状态，光标、预览位置、
-                // 松手提交都要走完整条链，中途拦反而容易留下半截状态。
-                // `AllowEdit` 会顺手弹一句"只读模式不能修改谱面"。
-                if (!view.CanEditChart())
-                {
-                    return;
-                }
-
-                // 用 pressPosition 判边缘，不用 position：OnPointerMove 不保证
-                // 在 OnBeginDrag 之前跑过，而 pressPosition 一定是按下的那一点。
-                bool onLeftEdge;
-                bool onRightEdge;
-                DetectEdges(eventData.pressPosition, out onLeftEdge, out onRightEdge);
-
-                // 没有时长的事件不给拉长——它只有一个时间点，没有长度可改。
-                if (!view.CanResizeItem(item))
-                {
-                    onLeftEdge = false;
-                    onRightEdge = false;
-                }
-
-                if (onLeftEdge)
-                {
-                    mode = Mode.ResizeLeft;
-                }
-                else if (onRightEdge)
-                {
-                    mode = Mode.ResizeRight;
-                }
-                else
-                {
-                    mode = Mode.Move;
-                }
-
-                originalStartTime = item.StartTime;
-                originalDuration = item.Duration;
-
-                dragging = true;
-                view.BeginBlockDrag(marker, mode != Mode.Move, mode == Mode.ResizeLeft);
-                view.BeginBlockDragPointer(eventData.pressPosition, marker);
-                eventData.Use();
-            }
-
-            public void OnDrag(PointerEventData eventData)
-            {
-                // **从块上起步的模块拖动，后续拖动事件也转交给视图。**
-                //
-                // `OnBeginDrag` 里已经把按下转成了 `BeginModuleDragFromBlock`，
-                // 但拖动 / 松手事件仍然发给**这个组件**（指针是在块上按下的），
-                // 视图那套 `OnDrag` / `OnPointerUp` 根本收不到 —— 不在这里转交，
-                // 模块拖动就只走完"按下"那一下：框不动、松手也不提交。
-                // 实测症状就是"在模块里的块上拖，拖不动"。
-                if (view != null && view.ModuleDragActive)
-                {
-                    view.OnDrag(eventData);
-                    return;
-                }
-
-                // **框选优先，而且用 `MarqueeActive` 判、不用 Ctrl 键。**
-                //
-                // 框是在 OnBeginDrag 里开起来的（那时按着 Ctrl），但拖到一半
-                // 松开 Ctrl 是常事 —— 按 Ctrl 判会让框在手指底下消失，
-                // 然后掉进下面那套块拖动逻辑（而 dragging 还是 false），
-                // 表现就是"拖到一半框没了"。
-                if (view != null && view.MarqueeActive)
-                {
-                    view.MarqueeFromMarkerDrag(eventData);
-                    return;
-                }
-
-                // 中键平移期间 OnBeginDrag 把事件交给了视图，这里跟着转交，
-                // 否则中键会走进下面按左键写的那套块拖动逻辑。
-                if (eventData.button == PointerEventData.InputButton.Middle)
-                {
-                    if (view != null)
-                    {
-                        view.OnDrag(eventData);
-                    }
-                    return;
-                }
-
-                if (!dragging || view == null || marker == null)
-                {
-                    return;
-                }
-
-                // 块要跟着光标走（两个轴都跟），所以每一帧都把光标位置记下来，
-                // 由 RefreshGeometry 摆块时用。
-                view.UpdateBlockDragPointer(eventData.position);
-
-                // 块可能已经被池回收给别人了（RefreshData 重建了 TimelineItem）。
-                // 这时手上这个 item 是孤儿，继续改它没有意义。
-                if (marker.Item == null)
-                {
-                    Cancel();
-                    return;
-                }
-
-                // **用 Canvas 本地坐标算位移，不能用屏幕坐标。**
-                //
-                // eventData.position 是屏幕像素，而 pixelsPerSecond 是 Canvas
-                // 本地像素/秒，两者之间差一个 Canvas 缩放（这个工程里是 1.5）。
-                // 拿屏幕位移去除，块每一帧都会多走 scale 倍 —— 拖得越远漂得越
-                // 厉害（实测鼠标走 314px、块走了 464px，刚好 1.48 倍）。
-                // 纵向一直没这个毛病，正是因为它本来就用 dragPointerLocal。
-                float deltaX = view.dragPointerLocal.x - view.dragPressPointerLocal.x;
-                if (mode == Mode.Move && Mathf.Abs(deltaX) < DragThreshold)
-                {
-                    return;
-                }
-
-                float deltaTime = deltaX / Mathf.Max(1f, view.pixelsPerSecond);
-
-                switch (mode)
-                {
-                    case Mode.Move:
-                    {
-                        // 拖块身：按整拍移动、保住格内偏移，时长不变。
-                        float start = view.SnapBlockTimeKeepingPhase(
-                            originalStartTime + deltaTime, originalStartTime);
-                        view.PreviewBlockDrag(marker, start, originalDuration);
-                        break;
-                    }
-                    case Mode.ResizeRight:
-                    {
-                        // 右边缘：终点吸附到格边界，规则和拖块身一致
-                        // （设置项开时吸附，按 Alt 临时反转，都走 SnapBlockTime）。
-                        //
-                        // 唯一要防的是「吸回起点」：原始时长比半格还短时，
-                        // 最近的边界就是起点自己，时长会塌成 0、块缩到最小
-                        // 宽度，看起来像拉不动。所以吸附结果没前进就退回
-                        // 未吸附的值——宁可自由伸缩，也不让它塌。
-                        float rawEnd = originalStartTime + originalDuration + deltaTime;
-                        float end = view.SnapBlockTime(rawEnd);
-                        if (end <= originalStartTime)
-                        {
-                            end = Mathf.Max(originalStartTime, rawEnd);
-                        }
-                        view.PreviewBlockDrag(marker, originalStartTime, end - originalStartTime);
-                        break;
-                    }
-                    case Mode.ResizeLeft:
-                    {
-                        // 左边缘：**右端钉住不动**，起点吸附到格边界。
-                        // 同样防「吸过右端」——那样时长会变成负数。
-                        float end = originalStartTime + originalDuration;
-                        float start = view.SnapBlockTime(originalStartTime + deltaTime);
-                        if (start >= end)
-                        {
-                            start = Mathf.Clamp(originalStartTime + deltaTime, 0f, end);
-                        }
-                        view.PreviewBlockDrag(marker, start, Mathf.Max(0f, end - start));
-                        break;
-                    }
-                }
-            }
-
-            public void OnEndDrag(PointerEventData eventData)
-            {
-                // **模块拖动在块上起步时，松手也转交。**
-                // 视图的 `OnPointerUp` 里才调 `EndModuleDrag`，而指针按在块上，
-                // 视图收不到 —— 不转交的话松手不提交，框和块都停在半路。
-                if (view != null && view.ModuleDragActive)
-                {
-                    view.OnPointerUp(eventData);
-                    return;
-                }
-
-                // 诊断：这一条最要紧 —— 松手那一刻 dragging 与 marqueeActive
-                // 是不是同时为真。若同时为真，下面第一条分支会直接 return，
-                // EndBlockDrag 永远走不到，blockDragActive 就永久卡住。
-                if (Main.Settings != null && Main.Settings.VerboseDiagnostics)
-                {
-                    Main.Logger.Log("[TimelineDrag] marker.OnEndDrag button=" + eventData.button
-                        + " dragging=" + dragging
-                        + " marqueeActive=" + (view != null && view.MarqueeActive));
-                }
-
-                // 从块上起步的框选：收尾也在这里（见 OnBeginDrag 的说明）。
-                if (view != null && view.MarqueeActive)
-                {
-                    view.MarqueeFromMarkerEnd(eventData);
-                    return;
-                }
-
-                // 中键的收尾也归视图：居中浏览模式下它在 OnEndDrag 里
-                // 关掉自己开的那次 scrub，漏掉就会一直挂着，
-                // 之后的定位提交全被静默拒绝。
-                if (eventData.button == PointerEventData.InputButton.Middle)
-                {
-                    if (view != null)
-                    {
-                        view.OnEndDrag(eventData);
-                    }
-                    return;
-                }
-
-                if (!dragging)
-                {
-                    return;
-                }
-
-                dragging = false;
-                view.EndBlockDrag(marker, originalStartTime, originalDuration);
-                view.RestoreCursor();
-                eventData.Use();
-            }
-
-            private void Cancel()
-            {
-                dragging = false;
-                mode = Mode.None;
-                if (view != null)
-                {
-                    view.CancelBlockDrag();
-                    view.RestoreCursor();
-                }
-            }
-
-            /// <summary>
-            /// 按按下点落在块内的位置判定是不是瞄准了边缘。
-            /// 用的是「相对块左边缘的像素」，所以块被裁剪（左端滑出视口）时
-            /// 判定依然对——裁剪会一并改掉 rect 的宽度，两边同步偏移。
-            /// </summary>
-            private void DetectEdges(Vector2 screenPosition, out bool onLeftEdge, out bool onRightEdge)
-            {
-                onLeftEdge = false;
-                onRightEdge = false;
-
-                if (marker == null || marker.Rect == null)
-                {
-                    return;
-                }
-
-                Vector2 local;
-                if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(
-                        marker.Rect, screenPosition, null, out local))
-                {
-                    return;
-                }
-
-                float width = marker.Rect.rect.width;
-                float x = local.x + width * marker.Rect.pivot.x;
-                onLeftEdge = x <= EdgeZone;
-                onRightEdge = x >= width - EdgeZone;
-            }
-        }
-
-        /// <summary>
-        /// 时间轴里一个事件类型的分类框。行不再等高：每个分类框
-        /// 以一行表头开头，后面才是它的事件行，所以纵向位置
-        /// 来自 layoutRowY 表，而不是用行号乘以
-        /// 一个固定高度。
-        /// </summary>
-        private sealed class TimelineSection
-        {
-            internal int TypeKey;
-            internal string Title;
-            internal Sprite Icon;
-            internal bool Collapsed;
-
-            // 行坐标，用于索引 layoutRowSection / layoutRowY。
-            internal int HeaderRow;
-            internal int EventRowCount;
-            internal int ShownRows;
-
-            // 本分类框的行在 layoutRows 里的起始下标。
-            internal int EventRowBandStart;
-
-            // 本分类框自己的滚动位置，单位是行。每个分类框是一个固定
-            // 高度的窗口，一次只显示几行；在其中一个里滚动只移动
-            // 该分类框的内容，所以要看更靠后的分类框，不必先滚过
-            // 前面每个分类框的所有行。
-            internal float RowScrollOffset;
-
-
-            internal int HiddenRows
-            {
-                get { return EventRowCount - ShownRows; }
-            }
-        }
-
-
         internal const int LaneCount = 7;
-        /// <summary>
-        /// 块对象池上限。
-        ///
-        /// **必须远大于"一屏最多能同时显示的块数"。** 之前是 320：密集谱上
-        /// 一屏能过几百个块，池子一满循环就 `break`，后面的块拿不到标记 ——
-        /// 表现是"块看不见、也点不中"，但拖别的块过去照样会判重叠变红
-        /// （重叠判定看的是数据，不是标记）。
-        /// </summary>
-        private const int MarkerPoolSize = 1600;
         private static Color ChevronColor { get { return UiTheme.Current.TextSecondary; } }
         // 工具栏占两行，给后续要加的小按钮留位置。
         // 第一行放时间轴自己的控件（筛选、缩放、播放模式…），
@@ -609,7 +118,7 @@ namespace ADOFAIEditorStudio
         /// 兄弟区域，顶端贴面板顶、底端铺到面板下沿，跟调色板占几行无关。
         /// </summary>
         private const float DecoPaneTop = 16f;
-        internal const float RulerHeight = 28f;
+        internal const float RulerHeight = TimelineViewport.RulerHeight;
         // 播放头：青色发光，由三层叠出来（外辉光 / 内辉光 / 实心芯线）。
         private const float PlayheadCoreWidth = 2f;
         // 辉光只比芯线宽一点点。铺太开会把播放头读成一条粗带子，
@@ -629,9 +138,7 @@ namespace ADOFAIEditorStudio
         private const float MinimumRowHeight = 24f;
         private const float MaximumRowHeight = 48f;
         private const float RowHeightStep = 3f;
-        // 图层模式的单一 section 用一个不会与事件类型冲突的键。
-        private const int LayerStackTypeKey = int.MinValue;
-        private const float SectionHeaderHeight = 24f;
+
         // 默认缩放下可见跨度是十二秒，让分类框打开时显示的是一段
         // 事件而不是整张谱面——时间轴是用来处理某一段的，
         // 全局概览交给标尺和滚动条。缩放读数的基准就是
@@ -731,18 +238,10 @@ private static float MinimumPixelsPerSecond
             get { return MaximumPixelsPerSecond * MinZoomRatio; }
         }
 
-        /// <summary>视口宽度（布局未就绪时退回设计宽度，避免除零）。</summary>
-        private float EffectiveBodyWidth()
-        {
-            return bodyWidth > 1f ? bodyWidth : 1890f;
-        }
-
         private const float DataRefreshInterval = 0.5f;
         private const float SelectionRefreshInterval = 0.12f;
         private const float EventGap = 3f;
-        internal const float MinimumPointEventWidth = 64f;
-        internal const float MarkerIconLeft = 6f;
-        internal const float MarkerIconGap = 5f;
+        internal const float MinimumPointEventWidth = TimelineBlockGeometry.MinimumWidth;
         internal const float ResizeHandleHeight = 9f;
 
         // 与工作台的调色板保持一致；时间轴是块大面积的表面，两者之间任何
@@ -812,7 +311,6 @@ private static float MinimumPixelsPerSecond
         private const int LuminanceSearchSteps = 20;
 
         private readonly List<TimelineItem>[] laneItems = new List<TimelineItem>[LaneCount];
-        private readonly List<TimelineItem> layoutItems = new List<TimelineItem>();
         private readonly List<List<RowInterval>> layoutRows = new List<List<RowInterval>>();
         /// <summary>
         /// 事件 → 它在排版里的那一格。**这是把 `FindItemForEvent` 从 O(总事件数)
@@ -832,18 +330,14 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private readonly Dictionary<LevelEvent, TimelineItem> itemByEvent
             = new Dictionary<LevelEvent, TimelineItem>();
-        private readonly List<TimelineMarker> markerPool = new List<TimelineMarker>();
         /// <summary>
-        /// 块稳定 ID → 画它的那个对象。
+        /// 拖拽原位竖线层。
         ///
-        /// **不能按遍历顺序轮流绑池子。** `BlockViews` 的顺序不是稳定的，
-        /// 每帧同一个池位可能换成另一块，曲线就会来回跳变（用户看到的
-        /// 「缓速反复镜像」其实就是这个）。按 ID 绑，对象就认死一块。
+        /// 块本身已经不再有 uGUI 实体（画在 UI Toolkit 画布上），这一层只剩
+        /// `dragOriginGuide` 一根竖线。名字保留「块层」是因为它在层级里
+        /// 仍然占着「格线之上、模块之下」那个位置，换名字反而不好对着看。
         /// </summary>
-        /// <summary>事件块那一层（在标尺下、播放头上）。</summary>
         private RectTransform blockLayer;
-        /// <summary>块层的交互闸：铅笔模式下关掉块的射线，让点击落到视图上。</summary>
-        private CanvasGroup blockLayerGroup;
         /// <summary>模块多边形的绘制层。垫在事件块下面、格线上面。</summary>
         private RectTransform moduleLayer;
         private ModulePolygonGraphic moduleGraphic;
@@ -855,26 +349,6 @@ private static float MinimumPixelsPerSecond
 
         /// <summary>下一次重建时要不要重排（载入 / 换谱 / 固定排版）。</summary>
         private bool repackOnNextRebuild = true;
-        private readonly HashSet<int> activeBlockIds = new HashSet<int>();
-        private readonly List<TimelineSection> layoutSections = new List<TimelineSection>();
-        private readonly List<int> layoutRowSection = new List<int>();
-        private readonly List<float> layoutRowY = new List<float>();
-
-
-        private readonly Dictionary<int, TimelineMarker> markerByBlockId
-            = new Dictionary<int, TimelineMarker>();
-        /// <summary>
-        /// 上一帧收起来的块对象，下一帧优先复用。
-        ///
-        /// **没有这张表就只能一直新建**：滚一下视口，进来的块都要新对象，
-        /// 撞到池上限后循环 `break`，后面的块全没有实体（数据还在，拖过去
-        /// 照样判重叠变红）—— 用户看到的"稍微一动就消失一大片"就是这个。
-        /// </summary>
-        private readonly List<TimelineMarker> freeMarkers = new List<TimelineMarker>();
-
-
-
-        private RectTransform markerLayer;
 
         private RectTransform rulerBackdrop;
         private RectTransform playhead;
@@ -1100,7 +574,8 @@ private static float MinimumPixelsPerSecond
                 SubmitPendingScrub(true);
                 EditorPlaybackBridge.EndTimelineScrub();
             }
-            visualsDirty = true;
+            // 只切「视口跟随谁」：行表与块数据都没变，块重绑由 `UpdateBlocks`
+            // 的视图快照识别，这里不需要任何脏标记。
             if (Main.Overlay != null)
             {
                 Main.Overlay.SetTransientStatus(followMode == TimelineFollowMode.CenteredPlayhead
@@ -1139,42 +614,6 @@ private static float MinimumPixelsPerSecond
         // 按钮挂在预览面板的工具栏上（见 EditorStudioOverlay.BuildPreview），
         // 由它调用 ToggleLane / SetAllLanes，状态仍然由时间轴持有。
         private readonly bool[] laneVisible = new bool[LaneCount];
-
-        /// <summary>时间轴的排列方式。</summary>
-        private enum TimelineLayoutMode
-        {
-            /// <summary>按事件类型分组的分类卷帘：每个类型一个固定高度的可滚动盒子。</summary>
-            SectionRoll,
-            /// <summary>每个类型一个平铺的图层，纵向全部展开、不裁剪。</summary>
-            LayerStack
-        }
-
-        /// <summary>
-        /// 排布方式。**分类卷帘那一档已经删掉了** —— 按分类各自开一个固定高度的
-        /// 滚动窗口、能折叠、折叠了还要画徽标，那一整套在一个"看谱面"的工具里
-        /// 是鸡肋：真要找某个分类，直接滚过去就行。
-        ///
-        /// 字段留着而不是彻底删掉，是因为下面还有一批只被卷帘走到的分支
-        /// （窗口上限、折叠、SectionWindow 池子）要跟着一起清 —— 那一步和
-        /// 车道区重写一起做，免得现在两头改。
-        /// </summary>
-        private TimelineLayoutMode layoutMode = TimelineLayoutMode.LayerStack;
-
-        internal bool IsSectionRollLayout
-        {
-            get { return layoutMode == TimelineLayoutMode.SectionRoll; }
-        }
-
-        /// <summary>
-        /// 一个分类框的表头行占多高。分类卷帘每个类型有一个表头（名字、
-        /// 图标、折叠箭头）；<b>平铺模式不分类，也就没有表头</b>，所以是 0。
-        /// 表头行在那个模式下仍然占行表里的一个槽位，只是高度为零 ——
-        /// 这样 HeaderRow 这个下标对谁都还成立，不用给两套索引。
-        /// </summary>
-        private float HeaderRowHeight
-        {
-            get { return layoutMode == TimelineLayoutMode.SectionRoll ? SectionHeaderHeight : 0f; }
-        }
 
         private readonly List<Image> laneFilterIcons = new List<Image>();
         private bool laneFilterStateInitialized;
@@ -1215,7 +654,6 @@ private static float MinimumPixelsPerSecond
         private int selectionFingerprint;
         private bool dataFingerprintValid;
         private bool viewInitialized;
-        private bool visualsDirty = true;
         private bool layoutDirty = true;
 
         /// <summary>
@@ -1257,11 +695,12 @@ private static float MinimumPixelsPerSecond
         /// 脏标记的自增版本号。**每次置脏 +1**，早退判等只比它，不用清位——
         /// 省掉"清脏"这一步，就不会出现"置脏和清脏在同一帧互相覆盖"。
         ///
-        /// **谁会 +1**：所有「只改 `BlockPlacement.Row`、不改谱面」的入口 ——
-        /// 目前是 `ApplyBlockRows`（拖行号）和 `RepackRowsByTypePriority`
-        /// （缩放/载入后重排）。这两处以前只置 `visualsDirty`，而早退判据
-        /// 不看 `visualsDirty`，于是行号变了照样早退，块要等 30 帧兜底才动
-        /// —— 表现就是"缩放之后块位置停一下才跟上"。
+        /// **谁会 +1**：所有「只改 `BlockPlacement.Row` / `BlockPlacement.Time`、
+        /// 不改谱面」的入口 —— 拖行号（`ApplyBlockRows`）、缩放后重排
+        /// （`RepackRowsByTypePriority`）、拖动预览、行快照回滚，以及
+        /// `MarkBlocksDirty()` 这个唯一封装。它们改的量 `dataFingerprint` 和
+        /// `externalChartDirtyVersion` 都看不见，不 +1 的话早退会把块冻在旧位置，
+        /// 只能等 30 帧兜底才动。
         ///
         /// 改谱面的那些入口不用碰它：它们会让 `dataFingerprint` 或
         /// `externalChartDirtyVersion` 变，早退自然失效。
@@ -1332,12 +771,43 @@ private static float MinimumPixelsPerSecond
         private float scrubPointerX;
         private bool scrubPointerValid;
         private bool scrubPending;
-        private bool blockingPointerDrag;
+
+        /// <summary>
+        /// 左键或中键在时间轴上**按下还没松**。
+        ///
+        /// 它只是「时间轴正拿着指针」的三项事实之一（另两项是 <see cref="scrubbing"/>
+        /// 与 <see cref="middleDragging"/>），对外的结论由 <see cref="RefreshPointerCapture"/>
+        /// 合成 —— 别再往它身上挂别的语义。
+        /// </summary>
+        private bool pointerPressed;
+
+        /// <summary>
+        /// 有没有指针被时间轴捕获（拖拽相机补丁读它：捕获期间不许转相机）。
+        ///
+        /// **只由 <see cref="RefreshPointerCapture"/> 写。** 以前它是散在十几处的
+        /// 手工镜像（每设一个交互布尔就顺手同步一次），漏一处就少一处，
+        /// 而且没人看得出哪一处才是事实。
+        /// </summary>
         private static bool anyPointerCapture;
 
         internal static bool IsAnyPointerCapture
         {
             get { return anyPointerCapture; }
+        }
+
+        /// <summary>
+        /// 从三项事实重算 <see cref="anyPointerCapture"/>。
+        ///
+        /// **约定：改完任何一项之后立刻调一次**，不要在外面自己拼表达式 ——
+        /// 判据只写在这里，以后要改判据就只改这里。
+        ///
+        /// 三项是「或」而不是「取其一」：中键平移（<see cref="middleDragging"/>）与
+        /// 拖播放头（<see cref="scrubbing"/>）是两套独立手势，任何一个成立相机都不该转；
+        /// <see cref="pointerPressed"/> 覆盖的是「按下了但还没进入拖拽」那一段。
+        /// </summary>
+        private void RefreshPointerCapture()
+        {
+            anyPointerCapture = pointerPressed || scrubbing || middleDragging;
         }
 
         /// <summary>
@@ -1360,7 +830,7 @@ private static float MinimumPixelsPerSecond
             multiSelection.Clear();
             multiSelection.Add(target);
             selectedEvent = target;
-            visualsDirty = true;
+            // 只改选中：块描边交给 `MarkBlocksDirty()`，行表不用重建。
             MarkBlocksDirty();
             // 滚到它那儿 —— 不然用户看不到选中了什么。
             // 用 `viewGlideTarget` 而不是直接写 `viewStartTime`：
@@ -1410,7 +880,7 @@ private static float MinimumPixelsPerSecond
             float visible = Mathf.Max(1f, bodyWidth) / Mathf.Max(1f, pixelsPerSecond);
             viewGlideTarget = Mathf.Max(0f, seconds - visible * 0.33f);
             lastSubmittedScrubTime = seconds;
-            visualsDirty = true;
+            // 只挪播放头 + 视口滑动：块描边交给 `MarkBlocksDirty()`，行表不用重建。
             MarkBlocksDirty();
         }
 
@@ -1441,7 +911,7 @@ private static float MinimumPixelsPerSecond
 
             selectedEvent = null;
             multiSelection.Clear();
-            visualsDirty = true;
+            // 只改选中：块描边交给 `MarkBlocksDirty()`，行表不用重建。
             MarkBlocksDirty();
         }
 
@@ -1504,7 +974,10 @@ private static float MinimumPixelsPerSecond
 
             selectedEvent = null;
             multiSelection.Clear();
-            visualsDirty = true;
+            // 只改选中。`multiSelection` 不进 `selectionFingerprint`，所以必须
+            // 显式重绑块：不然"只选了多选里的几个、主选中本来就空"时描边不灭。
+            // 行表不用重建。
+            MarkBlocksDirty();
 
             if (owner != null)
             {
@@ -1548,8 +1021,9 @@ private static float MinimumPixelsPerSecond
         /// <summary>
         /// 框选键（Ctrl）是不是按着。
         ///
-        /// 按着的时候块自己的拖动要让位 —— 否则从块上按下再拖会变成"移动这个块"，
-        /// 而不是拉框。见 marker.OnBeginDrag 和 ActivateMarker。
+        /// 按着的时候块拖动要让位 —— 否则从块上按下再拖会变成"移动这个块"，
+        /// 而不是拉框。视图的 OnPointerDown 里，块命中分支排在框选之后判之外，
+        /// 靠的就是这条：Ctrl 按着时块命中不吃事件，让框选开起来。
         /// </summary>
         internal static bool MarqueeModifierHeld
         {
@@ -1598,81 +1072,6 @@ private static float MinimumPixelsPerSecond
             return true;
         }
 
-        /// <summary>拉框中。块的拖动处理要看它决定是转交还是自己走。</summary>
-        internal bool MarqueeActive
-        {
-            get { return marqueeActive; }
-        }
-
-        // ---------------------------------------------------------- 从块上起步的框选
-        //
-        // 块身上挂着 Button，而 Button 自己实现了 IPointerDownHandler /
-        // IPointerUpHandler，从块上按下时事件全被它吃掉 —— 视图的
-        // OnPointerDown / OnDrag / OnPointerUp 一个都收不到。所以"Ctrl 从块上
-        // 拖出框"这件事必须由块把三个回合分头转交过来（见
-        // TimelineMarker.OnBeginDrag / OnDrag / OnEndDrag）。
-        //
-        // 三个转发都不复用视图的 OnXxx：那些方法里还挂着标尺、播放头、
-        // 中键平移等一大堆判断，从块上进来时全都不适用，硬塞进去只会
-        // 让每条判断都要多一个"我是从哪来的"分支。
-
-        /// <summary>从块上按下 Ctrl：在这里把框开起来。返回有没有成功开始。</summary>
-        private bool MarqueeFromMarkerBegin(PointerEventData eventData)
-        {
-            float x;
-            float y;
-            if (!TryGetViewportPoint(eventData.position, out x, out y))
-            {
-                return false;
-            }
-
-            BeginMarquee(new Vector2(x, y));
-            eventData.Use();
-            return true;
-        }
-
-        /// <summary>框选中拖动：更新框的另一角。</summary>
-        private void MarqueeFromMarkerDrag(PointerEventData eventData)
-        {
-            if (!marqueeActive)
-            {
-                return;
-            }
-
-            float x;
-            float y;
-            if (TryGetViewportPoint(eventData.position, out x, out y))
-            {
-                marqueeCurrent = new Vector2(x, y);
-                UpdateMarqueeBand();
-            }
-            eventData.Use();
-        }
-
-        /// <summary>
-        /// 框选收尾。
-        ///
-        /// 松手那一帧要用**最终位置**再更新一次，否则"拉出去又收回来"
-        /// 会按上一帧的框去选 —— 和视图那条路（见 OnPointerUp）一致。
-        /// </summary>
-        private void MarqueeFromMarkerEnd(PointerEventData eventData)
-        {
-            if (!marqueeActive)
-            {
-                return;
-            }
-
-            float x;
-            float y;
-            if (TryGetViewportPoint(eventData.position, out x, out y))
-            {
-                marqueeCurrent = new Vector2(x, y);
-            }
-            FinishMarquee();
-            blockingPointerDrag = false;
-            anyPointerCapture = false;
-            eventData.Use();
-        }
 
         private void BeginMarquee(Vector2 point,
             [System.Runtime.CompilerServices.CallerMemberName] string from = "")
@@ -1769,18 +1168,19 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private Vector2 ViewportPointToContent(Vector2 point)
         {
+            TimelineViewport coord = CurrentViewport;
             return new Vector2(
-                viewStartTime + point.x / Mathf.Max(1f, pixelsPerSecond),
-                (point.y - RulerHeight + verticalScrollOffset)
-                    / Mathf.Max(1f, BlockStridePixels));
+                coord.XToTime(point.x),
+                coord.ViewportYToContentY(point.y));
         }
 
         /// <summary>内容坐标 → 视口坐标。`ViewportPointToContent` 的反向。</summary>
         private Vector2 ContentToViewportPoint(Vector2 content)
         {
+            TimelineViewport coord = CurrentViewport;
             return new Vector2(
-                (content.x - viewStartTime) * Mathf.Max(1f, pixelsPerSecond),
-                RulerHeight + content.y * BlockStridePixels - verticalScrollOffset);
+                coord.TimeToX(content.x),
+                coord.ContentYToViewportY(content.y));
         }
 
         private void FinishMarquee(
@@ -1828,19 +1228,18 @@ private static float MinimumPixelsPerSecond
         /// 两条路都汇到这里：
         ///   · 视图那条 —— Ctrl 从**空白处**按下、几乎没动就松手，框太小，
         ///     当成"点了一下"（见 <see cref="FinishMarquee"/>）。
-        ///   · 块那条（**主路**）—— 直接 Ctrl 点在块身上，走块自己的
-        ///     `Button.onClick`（见 <see cref="ActivateMarker"/>）。
+        ///   · 块那条（**主路**）—— 直接 Ctrl 点在块身上（见 <see cref="ActivateBlock"/>）。
         ///
-        /// 块那条才是主路：**块身上挂着 Button，而 Button 自己就实现了
-        /// IPointerDownHandler / IPointerUpHandler**，点在块上时事件根本到不了
-        /// 视图，视图的框选路径整个不参与。
+        /// 块已经不再有 GameObject，两条路都在视图里，共用同一套视口坐标命中。
         /// </summary>
         private void ToggleSelectionOf(TimelineItem hit)
         {
             if (hit == null || hit.Event == null)
             {
                 multiSelection.Clear();
-                visualsDirty = true;
+                // 只改选中。`multiSelection` 不进 `selectionFingerprint`，
+                // 补一次块重绑；行表不用重建。
+                MarkBlocksDirty();
                 return;
             }
 
@@ -1878,33 +1277,17 @@ private static float MinimumPixelsPerSecond
 
             }
 
-            visualsDirty = true;
-            // 多选集合变了，块描边要立刻重绑。
+            // 多选集合变了，块描边要立刻重绑；行表不用重建。
             MarkBlocksDirty();
         }
 
         /// <summary>框选：把与框相交的块全部放进多选。</summary>
         private void ApplyMarqueeSelection(Rect band)
         {
-            multiSelection.Clear();
-            for (int i = 0; i < markerPool.Count; i++)
-            {
-                TimelineMarker marker = markerPool[i];
-                if (marker == null || marker.Item == null || marker.Item.Event == null
-                    || !marker.Rect.gameObject.activeInHierarchy)
-                {
-                    continue;
-                }
-
-                if (MarkerViewportRect(marker).Overlaps(band))
-                {
-                    multiSelection.Add(marker.Item.Event);
-                }
-            }
-
-            visualsDirty = true;
-            // 框选改的是多选集合，块描边要立刻重绑。
-            MarkBlocksDirty();
+            // **和 ImGui 那条框选走同一个实现。** 以前这里遍历 marker 池
+            // 拿 uGUI 的矩形判交，删掉 marker 之后只剩一份几何真相
+            // （`TimelineBlockGeometry`），没有第二套可借了。
+            SelectBlocksInRect(band.xMin, band.yMin, band.xMax, band.yMax);
             if (owner != null)
             {
                 owner.SetSceneSelectionStatus(multiSelection.Count == 0
@@ -1913,38 +1296,107 @@ private static float MinimumPixelsPerSecond
             }
         }
 
-        /// <summary>一个块在视口左上角坐标系里的矩形。</summary>
-        private Rect MarkerViewportRect(TimelineMarker marker)
-        {
-            Vector3[] corners = new Vector3[4];
-            marker.Rect.GetWorldCorners(corners);
-
-            Vector2 one = ToViewportTopLeft(viewport.InverseTransformPoint(corners[0]));
-            Vector2 two = ToViewportTopLeft(viewport.InverseTransformPoint(corners[2]));
-            return Rect.MinMaxRect(
-                Mathf.Min(one.x, two.x), Mathf.Min(one.y, two.y),
-                Mathf.Max(one.x, two.x), Mathf.Max(one.y, two.y));
-        }
-
+        /// <summary>
+        /// 视口坐标下最上面那一块。没有则 null。
+        ///
+        /// **几何和绘制同源**：`blockViews` 是画布拿去摆块的那份数据，
+        /// 命中判定照 `TimelineBlockGeometry.Compute` 重算一遍 —— 所以
+        /// "看得见就点得中"。视口外的块直接跳过（画布也不画它们）。
+        /// </summary>
         private TimelineItem FindItemAtViewportPoint(Vector2 point)
         {
-            TimelineItem best = null;
+            TimelineItem item;
+            TimelineBlockRect ignoredRect;
+            return TryHitBlock(point, out item, out ignoredRect) ? item : null;
+        }
+
+        /// <summary>
+        /// 视口坐标下最上面那一块，顺带把它的矩形也带出来。
+        ///
+        /// 矩形是调用方马上要用的东西（判左右边缘、算抓取偏移），
+        /// 让命中再算一遍等于把同一份几何算两遍 —— 而且两次之间视图
+        /// 可能已经动过，拿到的是两个不同的矩形。
+        /// </summary>
+        private bool TryHitBlock(Vector2 point, out TimelineItem item, out TimelineBlockRect blockRect)
+        {
+            item = null;
+            blockRect = default(TimelineBlockRect);
+            TimelineViewport coord = CurrentViewport;
             // 后摆的块画在上面，所以从后往前找第一个命中的。
-            for (int i = markerPool.Count - 1; i >= 0; i--)
+            for (int i = blockViews.Count - 1; i >= 0; i--)
             {
-                TimelineMarker marker = markerPool[i];
-                if (marker == null || marker.Item == null
-                    || !marker.Rect.gameObject.activeInHierarchy)
+                BlockView block = blockViews[i];
+                if (block.Event == null)
                 {
                     continue;
                 }
-                if (MarkerViewportRect(marker).Contains(point))
+                TimelineBlockRect candidate = TimelineBlockGeometry.Compute(
+                    block.Time, block.Duration, block.Row, coord);
+                if (!BlockRectIsOnScreen(candidate))
                 {
-                    best = marker.Item;
-                    break;
+                    continue;
+                }
+                if (point.x < candidate.Left || point.x > candidate.Right)
+                {
+                    continue;
+                }
+                if (point.y < candidate.Top || point.y > candidate.Bottom)
+                {
+                    continue;
+                }
+                item = FindItemForEvent(block.Event);
+                blockRect = candidate;
+                return item != null;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 指针在块的哪个边缘上。
+        ///
+        /// 判据和原来 `TimelineBlockDrag.DetectEdges` 等价，只是坐标从块的
+        /// 局部空间换成了视口空间：块左端滑出视口时 `Left` 是负的，
+        /// 光标自然落不进那 6 像素，也就不会误判成"抓左边缘"。
+        /// </summary>
+        private static void ResolveBlockEdgeZone(Vector2 point, TimelineBlockRect blockRect,
+            out bool onLeftEdge, out bool onRightEdge)
+        {
+            onLeftEdge = point.x - blockRect.Left <= BlockEdgeZone;
+            onRightEdge = blockRect.Right - point.x <= BlockEdgeZone;
+            // 块被压得很窄时两边都会命中，此时按光标离哪边近算 ——
+            // 否则左边缘永远优先，右边的块没法改时长。
+            if (onLeftEdge && onRightEdge)
+            {
+                if (point.x - blockRect.Left <= blockRect.Right - point.x)
+                {
+                    onRightEdge = false;
+                }
+                else
+                {
+                    onLeftEdge = false;
                 }
             }
-            return best;
+        }
+
+        /// <summary>
+        /// 这个块在视口里露出来了吗。
+        ///
+        /// 判据和 `UpdateBlocks` 的绘制剔除**逐条对齐**：横向整块滑出、
+        /// 纵向被标尺带盖住或掉到视口下面，都不算露出来。
+        /// 不这么判的话，滚出屏幕的块也能被点中 —— 用户按在空白处却
+        /// 打开了别处的菜单。
+        /// </summary>
+        private bool BlockRectIsOnScreen(TimelineBlockRect blockRect)
+        {
+            if (blockRect.Right <= 0f || blockRect.Left >= bodyWidth)
+            {
+                return false;
+            }
+            if (blockRect.Bottom <= RulerHeight || blockRect.Top >= bodyHeight)
+            {
+                return false;
+            }
+            return true;
         }
 
         // ---------------------------------------------------------------- 删除 / 复制 / 粘贴
@@ -2107,7 +1559,7 @@ private static float MinimumPixelsPerSecond
 
             // **立刻把这些块从视图里摘掉，别等下一次重新分析谱面。**
             //
-            // 原来只置 `visualsDirty`，而块真正消失要等 `RefreshData`
+            // 原来只标视图脏，而块真正消失要等 `RefreshData`
             // （0.5 秒一轮）。表现就是「粒子先炸、块还在原地愣一下才消失」——
             // 用户看到的延迟感就是这个。
             //
@@ -2116,8 +1568,9 @@ private static float MinimumPixelsPerSecond
             // 而指纹要等 `RefreshData` 才更新 —— 剔掉的块下一帧又回来了。
             // 所以必须强制刷新一次数据源。
             RemoveBlocksFromView(targets, decorations);
+            // `RefreshData(true)` 自己会置 `layoutDirty` + `MarkBlocksDirty`，
+            // 这里不再重复置脏。
             RefreshData(true);
-            visualsDirty = true;
             status = "已删除 " + removed + " 项";
             return true;
         }
@@ -2172,9 +1625,8 @@ private static float MinimumPixelsPerSecond
 
             // 用块当前在画布上的矩形和颜色。`blockViews` 是绘制用的那一份，
             // 和肉眼看到的位置一致。
-            float speed = Mathf.Max(1f, pixelsPerSecond);
-            float contentTop = RulerHeight - verticalScrollOffset;
-            float stride = BlockStridePixels;
+            // 换算统一走 `TimelineViewport` —— 时间轴唯一的一处坐标入口。
+            TimelineViewport coord = CurrentViewport;
             float blockHeight = BlockHeightPixels;
             int burstCount = 0;
 
@@ -2189,9 +1641,11 @@ private static float MinimumPixelsPerSecond
                 {
                     continue;
                 }
-                float left = (block.Time - viewStartTime) * speed;
-                float width = Mathf.Max(BlockMinWidth, block.Duration * speed - BlockGap);
-                float top = contentTop + block.Row * stride;
+                TimelineBlockRect blockRect = TimelineBlockGeometry.Compute(
+                    block.Time, block.Duration, block.Row, coord);
+                float left = blockRect.Left;
+                float width = blockRect.Width;
+                float top = blockRect.Top;
 
                 Color color = block.BlockColor;
                 color.a = 1f;
@@ -2364,8 +1818,9 @@ private static float MinimumPixelsPerSecond
                 multiSelection.Add(created[i]);
             }
             selectedEvent = created[0];
-            visualsDirty = true;
             // 粘贴后选中集换了，块上的描边要立刻跟上。
+            // 行表与块清单等随后的 `RefreshData` 轮询重建（它自己会置 `layoutDirty`）——
+            // 此刻 `laneItems` 还是旧的，提前置也排不出正确的行号。
             MarkBlocksDirty();
 
             status = "已粘贴 " + created.Count + " 项到第 " + seq + " 格";
@@ -2415,8 +1870,8 @@ private static float MinimumPixelsPerSecond
             }
             float speed = Mathf.Max(1f, pixelsPerSecond);
             float selfLeft = item.StartTime * speed;
-            float selfRight = selfLeft + Mathf.Max(BlockMinWidth,
-                item.Duration * speed - BlockGap);
+            float selfRight = selfLeft + TimelineBlockGeometry.DrawnWidth(
+                item.Duration, speed);
 
             int bottom = -1;
             for (int i = 0; i < blockPlacements.Count; i++)
@@ -2427,9 +1882,9 @@ private static float MinimumPixelsPerSecond
                     continue;
                 }
                 float otherLeft = other.Time * speed;
-                float otherRight = otherLeft + Mathf.Max(BlockMinWidth,
-                    other.Item.Duration * speed - BlockGap);
-                if (selfLeft >= otherRight || otherLeft >= selfRight)
+                float otherRight = otherLeft + TimelineBlockGeometry.DrawnWidth(
+                other.Item.Duration, speed);
+                if (!TimelineRowLayout.Overlaps(selfLeft, selfRight, otherLeft, otherRight))
                 {
                     continue;
                 }
@@ -2485,9 +1940,8 @@ private static float MinimumPixelsPerSecond
             float margin = Mathf.Min(Mathf.Max(BlockMinWidth, visible * 0.08f), visible * 0.4f);
             float blockLeft = placement.Time;
             float blockRight = placement.Time
-                + Mathf.Max(BlockMinWidth, placement.Item == null
-                    ? 0f
-                    : placement.Item.Duration * speed - BlockGap) / speed;
+                + TimelineBlockGeometry.DrawnWidth(
+                    placement.Item == null ? 0f : placement.Item.Duration, speed) / speed;
             if (blockLeft < viewStartTime + margin
                 || blockRight > viewStartTime + visible - margin)
             {
@@ -2496,7 +1950,7 @@ private static float MinimumPixelsPerSecond
                 ClampViewStart();
             }
 
-            visualsDirty = true;
+            // 只是把视图滚到这块：行表不用重建，块重绑交给 `MarkBlocksDirty()`。
             MarkBlocksDirty();
             return true;
         }
@@ -2545,7 +1999,12 @@ private static float MinimumPixelsPerSecond
                 toolkitCanvas.Destroy();
                 toolkitCanvas = null;
             }
-            anyPointerCapture = false;
+            // 销毁时把三项交互事实全清，再让唯一写入者刷新一次对外结论。
+            // （以前这里直接写 anyPointerCapture，等于绕过判据另开一条写入路径。）
+            pointerPressed = false;
+            scrubbing = false;
+            middleDragging = false;
+            RefreshPointerCapture();
             // 装饰物列表的批量隐藏/锁定只改运行时对象，销毁前必须让它收回去
             // （它的 OnDestroy 会处理，但那个组件的 GameObject 是 root 的子节点，
             // 顺序上不保证先于这里）。
@@ -2585,8 +2044,8 @@ private static float MinimumPixelsPerSecond
             scrubbing = false;
             middleDragging = false;
             scrubPending = false;
-            blockingPointerDrag = false;
-            anyPointerCapture = false;
+            pointerPressed = false;
+            RefreshPointerCapture();
             EditorPlaybackBridge.CancelTimelineScrub();
         }
 
@@ -2597,10 +2056,6 @@ private static float MinimumPixelsPerSecond
                 && RectTransformUtility.RectangleContainsScreenPoint(root, screenPosition, null);
         }
 
-        internal bool IsCapturingPointer
-        {
-            get { return scrubbing || middleDragging || blockingPointerDrag; }
-        }
 
         internal void Relayout()
         {
@@ -2622,7 +2077,6 @@ private static float MinimumPixelsPerSecond
 
             SetTopLeft(viewport, GutterWidth + ContentShift, headerHeight, bodyWidth, bodyHeight);
 
-            SetTopLeft(markerLayer, 0f, 0f, bodyWidth, bodyHeight);
             SetTopLeft(rulerBackdrop, 0f, 0f, bodyWidth, RulerHeight);
 
             // 工具区高度可能因为面板换行而变过，按钮要重新摆。
@@ -2630,9 +2084,8 @@ private static float MinimumPixelsPerSecond
 
             ClampViewStart();
             ClampVerticalScroll();
-            visualsDirty = true;
-            // 面板尺寸变了，块的位置/宽度全得重算 —— 立即置脏，
-            // 别等 30 帧兜底。
+            // 面板尺寸变了，块的位置/宽度全得重算 —— 立即置脏，别等 30 帧兜底。
+            // 行号只由时间与缩放决定、与面板尺寸无关，所以不置 `layoutDirty`。
             MarkBlocksDirty();
         }
 
@@ -2683,7 +2136,7 @@ private static float MinimumPixelsPerSecond
             PreviewDiagnostics.RecordPart("T.Resize", Since(__segWatch));
 
             __segWatch = System.Diagnostics.Stopwatch.GetTimestamp();
-            DiagCheckStuckBlockDrag();
+            RecoverLostDrag();
             PreviewDiagnostics.RecordPart("T.StuckDrag", Since(__segWatch));
 
             __segWatch = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2777,7 +2230,6 @@ private static float MinimumPixelsPerSecond
                 if (fingerprint != selectionFingerprint)
                 {
                     selectionFingerprint = fingerprint;
-                    visualsDirty = true;
                     // 选中变了要重画描边：置脏让下一帧就重绑，
                     // 而不是等这条 0.12s 粒度的轮询下一次才发现。
                     MarkBlocksDirty();
@@ -2926,7 +2378,8 @@ private static float MinimumPixelsPerSecond
                     {
                         viewStartTime = centeredTarget;
                         ClampCenteredViewStart();
-                        visualsDirty = true;
+                        // 纯视口位置：块重绑由 `UpdateBlocks` 的视图快照识别，
+                        // 行表更不会因为视图动了而变。
                     }
                 }
                 else if (Time.unscaledTime >= centeredHoldUntil
@@ -2935,7 +2388,7 @@ private static float MinimumPixelsPerSecond
                     float k = 1f - Mathf.Exp(-Time.unscaledDeltaTime * CenterLerpSpeed);
                     viewStartTime = Mathf.Lerp(viewStartTime, centeredTarget, k);
                     ClampCenteredViewStart();
-                    visualsDirty = true;
+                    // 纯视口缓动：视图快照会识别，行表不用重建。
                 }
                 // 固定播放头自己不产生横向速度：位置由上面每帧算死。
                 horizontalScrollVelocity = 0f;
@@ -2947,7 +2400,7 @@ private static float MinimumPixelsPerSecond
                 float k = 1f - Mathf.Exp(-Time.unscaledDeltaTime * CenterLerpSpeed);
                 viewStartTime = Mathf.Lerp(viewStartTime, viewGlideTarget, k);
                 ClampViewStart();
-                visualsDirty = true;
+                // 纯视口滑动：视图快照会识别，行表不用重建。
                 if (Mathf.Abs(viewStartTime - viewGlideTarget) < 0.002f)
                 {
                     viewStartTime = viewGlideTarget;
@@ -2960,26 +2413,28 @@ private static float MinimumPixelsPerSecond
             ApplyZoomSmoothing();
             ApplyRowHeightSmoothing();
             ApplyScrollSmoothing();
-            // 平滑缩放收尾的那一帧补排一次 —— `ZoomAt` 在平滑期间只记账，
-            // 不排的话松手后行号还停在旧间距上。
+            // **缩放不再重排行号。**（2026-12-06 用户定）
+            //
+            // 原来这里会在平滑缩放收尾时补排一次（`ZoomAt` 期间只记账），
+            // 于是「缩放停手 → 行号变 → 排版乱」—— 用当前缩放算占位，
+            // 同一张谱每次结果都不同，还会把类型带撑出大量空行。
+            //
+            // 现在：排版只由两件事决定 —— **打开谱面** 和 **工程 → 重置时间轴排版**。
+            // 缩放只改"画多宽"，不动行号。
             if (repackDueTime < 0f && Mathf.Abs(zoomPendingLog) < 1e-5f)
             {
                 repackDueTime = 0f;
-                if (FixedTimelineLayout)
-                {
-                    RepackRowsByTypePriority();
-                }
-                // 缩放期间攒下的那次装箱在这里补上。
+                // 缩放手势可能留下未落地的缩放，画面要重画 —— 但**行号没变**，
+                // 所以只是重绘，不是重排。
                 layoutDirty = true;
-                visualsDirty = true;
             }
             PreviewDiagnostics.RecordPart("T.Scroll", Since(__segWatch2));
 
             // **拉框中每帧重画一次框。**
             //
             // 起点存的是内容坐标（秒 + 行），视图一滚它就该换算成新的屏幕位置。
-            // 但 `UpdateMarqueeBand` 原来只在**鼠标移动**时被调（OnDrag /
-            // MarqueeFromMarkerDrag）—— 于是 Shift+滚轮或滚轮滚视图时框不动，
+            // 但 `UpdateMarqueeBand` 原来只在**鼠标移动**时被调（OnDrag）
+            // —— 于是 Shift+滚轮或滚轮滚视图时框不动，
             // 看起来就是"锚点又钉在屏幕上了"，一松 Shift 才恢复。
             //
             // 放在滚动之后：换算用的是这一帧最新的 `viewStartTime` 和
@@ -2990,9 +2445,18 @@ private static float MinimumPixelsPerSecond
             }
 
             __segWatch2 = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (visualsDirty)
+            // **行表重建只有一个判据：`layoutDirty`。**
+            //
+            // 原来这里还有一张 `visualsDirty` 门票 —— 那是旧排版模型「摆位」
+            // （把 marker / 分类框 / 表头一个个摆到 RectTransform 上）的开关。
+            // 摆位那段删掉之后，`RefreshGeometry` 里只剩这一句装箱，门票跟判据
+            // 合并成同一个量，于是字段、清位、那 34 处置脏全部去掉了。
+            //
+            // 视图几何（起点 / 缩放 / 滚动 / 行高）不归这里管：块位置由
+            // `BlocksViewUnchanged` 的快照判等兜着，变化时它自己会重绑。
+            if (layoutDirty && viewInitialized && bodyWidth > 1f)
             {
-                RefreshGeometry();
+                RebuildDynamicRows();
             }
             PreviewDiagnostics.RecordPart("T.Geometry", Since(__segWatch2));
 
@@ -3054,20 +2518,10 @@ private static float MinimumPixelsPerSecond
         /// 不该顺手把谱面的时间也改了。
         /// </summary>
         /// <summary>uGUI 那条路正在拖块吗（探针用）。</summary>
-        /// <summary>这一帧的 Delete 已经被"删模块"用掉了。</summary>
-        private int moduleDeleteHandledFrame = -1;
-
-        /// <summary>
-        /// 这一帧的 Delete 是不是已经被"删模块"处理过了。
-        ///
-        /// `EditorPlaybackBridge` 在它自己那条 Delete 分支开头问一次 —— 那里
-        /// 看到 `multiSelection` 非空就会再删一遍，而删模块刚把成员塞进去
-        /// （"释放并保持选中"），于是「删模块」变成「连里面的一起删」。
-        /// </summary>
-        internal bool ModuleDeleteHandledThisFrame
-        {
-            get { return moduleDeleteHandledFrame == Time.frameCount; }
-        }
+        // shortcut: moduleDeleteHandledFrame 这个帧号握手已经不需要了 ——
+        // 删模块与删选中块现在都由 TimelineKeyBinding.Resolve 统一判定，
+        // 同一帧只会产生 DeleteModule 一条，播放桥那边根本不会再判一次。
+        // 若将来又出现"两个执行者看同一个键"，回来读「批 5 快捷键唯一归属」。
 
         /// <summary>当前能不能改谱面（只读模式返回 false，并弹统一提示）。</summary>
         internal bool CanEditChart()
@@ -3078,6 +2532,29 @@ private static float MinimumPixelsPerSecond
         internal bool BlockDragActive
         {
             get { return blockDragActive; }
+        }
+
+        /// <summary>
+        /// 铅笔模式开着没有。
+        ///
+        /// 给 <c>EditorKeyInput</c> 采集键盘快照用 —— 那个快照必须在
+        /// **判定之前**取，否则同一帧里 Esc 先退出铅笔模式、再采一次就成了
+        /// 「铅笔没开」，<c>PencilCancel</c> 凭空消失，Esc 会被漏给原生。
+        /// </summary>
+        internal bool IsPencilModeActive
+        {
+            get { return modulePencilActive; }
+        }
+
+        /// <summary>
+        /// 有没有选中模块（含多选）。
+        ///
+        /// 同上，只给键盘快照用。判据和 <c>DeleteSelectedModule</c> 的入口一致：
+        /// 它只看 <c>selectedModule</c>，所以这里也只问它。
+        /// </summary>
+        internal bool HasSelectedModule
+        {
+            get { return selectedModule != null; }
         }
 
         /// <summary>
@@ -3095,48 +2572,6 @@ private static float MinimumPixelsPerSecond
         internal float MaxVerticalScroll
         {
             get { return GetMaximumVerticalScroll(); }
-        }
-
-        /// <summary>
-        /// 被拖那一批按下时的**时间**（取第一个 = 鼠标真正抓着的那块）。
-        ///
-        /// 拖动中在屏幕上竖一条线标出它：横向是按格吸附的，块和鼠标会一段一段
-        /// 错开，光看块本身分不清"离开原来的时间多远了"。
-        /// </summary>
-        internal float DraggedOriginTime
-        {
-            get
-            {
-                for (int i = 0; i < imBlockDragOrigins.Count; i++)
-                {
-                    if (imBlockDragOrigins[i].Item != null)
-                    {
-                        return imBlockDragOrigins[i].Start;
-                    }
-                }
-                return 0f;
-            }
-        }
-
-        /// <summary>
-        /// 被拖那一批按下时的行号（取第一个 = 鼠标真正抓着的那块）。
-        ///
-        /// 拖动时拿它和"鼠标现在指在第几行"作差 —— 比按鼠标位移算稳，
-        /// 因为滚动、缩放都会改视口，位移那个基准会跟着飘。
-        /// </summary>
-        internal int DraggedOriginRow
-        {
-            get
-            {
-                for (int i = 0; i < imBlockDragOrigins.Count; i++)
-                {
-                    if (imBlockDragOrigins[i].Item != null)
-                    {
-                        return imBlockDragOrigins[i].Row;
-                    }
-                }
-                return 0;
-            }
         }
 
         internal void ScrollBy(float wheelDelta, bool control, bool alt, bool shift)
@@ -3184,7 +2619,8 @@ private static float MinimumPixelsPerSecond
                 // 每帧花掉，行高才是一段连续变化而不是一格一跳。
                 rowHeightPending += wheelDelta > 0f ? RowHeightStep : -RowHeightStep;
                 rowHeightPersistPending = true;
-                visualsDirty = true;
+                // 行高只改像素步距、不改事件落在哪一行；真正应用在
+                // `SetRowHeight`，那边会自己做块重绑。
             }
             else if (shift)
             {
@@ -3226,7 +2662,8 @@ private static float MinimumPixelsPerSecond
                 AddVerticalScrollDelta(-wheelDelta * rowHeight * 1.7f);
             }
 
-            visualsDirty = true;
+            // 滚轮的四条分支都只动视图（缩放 / 行高 / 横滚 / 纵滚）：
+            // 视图几何由块绑定的快照识别，行表与块清单都不受影响。
         }
 
         /// <summary>
@@ -3261,7 +2698,8 @@ private static float MinimumPixelsPerSecond
                 zoomAnchorX = anchorX;
             }
             zoomPendingLog += Mathf.Log(factor);
-            visualsDirty = true;
+            // 这里只记账，`pixelsPerSecond` 还没动；真正改它的是
+            // `ApplyZoomSmoothing` → `ZoomAt`，那边会置齐标记。
         }
 
         /// <summary>
@@ -3304,7 +2742,8 @@ private static float MinimumPixelsPerSecond
             {
                 zoomPendingLog = 0f;
             }
-            visualsDirty = true;
+            // 这里不用再置脏：改 `pixelsPerSecond` 的 `ZoomAt` 自己会置
+            // `layoutDirty`（停手那一帧）并让块重绑。
         }
 
         /// <summary>
@@ -3316,7 +2755,7 @@ private static float MinimumPixelsPerSecond
         private void AddVerticalScrollDelta(float pixels)
         {
             verticalScrollVelocity += pixels * WheelVelocityGain;
-            visualsDirty = true;
+            // 只改纵向滚动速度：视图快照（`boundScrollOffset`）会识别。
         }
 
         /// <summary>横向滚轮：同上，叠到横向速度上。</summary>
@@ -3325,7 +2764,7 @@ private static float MinimumPixelsPerSecond
             viewGliding = false;
             horizontalScrollVelocity += pixels * WheelVelocityGain;
             MarkManualNavigation();
-            visualsDirty = true;
+            // 只改横向滚动速度：视图快照（`boundViewStart`）会识别。
         }
 
         /// <summary>
@@ -3344,8 +2783,6 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
-            bool dirty = false;
-
             if (Mathf.Abs(verticalScrollVelocity) > 0.5f)
             {
                 float before = verticalScrollOffset;
@@ -3364,7 +2801,6 @@ private static float MinimumPixelsPerSecond
                         verticalScrollVelocity = 0f;
                     }
                 }
-                dirty = true;
             }
             else if (verticalScrollVelocity != 0f)
             {
@@ -3390,17 +2826,14 @@ private static float MinimumPixelsPerSecond
                         horizontalScrollVelocity = 0f;
                     }
                 }
-                dirty = true;
             }
             else if (horizontalScrollVelocity != 0f)
             {
                 horizontalScrollVelocity = 0f;
             }
-
-            if (dirty)
-            {
-                visualsDirty = true;
-            }
+            // 这里原来有一个 `dirty` 局部量，只用来标视图脏。
+            // 滚动的结果全在视图几何里（起点 / 纵向偏移 / 缩放），
+            // `UpdateBlocks` 的视图快照会识别，不需要任何脏标记 —— 一并删掉。
         }
 
         public void OnPointerDown(PointerEventData eventData)
@@ -3456,12 +2889,17 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            blockingPointerDrag = true;
-            anyPointerCapture = true;
+            pointerPressed = true;
+            RefreshPointerCapture();
             if (eventData.button != PointerEventData.InputButton.Left)
             {
                 return;
             }
+
+            // **按下这一刻先清掉上一颗按下的块。** 上一次的按下如果没有对应的
+            // 抬起（切窗口、指针甩出去），`pressedBlockItem` 会一直挂着，
+            // 下一次在空白处松手就会把它当成"点了那个块"。
+            pressedBlockItem = null;
 
             float x;
             float y;
@@ -3482,13 +2920,49 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
+            // **点块 = 先记下来，松手再决定这是点击还是拖动。**
+            //
+            // 原来这一整段由块自己身上的 `Button` 承担：按下被 Button 的
+            // IPointerDownHandler 吃掉（视图根本收不到），抬起且没离开块就
+            // 触发 `onClick` → `ActivateMarker`。uGUI marker 删掉之后，按下
+            // 直接落到视图（视口自己 raycastTarget），于是「按下 → 起拖 →
+            // 松手」这三步必须由视图记账：
+            //
+            //   · `pressedBlockItem` 就是这颗"按下的块"，松手时若没拖成，
+            //     当成一次点击交给 `ActivateBlock`；
+            //   · **按下这一下不碰选中。** 多选状态下拖其中一个块，整批跟着走
+            //     靠的就是选中没被清掉；而且原来的 click 本来就是"按下和抬起
+            //     都没离开"才触发，拖块从不动选中。
+            //
+            // **Ctrl 按着的时候不吃块。** 按住 Ctrl 从块上拖出来的仍然是框选
+            // （原来的 marker 在 OnBeginDrag 里把 Ctrl 转交给 MarqueeFromMarkerBegin，
+            // 删掉 marker 后这一支由「不吃 → 落到下面 Ctrl 框选」自然实现）；
+            // 而 Ctrl 在块上「按下不动就松手」会由 `FinishMarquee` 里那条
+            // 4×4 小框折成一次 `ToggleSelectionOf`，等于切换多选 —— 两条语义都保住。
+            //
+            // 非 Ctrl 时命中块就直接吃掉，不往下走：**按下这一下不碰选中**，
+            // 是不是点击留到松手判。
+            if (!MarqueeModifierHeld)
+            {
+                TimelineItem hitBlock;
+                TimelineBlockRect hitBlockRect;
+                if (TryHitBlock(new Vector2(x, y), out hitBlock, out hitBlockRect))
+                {
+                    pressedBlockItem = hitBlock;
+                    pressedBlockPoint = new Vector2(x, y);
+                    pressedBlockRect = hitBlockRect;
+                    eventData.Use();
+                    return;
+                }
+            }
+
             // **Ctrl + 左键 = 框选。** 放在标尺/播放头判断之前：按住 Ctrl 时
             // 整块区域都归框选用。
             //
-            // 注意这里只在**从空白处**按下时才走得到。块身上挂着 Button，
-            // 而 Button 自己实现了 IPointerDownHandler —— 从块上按下时事件被
-            // 它吃掉，视图这条路不参与。块上按 Ctrl 的情形是"点击切换多选"，
-            // 在 ActivateMarker 里处理（见 ToggleSelectionOf 的说明）。
+            // 走到这里说明按下点不在任何块上（块在上一段已经吃掉了）。
+            // 于是 Ctrl 从空白处按下 = 拉框；框小到 4×4 以内会在
+            // `FinishMarquee` 里折成一次点选 —— 那条路和块上 Ctrl 点击
+            // 最终都收敛到 `ToggleSelectionOf`。
             if (MarqueeModifierHeld)
             {
                 BeginMarquee(new Vector2(x, y));
@@ -3529,7 +3003,7 @@ private static float MinimumPixelsPerSecond
                     {
                         SetTransientStatus("只能加选相邻的模块", 2f);
                     }
-                    visualsDirty = true;
+                    // 只改模块选中：模块框每帧按选择集现画，块与行表都不受影响。
                     eventData.Use();
                     return;
                 }
@@ -3560,7 +3034,7 @@ private static float MinimumPixelsPerSecond
             }
 
             EditorPlaybackSnapshot snapshot = EditorPlaybackBridge.ReadSnapshot();
-            float playheadX = (snapshot.CurrentTime - viewStartTime) * pixelsPerSecond;
+            float playheadX = CurrentViewport.TimeToX(snapshot.CurrentTime);
             bool rulerHit = y >= 0f && y <= RulerHeight;
             bool playheadHit = playheadX >= 0f && playheadX <= bodyWidth && Mathf.Abs(x - playheadX) <= 7f;
             if (!rulerHit && !playheadHit)
@@ -3603,8 +3077,47 @@ private static float MinimumPixelsPerSecond
             if (modulePencilActive && eventData.button == PointerEventData.InputButton.Left)
             {
                 HandlePencilPointerUp();
-                blockingPointerDrag = false;
-                anyPointerCapture = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
+                eventData.Use();
+                return;
+            }
+
+            // **块拖动收尾。** 放在模块拖动之前：拖动一个属于某模块的块时，
+            // 走的是块这条路（`draggingModule` 只在拖模块框本身时才置）。
+            //
+            // 松手和 `OnEndDrag` 都会走到这里 —— `EndBlockDrag` 开头自带
+            // `if (!blockDragActive) return;`，重复调用是幂等的。两边都收
+            // 是为了防"拖事件缺失"（快速甩动、指针移出窗口）时状态永久挂着。
+            if (eventData.button == PointerEventData.InputButton.Left && blockDragActive)
+            {
+                EndBlockDrag(blockDragStartTime, blockDragStartDuration);
+                RestoreCursor();
+                pressedBlockItem = null;
+                pointerPressed = false;
+                RefreshPointerCapture();
+                eventData.Use();
+                return;
+            }
+
+            // **这次按下是点块、而且没拖成 → 当成一次点击。**
+            //
+            // 这是原来 `Button.onClick` 的位置。判据是"抬起时指针还在
+            // 同一个块里"（换来换去不算点击），和 uGUI 的默认行为一致。
+            if (pressedBlockItem != null && eventData.button == PointerEventData.InputButton.Left)
+            {
+                TimelineItem pressed = pressedBlockItem;
+                pressedBlockItem = null;
+                Vector2 upPoint;
+                bool stillOnBlock = TryGetViewportPoint(eventData.position, out upPoint)
+                    && upPoint.x >= pressedBlockRect.Left && upPoint.x <= pressedBlockRect.Right
+                    && upPoint.y >= pressedBlockRect.Top && upPoint.y <= pressedBlockRect.Bottom;
+                if (stillOnBlock)
+                {
+                    ActivateBlock(pressed);
+                }
+                pointerPressed = false;
+                RefreshPointerCapture();
                 eventData.Use();
                 return;
             }
@@ -3613,8 +3126,8 @@ private static float MinimumPixelsPerSecond
             if (draggingModule != null && eventData.button == PointerEventData.InputButton.Left)
             {
                 EndModuleDrag();
-                blockingPointerDrag = false;
-                anyPointerCapture = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
                 eventData.Use();
                 return;
             }
@@ -3629,20 +3142,20 @@ private static float MinimumPixelsPerSecond
                     marqueeCurrent = marqueePoint;
                 }
                 FinishMarquee();
-                blockingPointerDrag = false;
-                anyPointerCapture = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
                 eventData.Use();
                 return;
             }
 
-            blockingPointerDrag = false;
+            pointerPressed = false;
             if (eventData.button == PointerEventData.InputButton.Middle)
             {
                 middleDragging = false;
-                anyPointerCapture = scrubbing;
+                RefreshPointerCapture();
                 return;
             }
-            anyPointerCapture = scrubbing || middleDragging;
+            RefreshPointerCapture();
             if (!scrubbing)
             {
                 return;
@@ -3665,6 +3178,87 @@ private static float MinimumPixelsPerSecond
                 eventData.Use();
                 return;
             }
+
+            // **拖块 / 拖整组模块。** 这一段原来长在 `TimelineBlockDrag.OnBeginDrag` 里：
+            // marker 自己实现了 IBeginDragHandler，`ExecuteHierarchy` 只调第一个命中的，
+            // 所以从块上起拖时视图的 OnBeginDrag 根本不会被调用。删掉 marker 之后
+            // 视图是唯一的接收者，判据原样搬过来。
+            if (pressedBlockItem != null
+                && eventData.button == PointerEventData.InputButton.Left)
+            {
+                TimelineItem item = pressedBlockItem;
+                pressedBlockItem = null;
+                // **这里不能清 `pressedBlockPoint` / `pressedBlockRect`。**
+                //
+                // 下面判左右边缘（`ResolveBlockEdgeZone`）用的正是**按下那一刻**的
+                // 坐标和块矩形 —— 拖起来之后块会跟着走，实时坐标就判不出边缘了。
+                //
+                // 2026-12-06 的 bug 就出在这：这行原本写了 `pressedBlockPoint =
+                // Vector2.zero;`，点变成 (0,0) 之后 `0 - Left <= 6` 恒真，
+                // 于是**任何位置起拖都被判成「抓左边缘」**，拖块全变成了改时长
+                // （而光标提示是对的 —— 那一路用的是实时坐标，所以看着更莫名其妙）。
+                //
+                // 这两个值跟着 `pressedBlockItem` 走：它为 null 就没人读它们，
+                // 所以不需要额外清理。
+                if (item.Event == null)
+                {
+                    return;
+                }
+
+                // **模块内的块：默认拖整组。**
+                //
+                // 两条豁免 —— 按 Shift、或者这个块刚被双击「拎出来」
+                // （`DetachedEvent`）—— 才只拖它自己。用户要单独微调某个块时
+                // 不必先把模块拆开。
+                bool shiftDown = Input.GetKey(KeyCode.LeftShift)
+                    || Input.GetKey(KeyCode.RightShift);
+                if (!shiftDown && !ReferenceEquals(item.Event, detachedEvent))
+                {
+                    TimelineModule owner = ModuleOfBlock(item);
+                    if (owner != null)
+                    {
+                        Vector2 modulePoint;
+                        if (TryGetViewportPoint(eventData.pressPosition, out modulePoint))
+                        {
+                            BeginModuleDrag(owner, modulePoint);
+                            eventData.eligibleForClick = false;
+                            eventData.Use();
+                            return;
+                        }
+                    }
+                }
+
+                if (!CanEditChart())
+                {
+                    return;
+                }
+
+                // **判左右边缘：抓边 = 改时长，抓中间 = 移动。**
+                // 没有 `duration` 属性的块改不了时长，两条边一律作废。
+                bool onLeftEdge;
+                bool onRightEdge;
+                ResolveBlockEdgeZone(pressedBlockPoint, pressedBlockRect,
+                    out onLeftEdge, out onRightEdge);
+                if (!CanResizeItem(item))
+                {
+                    onLeftEdge = false;
+                    onRightEdge = false;
+                }
+
+                blockDragMode = onLeftEdge ? BlockDragResizeLeft
+                    : onRightEdge ? BlockDragResizeRight : BlockDragMove;
+                blockDragStartTime = item.StartTime;
+                blockDragStartDuration = item.Duration;
+
+                BeginBlockDrag(item, blockDragMode != BlockDragMove,
+                    blockDragMode == BlockDragResizeLeft);
+                BeginBlockDragPointer(eventData.pressPosition, pressedBlockRect);
+                pointerPressed = true;
+                RefreshPointerCapture();
+                eventData.Use();
+                return;
+            }
+
             middleDragging = eventData.button == PointerEventData.InputButton.Middle && ContainsScreenPoint(eventData.position);
 
             // **固定播放头下中键横拖 = 扫时间**，不是平移视图。
@@ -3683,12 +3277,13 @@ private static float MinimumPixelsPerSecond
                 }
             }
 
-            if (Main.Settings != null && Main.Settings.VerboseDiagnostics)
-            {
-                anyPointerCapture = true;
-                MarkManualNavigation();
-                eventData.Use();
-            }
+            // 下面三件都是**正常路径的副作用**，原先整段被套在 VerboseDiagnostics 里：
+            // 诊断关着时既不标记捕获、也不标记手动导航、也不吃事件 ——
+            // 等于只有开了诊断才走得对。诊断只该决定"要不要多打日志"，不该决定行为。
+            pointerPressed = true;
+            RefreshPointerCapture();
+            MarkManualNavigation();
+            eventData.Use();
         }
 
         public void OnDrag(PointerEventData eventData)
@@ -3705,11 +3300,72 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
+            // **拖块：三支 —— 移动 / 拉右边缘 / 拉左边缘。**
+            //
+            // 公式原样搬自 `TimelineBlockDrag.OnDrag`，一个系数都没动：
+            // 位移全部从 `dragPointerLocal.x - dragPressPointerLocal.x` 算，
+            // 两套指针坐标现在都是视口坐标，所以和原来在 markerLayer 里
+            // 算出来的像素数完全一样。
+            if (blockDragActive && eventData.button == PointerEventData.InputButton.Left)
+            {
+                UpdateBlockDragPointer(eventData.position);
+                if (blockDragItem == null)
+                {
+                    CancelBlockDrag();
+                    RestoreCursor();
+                    eventData.Use();
+                    return;
+                }
+
+                float deltaX = dragPointerLocal.x - dragPressPointerLocal.x;
+                // 移动要过 3 像素才起效（防手抖）；拉边缘不做这个延时 ——
+                // 抓边本身就已经是精确意图了。
+                if (blockDragMode == BlockDragMove && Mathf.Abs(deltaX) < BlockDragThreshold)
+                {
+                    eventData.Use();
+                    return;
+                }
+
+                float deltaTime = deltaX / Mathf.Max(1f, pixelsPerSecond);
+                if (blockDragMode == BlockDragMove)
+                {
+                    float start = SnapBlockTimeKeepingPhase(
+                        blockDragStartTime + deltaTime, blockDragStartTime);
+                    PreviewBlockDrag(blockDragItem, start, blockDragStartDuration);
+                }
+                else if (blockDragMode == BlockDragResizeRight)
+                {
+                    float rawEnd = blockDragStartTime + blockDragStartDuration + deltaTime;
+                    float end = SnapBlockTime(rawEnd);
+                    if (end <= blockDragStartTime)
+                    {
+                        // 缩到 0 以下时直接用原始像素值：吸附会把它钉在原地，
+                        // 手感上就是"拉到最短之后拽不动了"。
+                        end = Mathf.Max(blockDragStartTime, rawEnd);
+                    }
+                    PreviewBlockDrag(blockDragItem, blockDragStartTime,
+                        end - blockDragStartTime);
+                }
+                else if (blockDragMode == BlockDragResizeLeft)
+                {
+                    float end = blockDragStartTime + blockDragStartDuration;
+                    float start = SnapBlockTime(blockDragStartTime + deltaTime);
+                    if (start >= end)
+                    {
+                        start = Mathf.Clamp(blockDragStartTime + deltaTime, 0f, end);
+                    }
+                    PreviewBlockDrag(blockDragItem, start, Mathf.Max(0f, end - start));
+                }
+                eventData.Use();
+                return;
+            }
+
             // 模块拖动：只挪整组，不参与播放头/平移。
             if (draggingModule != null && eventData.button == PointerEventData.InputButton.Left)
             {
-                Main.Logger.Log("[ModuleDrag] OnDrag 进入 draggingModule="
-                    + DisplayNameOf(draggingModule));
+                // 这里以前有一句无条件的 Main.Logger.Log（"OnDrag 进入 draggingModule=..."）。
+                // OnDrag 是每帧路径，拖一次模块就往日志里灌几十行，而且这条信息
+                // 与上面那个 `draggingModule != null` 判据完全重复 —— 删掉。
                 Vector2 modulePoint;
                 if (TryGetViewportPoint(eventData.position, out modulePoint))
                 {
@@ -3771,18 +3427,31 @@ private static float MinimumPixelsPerSecond
             verticalScrollOffset += eventData.delta.y;
             ClampVerticalScroll();
             MarkManualNavigation();
-            visualsDirty = true;
+            // 中键平移只改视图（起点 / 纵向偏移）：块绑定的视图快照会识别。
             eventData.Use();
         }
 
         public void OnEndDrag(PointerEventData eventData)
         {
+            // **块拖动收尾。** 放在最前，理由和 OnPointerUp 里那段一样：
+            // 「拖事件真的来了」和「拖事件丢了、只来了松手」两条路都必须收，
+            // 而 `EndBlockDrag` 开头自带 `if (!blockDragActive) return;`，
+            // 两处都调是幂等的。
+            if (blockDragActive && eventData.button == PointerEventData.InputButton.Left)
+            {
+                EndBlockDrag(blockDragStartTime, blockDragStartDuration);
+                RestoreCursor();
+                pressedBlockItem = null;
+                pointerPressed = false;
+                RefreshPointerCapture();
+                eventData.Use();
+                return;
+            }
+
             if (scrubbing && eventData.button == PointerEventData.InputButton.Left)
             {
-                blockingPointerDrag = false;
                 scrubPointerValid = false;
                 FinishScrub();
-                anyPointerCapture = middleDragging;
                 eventData.Use();
                 return;
             }
@@ -3800,125 +3469,170 @@ private static float MinimumPixelsPerSecond
                 EditorPlaybackBridge.EndTimelineScrub();
             }
             middleDragging = false;
-            blockingPointerDrag = false;
-            anyPointerCapture = false;
+            pointerPressed = false;
+            // 这里不能直接写 anyPointerCapture = false：scrubbing 也可能还挂着
+            // （中键结束拖动时第一个分支不会进），直接写死会把它的捕获状态抹掉。
+            RefreshPointerCapture();
         }
 
+        /// <summary>
+        /// 悬停到块的左右边缘时把指针换成左右箭头。
+        ///
+        /// 这段原来长在 `TimelineBlockDrag.OnPointerMove` 里 —— marker 自己是
+        /// 射线命中的对象，悬停事件天然只落在被指着的那一块上。marker 删掉后
+        /// 整块区域只有视口一个接收者，于是必须自己算「现在指着谁、指着它的哪边」。
+        /// </summary>
+        public void OnPointerMove(PointerEventData eventData)
+        {
+            // 拖动中不改光标：这时候手上正抓着东西，箭头应该在拖的过程中
+            // 保持抓取时的形状，来回闪会让人以为抓空了。
+            if (blockDragActive || draggingModule != null || marqueeActive || modulePencilActive)
+            {
+                return;
+            }
+
+            Vector2 point;
+            if (!TryGetViewportPoint(eventData.position, out point))
+            {
+                RestoreCursor();
+                return;
+            }
+
+            TimelineItem item;
+            TimelineBlockRect blockRect;
+            if (!TryHitBlock(point, out item, out blockRect) || !CanResizeItem(item))
+            {
+                RestoreCursor();
+                return;
+            }
+
+            bool onLeftEdge;
+            bool onRightEdge;
+            ResolveBlockEdgeZone(point, blockRect, out onLeftEdge, out onRightEdge);
+            ApplyBlockDragCursor(onLeftEdge, onRightEdge);
+        }
+
+        /// <summary>
+        /// 指针离开时间轴：把边缘光标收回去。
+        ///
+        /// 少了这一条，光标从块边缘直接划出视口时会卡在左右箭头上 ——
+        /// 之后再没有 OnPointerMove 能把它改回来（指针已经不在射线里了）。
+        /// </summary>
+        public void OnPointerExit(PointerEventData eventData)
+        {
+            if (blockDragActive)
+            {
+                return;
+            }
+            RestoreCursor();
+        }
+
+        /// <summary>
+        /// 时间轴这一帧该做的键盘动作。
+        ///
+        /// **判定不在这里。** 按了什么、该归谁，全部由
+        /// <see cref="TimelineKeyBinding.Resolve"/> 一处说了算（纯函数、有单测）；
+        /// 采集在 <see cref="EditorKeyInput.ResolveForFrame"/>。
+        /// 这个方法只负责把清单里属于自己的那几条执行掉。
+        ///
+        /// ## 为什么必须收口
+        ///
+        /// 搬移前这里是第二份 `Input` 判据：自己做铅笔的三键、自己做模块的
+        /// Delete / 退格、自己做视图那一片。播放桥那边另有完整的一份。
+        /// 两份各自判，于是有了两个真实缺陷：
+        ///
+        /// 1. **同一个键做两遍** —— 选中模块按 Delete，这里删分组、把成员塞进
+        ///    多选，播放桥看到多选非空又删一遍。补救办法是 `moduleDeleteHandledFrame`
+        ///    这个帧号握手（已随这次收口删掉）。
+        /// 2. **某个键两边都不认，漏给原生** —— 铅笔模式按退格是"撤掉最后一个点"，
+        ///    原生把 Backspace 绑在 `DeleteFloorsEditorAction(backwards: true)`
+        ///    上（`scnEditor.cs:1439`），一次退格既撤点又删格；回车建格、
+        ///    Esc 弹文件面板同理。这份代码以前完全不认识这几个键和原生的冲突。
+        ///
+        /// 现在这一点改动不需要再和播放桥对表：清单是同一份，谁执行什么由
+        /// `TimelineKeyBinding.OwnedByTimeline` 静态决定。
+        /// </summary>
         private void HandleKeyboardShortcuts()
         {
-            // **铅笔模式的两个键先处理，而且不受鼠标是否在时间轴上限制。**
-            //
-            // 画到一半把鼠标挪出去（比如去点一下参数栏）再按 Esc，也应该取消 ——
-            // 否则只能把鼠标挪回来才退得掉，很难受。
-            if (modulePencilActive)
+            List<TimelineKeyAction> actions = EditorKeyInput.ResolveForFrame(this);
+            for (int i = 0; i < actions.Count; i++)
             {
-                if (Input.GetKeyDown(KeyCode.Escape))
+                switch (actions[i])
                 {
-                    // Esc = 整次绘制作废，并退出铅笔模式。
-                    SetModulePencilActive(false);
-                    return;
+                    // ---- 铅笔：三个键都独占，且不受鼠标位置与焦点限制 ----
+                    //
+                    // 画到一半把鼠标挪出去（比如去点一下参数栏）再按 Esc 也应该
+                    // 取消 —— 否则只能把鼠标挪回来才退得掉。
+                    case TimelineKeyAction.PencilCancel:
+                        SetModulePencilActive(false);
+                        return;
+
+                    case TimelineKeyAction.PencilCommit:
+                        if (pencilPoints.Count >= 3)
+                        {
+                            FinishModulePolygon();
+                        }
+                        return;
+
+                    case TimelineKeyAction.PencilUndoPoint:
+                        if (pencilPoints.Count > 0)
+                        {
+                            pencilPoints.RemoveAt(pencilPoints.Count - 1);
+                            RebuildPencilNodes();
+                            RedrawPencilDraft();
+                        }
+                        return;
+
+                    // ---- 删模块：只去分组，块留着并保持选中 ----
+                    case TimelineKeyAction.DeleteModule:
+                        DeleteSelectedModule();
+                        return;
+
+                    // ---- 只写 .aesprj ----
+                    case TimelineKeyAction.SaveLayoutOnly:
+                        SaveProjectInteractive();
+                        return;
+
+
+                    // ---- 视图 ----
+                    case TimelineKeyAction.ZoomReset:
+                        SetRowHeight(DefaultRowHeight, true);
+                        ResetHorizontalView();
+                        break;
+
+                    case TimelineKeyAction.ZoomIn:
+                        ZoomAt(1.25f, GetPointerAnchorX(Input.mousePosition));
+                        break;
+
+                    case TimelineKeyAction.ZoomOut:
+                        ZoomAt(0.8f, GetPointerAnchorX(Input.mousePosition));
+                        break;
+
+                    case TimelineKeyAction.RowHeightUp:
+                        AdjustRowHeight(1f);
+                        break;
+
+                    case TimelineKeyAction.RowHeightDown:
+                        AdjustRowHeight(-1f);
+                        break;
+
+                    case TimelineKeyAction.MoveSelectionLeft:
+                        // 左减右加，一格一步。
+                        MoveSelectionByFloor(-1);
+                        break;
+
+                    case TimelineKeyAction.MoveSelectionRight:
+                        MoveSelectionByFloor(1);
+                        break;
+
+                    case TimelineKeyAction.MoveSelectionUp:
+                        MoveSelectionByRow(-1);
+                        break;
+
+                    case TimelineKeyAction.MoveSelectionDown:
+                        MoveSelectionByRow(1);
+                        break;
                 }
-                if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter))
-                {
-                    // 回车 = 闭合（至少三个点才围得出区域）。
-                    if (pencilPoints.Count >= 3)
-                    {
-                        FinishModulePolygon();
-                    }
-                    return;
-                }
-                if (Input.GetKeyDown(KeyCode.Backspace))
-                {
-                    // 退格 = 撤掉最后一个点，方便一边画一边修。
-                    if (pencilPoints.Count > 0)
-                    {
-                        pencilPoints.RemoveAt(pencilPoints.Count - 1);
-                        RebuildPencilNodes();
-                        RedrawPencilDraft();
-                    }
-                    return;
-                }
-            }
-
-            // **选中模块时，Delete 先删模块（不删里面的块）。**
-            //
-            // 用户要的语义：删掉的是"这层分组"，块本身留着，而且**保持选中** ——
-            // 这样紧接着还能对它们做别的操作（比如一起拖走）。
-            //
-            // 这一条必须挡在 `EditorPlaybackBridge` 那条 Delete 之前，
-            // 否则删的就是块了。所以放在本函数最前面（不受鼠标位置限制）。
-            if (selectedModule != null && !modulePencilActive
-                && (Input.GetKeyDown(KeyCode.Delete)
-                    || (Input.GetKeyDown(KeyCode.Backspace)
-                        && owner != null && !owner.IsTextInputFocused())))
-            {
-                DeleteSelectedModule();
-                // **告诉外面这一下已经用掉了。**
-                //
-                // 删模块会把成员塞进 `multiSelection`（"释放并保持选中"），
-                // 而 `EditorPlaybackBridge` 的 Delete 分支看到多选非空就会
-                // **再删一遍** —— 表现就是「删模块连里面的一起删了」。
-                // 记一个帧号，让那边认出来跳过。
-                moduleDeleteHandledFrame = Time.frameCount;
-                return;
-            }
-
-            if (!ContainsScreenPoint(Input.mousePosition)
-                || owner == null || owner.IsTextInputFocused())
-            {
-                return;
-            }
-
-            bool control = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
-            bool alt = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
-            bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-            bool plus = Input.GetKeyDown(KeyCode.Equals) || Input.GetKeyDown(KeyCode.KeypadPlus);
-            bool minus = Input.GetKeyDown(KeyCode.Minus) || Input.GetKeyDown(KeyCode.KeypadMinus);
-            bool zero = Input.GetKeyDown(KeyCode.Alpha0) || Input.GetKeyDown(KeyCode.Keypad0);
-            bool saveKey = Input.GetKeyDown(KeyCode.S);
-
-            // **单独的排版保存：Ctrl+Alt+S**（Ctrl+S 已经同时存谱面 + 排版了，
-            // 这里留一个只写 `.aesprj` 的入口，方便单独验证排版）。
-            //
-            // 挂 `Ctrl+Shift+S` 是不行的：反编译 `scnEditor` 里注册的是
-            // `Ctrl+Shift+S → SaveLevelAs`（另存谱面），按下去会同时触发两件事。
-            if (control && alt && saveKey)
-            {
-                SaveProjectInteractive();
-                return;
-            }
-
-            if (control && zero)
-            {
-                SetRowHeight(DefaultRowHeight, true);
-                ResetHorizontalView();
-            }
-            else if (control && plus)
-            {
-                ZoomAt(1.25f, GetPointerAnchorX(Input.mousePosition));
-            }
-            else if (control && minus)
-            {
-                ZoomAt(0.8f, GetPointerAnchorX(Input.mousePosition));
-            }
-            else if (alt && plus)
-            {
-                AdjustRowHeight(1f);
-            }
-            else if (alt && minus)
-            {
-                AdjustRowHeight(-1f);
-            }
-            else if (control && (Input.GetKeyDown(KeyCode.LeftArrow)
-                || Input.GetKeyDown(KeyCode.RightArrow)))
-            {
-                // 左减右加，一格一步。
-                MoveSelectionByFloor(Input.GetKeyDown(KeyCode.RightArrow) ? 1 : -1);
-            }
-            else if (control && (Input.GetKeyDown(KeyCode.UpArrow)
-                || Input.GetKeyDown(KeyCode.DownArrow)))
-            {
-                MoveSelectionByRow(Input.GetKeyDown(KeyCode.DownArrow) ? 1 : -1);
             }
         }
 
@@ -3988,9 +3702,10 @@ private static float MinimumPixelsPerSecond
                 placement.Item.DisplayRow = newRows[i];
             }
 
-            EditorCommandHistory.RecordBlockRows(this, events, oldRows, newRows);
-            blocksDirtyVersion++;
-            visualsDirty = true;
+            EditorCommandHistory.RecordBlockRows(ApplyBlockRows, events, oldRows, newRows);
+            // 只改「块在第几行」：块要重绑（`MarkBlocksDirty`），但**行表不能重建** ——
+            // `RebuildDynamicRows` 会按装箱重新分配 `DisplayRow`，把用户手调的行号盖掉。
+            MarkBlocksDirty();
         }
 
         /// <summary>
@@ -4085,7 +3800,9 @@ private static float MinimumPixelsPerSecond
                 EditorCommandHistory.EndBatch();
             }
             MarkBlocksDirty();
-            visualsDirty = true;
+            // 谱面数据变了（floor / angleOffset）：行表由随后的 `RefreshData`
+            // 轮询重建（它看数据指纹），不在这里置 `layoutDirty` ——
+            // 此刻 `laneItems` 还没换，排出来的是旧数据。
         }
 
 
@@ -4172,8 +3889,8 @@ private static float MinimumPixelsPerSecond
                 // 原来这里置 `layoutDirty` 是纯浪费：一次全量装箱要几毫秒，
                 // 而平滑行高是每帧都在改，60 次/秒直接把主线程拖死
                 // （用户报的"Alt+滚轮卡"）。
-                visualsDirty = true;
-                // 行高是块绑定的几何输入（行距/块高），必须置脏。
+                // 行高是块绑定的几何输入（行距/块高），必须置脏；
+                // 但它不是行表的输入，所以不置 `layoutDirty`。
                 MarkBlocksDirty();
 
                 // 让光标下始终是谱面的同一处，而不是保持同一个
@@ -4277,7 +3994,7 @@ private static float MinimumPixelsPerSecond
                 // 视图挪了，播放头也要跟上，否则它会停在后面不动。
                 QueueScrubAtX(scrubPointerX);
                 MarkManualNavigation();
-                visualsDirty = true;
+                // 边缘自动滚动只挪视图：块绑定的视图快照会识别。
             }
         }
 
@@ -4322,8 +4039,8 @@ private static float MinimumPixelsPerSecond
             SubmitPendingScrub(true);
             scrubbing = false;
             scrubPending = false;
-            blockingPointerDrag = false;
-            anyPointerCapture = middleDragging;
+            pointerPressed = false;
+            RefreshPointerCapture();
             manualNavigationUntil = Time.unscaledTime + 2.4f;
             EditorPlaybackBridge.EndTimelineScrub();
         }
@@ -4352,24 +4069,27 @@ private static float MinimumPixelsPerSecond
         // 只摊平**静态层**（分类表头 + 每一行），事件块那层留给后面的堆叠方案。
 
         /// <summary>
-        /// 内容空间 → 视口内 Y 的那个偏移，**行内所有元素都用它**。
+        /// **这一帧的视口快照** —— 时间轴所有坐标换算的唯一入口。
         ///
-        /// 位置是 `RulerHeight + 内容Y − 滚动偏移`：标尺占着视口顶部那一条，
-        /// 所以内容空间的 Y 是从它下面量起的。少了标尺那一项，整层会高一个
-        /// 标尺高度、压在标尺上（uGUI 那边踩过这个坑，注释里记着）。
+        /// 搬移前，「时间 ↔ 像素」「行 ↔ 像素」这些换算散在 30 多处，
+        /// 公式一样、变量名不同。改一处忘三处不会报错、只会画歪。
+        /// 现在全部收进 `TimelineViewport`（`Timeline/TimelineViewport.cs`），
+        /// 那边有单测钉住公式。
         /// </summary>
-        internal float ContentYOffset
+        private TimelineViewport CurrentViewport
         {
-            get { return RulerHeight - verticalScrollOffset; }
+            get
+            {
+                return new TimelineViewport(viewStartTime, pixelsPerSecond,
+                    verticalScrollOffset, BlockStridePixels);
+            }
         }
 
         internal float RowHeightPixels { get { return rowHeight; } }
 
-        internal float SectionHeaderPixels { get { return SectionHeaderHeight; } }
-
         // -------------------------------------------- 自由画布的口子
         //
-        // **这是一套新模型，和上面的排版模型（layoutRows / layoutRowY）不是一回事。**
+        // **这是一套新模型，和上面的排版模型（layoutRows）不是一回事。**
         // 那一套是"按格分组 + 自动打包成行"，是旧时间轴的骨架，ImGui 这边不读它。
         // 这一套是玩家自己摆的自由画布：每块有自己的行和时间，
         // **垂直顺序就是执行优先级**（ADOFAI 从上往下执行事件）。
@@ -4505,7 +4225,7 @@ private static float MinimumPixelsPerSecond
         /// 块比行距高，所以相邻两块是**叠着**的，这就是"一层层往下盖"。
         /// </summary>
         /// <summary>块高至少留这么多，行距调到最小时也得看得见。</summary>
-        internal const float BlockMinHeight = 14f;
+        internal const float BlockMinHeight = TimelineBlockGeometry.MinimumHeight;
         /// <summary>
         /// 块的最小宽度。**就是旧模型那个数**（`MinimumPointEventWidth`）——
         /// 0 时长的事件要窄成一条竖线，既看不见也点不着。
@@ -4515,7 +4235,7 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         internal const float BlockMinWidth = MinimumPointEventWidth;
         /// <summary>块与块之间留的缝。上下靠 `BlockStride − BlockHeight`，左右靠它。</summary>
-        internal const float BlockGap = 4f;
+        internal const float BlockGap = TimelineBlockGeometry.Gap;
 
         /// <summary>
         /// 画布的行距。**就是 `rowHeight`**，不是另写一个常量。
@@ -4795,8 +4515,8 @@ private static float MinimumPixelsPerSecond
                 selectedEvent = levelEvent;
                 break;
             }
+            // 只改选中（整组成员进多选）：块描边重绑即可，行表不用重建。
             MarkBlocksDirty();
-            visualsDirty = true;
         }
 
         /// <summary>
@@ -4838,9 +4558,8 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private LevelEvent FindBlockEventAtLocal(Vector2 local)
         {
-            float speed = Mathf.Max(1f, pixelsPerSecond);
-            float contentTop = RulerHeight - verticalScrollOffset;
-            float stride = BlockStridePixels;
+            // 换算统一走 `TimelineViewport` —— 时间轴唯一的一处坐标入口。
+            TimelineViewport coord = CurrentViewport;
             float blockHeight = BlockHeightPixels;
 
             LevelEvent found = null;
@@ -4848,15 +4567,13 @@ private static float MinimumPixelsPerSecond
             for (int i = blockViews.Count - 1; i >= 0; i--)
             {
                 BlockView block = blockViews[i];
-                float left = (block.Time - viewStartTime) * speed;
-                float width = Mathf.Max(BlockMinWidth,
-                    block.Duration * speed - BlockGap);
-                float top = contentTop + block.Row * stride;
-                if (local.x < left || local.x > left + width)
+                TimelineBlockRect blockRect = TimelineBlockGeometry.Compute(
+                    block.Time, block.Duration, block.Row, coord);
+                if (local.x < blockRect.Left || local.x > blockRect.Right)
                 {
                     continue;
                 }
-                if (local.y < top || local.y > top + blockHeight)
+                if (local.y < blockRect.Top || local.y > blockRect.Bottom)
                 {
                     continue;
                 }
@@ -5057,8 +4774,8 @@ private static float MinimumPixelsPerSecond
                 break;
             }
             SetTransientStatus("已选中 " + multiSelection.Count + " 个事件", 3f);
+            // 全选只改选中：块描边重绑即可，行表不用重建。
             MarkBlocksDirty();
-            visualsDirty = true;
         }
 
         private void DoEventCopy(LevelEvent target)
@@ -5114,16 +4831,6 @@ private static float MinimumPixelsPerSecond
                 return;
             }
             SetTransientStatus(status, 3f);
-        }
-
-        /// <summary>右键模块时弹出的操作菜单（保留：给旧调用点用）。</summary>
-        private void ShowModuleContextMenu(TimelineModule module, Vector2 screenPosition)
-        {
-            if (module == null)
-            {
-                return;
-            }
-            ShowContextMenuFor(module, null, screenPosition);
         }
 
         /// <summary>往菜单里加一行。`danger` 用危险色，空标题 = 一条分割线。</summary>
@@ -5341,21 +5048,6 @@ private static float MinimumPixelsPerSecond
             get { return detachedEvent; }
         }
 
-        /// <summary>从块上按下时转交给模块拖动（见 TimelineBlockDrag.OnBeginDrag）。</summary>
-        internal void BeginModuleDragFromBlock(TimelineModule module, Vector2 local)
-        {
-            BeginModuleDrag(module, local);
-        }
-
-        /// <summary>
-        /// 正在拖模块。块上的 `TimelineBlockDrag` 靠它判断要不要把后续的
-        /// `OnDrag` / `OnEndDrag` 转交给视图 —— 指针按在块上时，事件不会
-        /// 自动跑去视图那边。
-        /// </summary>
-        internal bool ModuleDragActive
-        {
-            get { return draggingModule != null; }
-        }
 
 
         /// <summary>一个模块的运行时状态。</summary>
@@ -5411,12 +5103,6 @@ private static float MinimumPixelsPerSecond
             /// <summary>折叠条选中时那圈亮边（子节点，叠在上面）。</summary>
             internal Image CollapsedBarOutline;
         }
-
-        /// <summary>
-        /// 模块是否已经加载过。`false` = 这张谱还没有模块表，别拿空表去覆盖。
-        /// 和 `projectRows` 的 null 语义同源，但这里是「已经读过、可能为空」。
-        /// </summary>
-        private bool modulesLoaded;
 
         /// <summary>
         /// 上一次认的谱面路径。用来判断「换谱面了没有」—— 见 `EnsureBlockPlacements`。
@@ -5484,7 +5170,6 @@ private static float MinimumPixelsPerSecond
             // 的话，换到一张没有工程的谱时旧模块会原样留着。
             ClearModuleViews();
             modules.Clear();
-            modulesLoaded = false;
             selectedModule = null;
             selectedModules.Clear();
 
@@ -5525,7 +5210,6 @@ private static float MinimumPixelsPerSecond
         {
             ClearModuleViews();
             modules.Clear();
-            modulesLoaded = true;
 
             if (project == null || project.Modules == null)
             {
@@ -5640,12 +5324,6 @@ private static float MinimumPixelsPerSecond
             modulePencilActive = active;
             ClearPencilDraft();
             ApplyModulePencilIcon();
-
-            // 块层让路：铅笔模式下的点击必须落到视图自己身上（见 blockLayerGroup）。
-            if (blockLayerGroup != null)
-            {
-                blockLayerGroup.blocksRaycasts = !active;
-            }
 
             if (active)
             {
@@ -5829,23 +5507,8 @@ private static float MinimumPixelsPerSecond
 
             float before = Convert.ToSingle(floors[index - 1].entryTime);
             float after = Convert.ToSingle(floors[index].entryTime);
-            float span = after - before;
-            if (span <= 1e-5f)
-            {
-                return before;
-            }
             // 在这两格之间按 1/4 等分，取最接近的那一条。
-            float ratio = (time - before) / span;
-            int step = Mathf.RoundToInt(ratio * PencilCellSteps);
-            if (step < 0)
-            {
-                step = 0;
-            }
-            if (step > PencilCellSteps)
-            {
-                step = PencilCellSteps;
-            }
-            return before + span * step / PencilCellSteps;
+            return TimelineSnapping.QuarterCell(time, before, after, PencilCellSteps);
         }
 
         /// <summary>
@@ -6128,7 +5791,7 @@ private static float MinimumPixelsPerSecond
 
             // **画圈本身要能撤销。** 成员表也跟着一起记 —— 撤销之后
             // 再重做，圈和它认下的块必须是同一份状态。
-            EditorCommandHistory.RecordModuleChange(this, "新建模块",
+            EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot, "新建模块",
                 moduleSnapshotBefore, CaptureModuleSnapshot());
         }
 
@@ -6338,8 +6001,8 @@ private static float MinimumPixelsPerSecond
             // 上面改的是 `placement.Time / Row`，而绘制的两条早退
             // （`CollectBlocks` 的指纹、`UpdateBlocks` 的视图快照）看的都不是
             // 这两个字段 —— 不置脏的话拖框时块纹丝不动，松手才跳到新位置。
+            // 只改块的预览位置，行表（行号归属）不动。
             MarkBlocksDirty();
-            visualsDirty = true;
         }
 
         /// <summary>
@@ -6374,9 +6037,9 @@ private static float MinimumPixelsPerSecond
                     // 框挪过了，归属可能变了 —— 置脏，下次用到时整表重建。
                     moduleMembersDirty = true;
                     projectDirty = true;
-                    visualsDirty = true;
-                    // 空框这次只挪了框本身 —— 撤销就是把它放回去。
-                    EditorCommandHistory.RecordModuleChange(this, "拖动模块",
+                    // 空框这次只挪了框本身（模块框每帧按多边形现画，
+                    // 块和行表都没动，所以不置任何脏标记）—— 撤销就是把它放回去。
+                    EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot, "拖动模块",
                         moduleDragSnapshotBefore, CaptureModuleSnapshot());
                 }
                 moduleDragSnapshotBefore = null;
@@ -6411,7 +6074,8 @@ private static float MinimumPixelsPerSecond
                 moduleDragSnapshotBefore = null;
                 dragMembers.Clear();
                 projectDirty = true;
-                visualsDirty = true;
+                // 块已经退回原位：`RevertDragIfOverlapping` 里 `blocksDirtyVersion++`
+                // 会让下一帧重绑，这里不用再置。
                 return;
             }
 
@@ -6474,7 +6138,7 @@ private static float MinimumPixelsPerSecond
                     // `RecordModuleRowMove` 记着，但模块多边形是工作台自己的数据，
                     // 不记的话撤销只把块退回去、框还留在新位置 —— 用户报的
                     // "能撤回事件块，框撤不回来"就是这个。
-                    EditorCommandHistory.RecordModuleChange(this, "拖动模块",
+                    EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot, "拖动模块",
                         moduleDragSnapshotBefore, CaptureModuleSnapshot());
                 }
                 finally
@@ -6498,9 +6162,10 @@ private static float MinimumPixelsPerSecond
             // 实测就是这个现象："第一次能拖，第二次拖不动"。
             //
             // 成员只在**画圈**（新增）和**显式重算**时变，拖动不动它。
+            // 块的起点时间已由 `CommitFollowerDrag` 写进谱面：数据指纹一变，
+            // `RefreshData` 就会置 `layoutDirty` 重建行表；块的显示位置在拖动中
+            // 已经是最终值，这里不需要额外的视觉脏标记。
             projectDirty = true;
-            visualsDirty = true;
-
             // 提交之后块的起点时间变了 —— 归属可能变（块整体平移，几何关系
             // 没变，所以通常是同一批；但防重叠兜底可能把某块挪到别的行）。
             // 置脏即可，下次用到成员时整表重建。
@@ -6537,8 +6202,8 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
-            EditorCommandHistory.RecordBlockRows(this, targets.ToArray(),
-                oldRows.ToArray(), newRows.ToArray());
+            EditorCommandHistory.RecordBlockRows(ApplyBlockRows,
+                targets.ToArray(), oldRows.ToArray(), newRows.ToArray());
         }
 
         /// <summary>把某个模块的成员并进多选集，参数栏就能统一改。</summary>
@@ -6614,12 +6279,12 @@ private static float MinimumPixelsPerSecond
             selectedModules.Clear();
 
             projectDirty = true;
-            visualsDirty = true;
+            // 模块没了，行表要重建（它原来藏起来的块要重新参与装箱）。
             layoutDirty = true;
-            // 模块没了，它原来藏起来的块要重新画出来（同 `ToggleModuleCollapsed`）。
+            // 同时这些块要重新画出来（同 `ToggleModuleCollapsed`）。
             MarkBlocksDirty();
 
-            EditorCommandHistory.RecordModuleChange(this, "删除模块",
+            EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot, "删除模块",
                 moduleSnapshotBefore, CaptureModuleSnapshot());
         }
 
@@ -6719,7 +6384,7 @@ private static float MinimumPixelsPerSecond
                 List<EditorCommandHistory.ModuleSnapshot> moduleSnapshotBefore =
                     CaptureModuleSnapshot();
                 RenameModule(module, value);
-                EditorCommandHistory.RecordModuleChange(this, "重命名模块",
+                EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot, "重命名模块",
                     moduleSnapshotBefore, CaptureModuleSnapshot());
             }
         }
@@ -6747,9 +6412,9 @@ private static float MinimumPixelsPerSecond
                 HideCollapsedBar(module);
             }
             projectDirty = true;
-            visualsDirty = true;
+            // **折叠 / 展开改的是"哪些块画不画"**：行表要重排（参与装箱的集合变了）。
             layoutDirty = true;
-            // **折叠 / 展开改的是"哪些块画不画"，必须让块重新收集一遍。**
+            // **同时必须让块重新收集一遍。**
             //
             // `CollectBlocks` 只在数据指纹 / 脏版本变化时才真跑；不置脏的话，
             // 折叠时藏起来的块在展开后仍然不画 —— 用户看到的就是
@@ -6769,7 +6434,7 @@ private static float MinimumPixelsPerSecond
                     PushOutOverlappingBlocks(module);
                 }
 
-                EditorCommandHistory.RecordModuleChange(this,
+                EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot,
                     expanding ? "展开模块" : "折叠模块",
                     moduleSnapshotBefore, CaptureModuleSnapshot());
             }
@@ -6915,10 +6580,9 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            EditorCommandHistory.RecordBlockRows(this, targets.ToArray(),
-                oldRows.ToArray(), newRows.ToArray());
+            EditorCommandHistory.RecordBlockRows(ApplyBlockRows,
+                targets.ToArray(), oldRows.ToArray(), newRows.ToArray());
             blocksDirtyVersion++;
-            visualsDirty = true;
         }
 
         /// <summary>
@@ -6972,8 +6636,8 @@ private static float MinimumPixelsPerSecond
             }
             float speed = Mathf.Max(1f, pixelsPerSecond);
             float selfLeft = self.Time * speed;
-            float selfRight = selfLeft + Mathf.Max(BlockMinWidth,
-                self.Item.Duration * speed - BlockGap);
+            float selfRight = selfLeft + TimelineBlockGeometry.DrawnWidth(
+                self.Item.Duration, speed);
 
             for (int i = 0; i < blockPlacements.Count; i++)
             {
@@ -6994,9 +6658,9 @@ private static float MinimumPixelsPerSecond
                     continue;
                 }
                 float otherLeft = other.Time * speed;
-                float otherRight = otherLeft + Mathf.Max(BlockMinWidth,
-                    other.Item.Duration * speed - BlockGap);
-                if (selfLeft < otherRight && otherLeft < selfRight)
+                float otherRight = otherLeft + TimelineBlockGeometry.DrawnWidth(
+                other.Item.Duration, speed);
+                if (TimelineRowLayout.Overlaps(selfLeft, selfRight, otherLeft, otherRight))
                 {
                     return true;
                 }
@@ -7045,7 +6709,8 @@ private static float MinimumPixelsPerSecond
                 module.CollapsedText.text = DisplayNameOf(module);
             }
             projectDirty = true;
-            visualsDirty = true;
+            // 名字不经过任何脏标记：`UpdateModules` 每帧按 `DisplayNameOf` 重画
+            // 模块框和折叠条，块本身不带名字。
         }
 
         // ------------------------------------------------------------ 模块绘制
@@ -7425,7 +7090,6 @@ private static float MinimumPixelsPerSecond
                 modules.Add(module);
             }
             projectDirty = true;
-            visualsDirty = true;
             layoutDirty = true;
             // 折叠状态可能变了 —— 块该不该画要重新判一次。
             MarkBlocksDirty();
@@ -7636,51 +7300,22 @@ private static float MinimumPixelsPerSecond
                 && PointStrictlyInPolygon(module.Points, new Vector2(left, bottom));
         }
 
-        /// <summary>
-        /// 块中心在**内容坐标**里的位置（X = 秒，Y = 行空间像素）。
-        ///
-        /// 和 `TryGetBlockRect` 那套屏幕换算同源，只是这里要的是内容坐标 ——
-        /// 模块的多边形按内容坐标存，两者必须用同一个空间比。
-        /// </summary>
-        private bool TryGetBlockCenterInContentSpace(BlockPlacement placement, out Vector2 center)
-        {
-            center = Vector2.zero;
-            if (placement == null || placement.Item == null)
-            {
-                return false;
-            }
-            float start = placement.Time;
-            float duration = placement.Item.Duration;
-            if (!float.IsNaN(placement.PreviewDuration))
-            {
-                duration = placement.PreviewDuration;
-            }
-            float timeMid = start + duration * 0.5f;
-            // **模块坐标空间：X = 秒，Y = 行号浮点。**
-            //
-            // 为什么不存像素：行高（`BlockStridePixels`）是可以调的，缩放也是。
-            // 存像素的话用户一改行高或者一缩放，多边形就和块错位了 —— 而且
-            // 是不可逆的错位，得重画。存「秒 + 行号」则永远对得上。
-            float rowMid = placement.Row + 0.5f;
-            center = new Vector2(timeMid, rowMid);
-            return true;
-        }
-
         /// <summary>模块坐标 → 画布局部坐标（相对 viewport 左上角）。</summary>
         private Vector2 ModulePointToLocal(Vector2 modulePoint)
         {
-            float x = (modulePoint.x - viewStartTime) * Mathf.Max(1f, pixelsPerSecond);
-            float y = RulerHeight + modulePoint.y * BlockStridePixels - verticalScrollOffset;
-            return new Vector2(x, y);
+            TimelineViewport coord = CurrentViewport;
+            return new Vector2(
+                coord.TimeToX(modulePoint.x),
+                coord.ContentYToViewportY(modulePoint.y));
         }
 
         /// <summary>画布局部坐标 → 模块坐标。`ModulePointToLocal` 的反向。</summary>
         private Vector2 LocalToModulePoint(Vector2 local)
         {
-            float x = viewStartTime + local.x / Mathf.Max(1f, pixelsPerSecond);
-            float y = (local.y - RulerHeight + verticalScrollOffset)
-                / Mathf.Max(1f, BlockStridePixels);
-            return new Vector2(x, y);
+            TimelineViewport coord = CurrentViewport;
+            return new Vector2(
+                coord.XToTime(local.x),
+                coord.ViewportYToContentY(local.y));
         }
 
 
@@ -8072,11 +7707,10 @@ private static float MinimumPixelsPerSecond
             SetSelectedModule(merged, true);
             moduleMembersDirty = true;
             projectDirty = true;
-            visualsDirty = true;
             layoutDirty = true;
             MarkBlocksDirty();
 
-            EditorCommandHistory.RecordModuleChange(this, "合并模块",
+            EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot, "合并模块",
                 snapshotBefore, CaptureModuleSnapshot());
             SetTransientStatus("已合并 " + live.Count + " 个模块", 3f);
         }
@@ -8247,16 +7881,16 @@ private static float MinimumPixelsPerSecond
             }
 
             projectDirty = true;
-            visualsDirty = true;
             layoutDirty = true;
             MarkBlocksDirty();
             moduleMembersDirty = true;
 
-            EditorCommandHistory.RecordModuleChange(this, "删除模块",
+            EditorCommandHistory.RecordModuleChange(RestoreModuleSnapshot, "删除模块",
                 snapshotBefore, CaptureModuleSnapshot());
             SetTransientStatus("已删除 " + targets.Count + " 个模块（事件保留）", 3f);
-            // 让外面那条 Delete 别再删一遍（同单模块删除）。
-            moduleDeleteHandledFrame = Time.frameCount;
+            // 这里以前要记一个帧号让外面那条 Delete 别再删一遍。
+            // 现在键盘归属收在 TimelineKeyBinding 一处，这条入口来自右键菜单、
+            // 不经过键盘判定，握手整个不需要了。
         }
 
         /// <summary>某个模块的显示名：没自定义就用「模块 N」。</summary>
@@ -8408,6 +8042,286 @@ private static float MinimumPixelsPerSecond
         }
 
         /// <summary>
+        /// 把「同格内按行号排」写回谱面的 `actions` 顺序。
+        ///
+        /// **入口是「工程 → 写回 actions 顺序」菜单，没有快捷键。** 曾经挂过
+        /// `Ctrl+Alt+W`，但用户机器上这个组合被别的程序占了 —— 而这条会改谱面
+        /// 文件本身，按下去没反应比没有更糟。菜单不会被抢。
+        ///
+        /// 返回空串表示成功，否则是失败原因（给状态栏用）。
+        ///
+        /// ## 为什么只重排同格内
+        ///
+        /// 游戏按 `floor` 分桶后逐格施加事件（`scnGame.ApplyEventsToFloors`），
+        /// **跨格顺序对行为零影响**。而游戏自己存盘用
+        /// `levelEvents.OrderBy(x => x.floor)` —— 稳定排序，同格保持原数组顺序。
+        /// 所以同格内的先后是唯一能被游戏存档保留下来的顺序信息。
+        ///
+        /// ## 为什么先落一次工程
+        ///
+        /// 行号是这次写回的依据。用户可能刚拖完块还没等自动保存（2 秒），
+        /// 这时直接写谱面会用到上一版行号 —— 写出来的顺序和他此刻看到的界面不一致。
+        /// 所以**先存 `.aesprj`，再读回来写谱面**，两边用的是同一份行号。
+        ///
+        /// ## 为什么不做撤销
+        ///
+        /// 谱面文件是**外部资产**，游戏原生的撤销栈管不到它。写坏了靠备份还原
+        /// （`<谱面>.adofai.bak-<时间戳>` 就在同目录）。这条要写清楚给用户看。
+        /// </summary>
+        internal string WriteActionOrderInteractive()
+        {
+            string chartPath = EditorProjectSession.GetCurrentLevelPath();
+            if (string.IsNullOrEmpty(chartPath))
+            {
+                Main.Logger.Warning("[批8] 拿不到谱面路径，没写回。");
+                return "拿不到谱面路径";
+            }
+            scnEditor editor = scnEditor.instance;
+            if (editor == null || editor.events == null)
+            {
+                Main.Logger.Warning("[批8] 拿不到事件表，没写回。");
+                return "拿不到事件表";
+            }
+
+            // **先把行号落一次。** 理由见上面那段。
+            SaveProjectInteractive();
+            EnsureBlockPlacements();
+
+            // **`actions` 的下标就是 `editor.events` 的下标。**
+            // 游戏把内存里那份 event 列表原样序列化成 `actions`（`LevelData.Encode`），
+            // 存盘后两者一一对应、顺序相同 —— 所以这里拿它当唯一的映射依据，
+            // 不去猜、也不去解析谱面文本里的 floor。
+            //
+            // 先建「事件对象 → 下标」的反查表。逐个 `IndexOf` 是 O(块数 × 事件数)，
+            // 4237 块 × 2534 事件 = 一千万次比较，按键一次卡一下。
+            var indexByEvent = new Dictionary<LevelEvent, int>(editor.events.Count);
+            for (int e = 0; e < editor.events.Count; e++)
+            {
+                LevelEvent e2 = editor.events[e];
+                if (e2 != null)
+                {
+                    indexByEvent[e2] = e;
+                }
+            }
+
+            var rowByIndex = new Dictionary<int, int>();
+            for (int i = 0; i < blockPlacements.Count; i++)
+            {
+                BlockPlacement placement = blockPlacements[i];
+                if (placement == null || placement.Item == null || placement.Item.Event == null)
+                {
+                    continue;
+                }
+                int index;
+                // 只认 `events` 里的（装饰物在另一条路上，不进 actions）。
+                if (indexByEvent.TryGetValue(placement.Item.Event, out index))
+                {
+                    rowByIndex[index] = placement.Row;
+                }
+            }
+
+            ChartActionWriter.Result writeResult =
+                ChartActionWriter.WriteBack(chartPath, rowByIndex, true);
+            if (!writeResult.Success)
+            {
+                Main.Logger.Warning("[批8] 写回失败：" + writeResult.Error);
+                return "写回失败：" + writeResult.Error;
+            }
+            if (!writeResult.Wrote)
+            {
+                Main.Logger.Log("[批8] 同格内已按行号排好（" + writeResult.EventCount
+                    + " 条事件），谱面没动。");
+                return "";
+            }
+            // **文件写好了还不算完 —— 内存必须跟着排。**
+            //
+            // 只改文件时：文件是 A-B、内存里 `levelData.levelEvents` 还是 B-A。
+            // 游戏下一次存盘（`LevelData.Encode` 拿内存序列化）就把文件覆盖回
+            // B-A —— 用户看到「写回成功了，退出再进又变回去」。
+            ApplyActionOrderToMemory(writeResult.Permutation, writeResult.EventCount);
+
+            Main.Logger.Log("[批8] 已写回 " + writeResult.EventCount + " 条事件，"
+                + writeResult.AffectedFloors + " 个格内顺序变化。原文件备份在 "
+                + writeResult.BackupPath + "（谱面是外部资产，游戏撤销管不到它）");
+            return "";
+        }
+
+        /// <summary>
+        /// 按写回用的**同一个排列**，把内存里的事件列表也排过来。
+        ///
+        /// ## 为什么必须做
+        ///
+        /// `scnEditor.events` 是 `levelData.levelEvents` 的只读属性
+        /// （反编译 `scnGame.cs`：`public List&lt;LevelEvent&gt; events =&gt; levelData.levelEvents`），
+        /// 所以内存里只有**一份**事件列表 —— 重排它就够了。
+        ///
+        /// 不排的话，游戏下一次存盘会用内存里的旧顺序重写 `.adofai`。
+        ///
+        /// ## 为什么用快照
+        ///
+        /// `perm[i]` 是「新第 `i` 位放原来的第几号」。原地边读边写会把还没读的
+        /// 元素冲掉，所以先拷一份再按下标回填。
+        ///
+        /// ## 对不上就不动
+        ///
+        /// `perm` 是从**文件里**数出来的 `actions` 条数算的，而内存里的列表可能
+        /// 已经增删过事件（用户改了还没存盘）—— 条数不等时强排会错位。
+        /// 这种情况下**宁可不同步**，只记一条警告：文件和内存本来就已经分叉了，
+        /// 该走「保存谱面」把两边对齐，而不是在这里猜。
+        /// </summary>
+        private void ApplyActionOrderToMemory(int[] perm, int fileEventCount)
+        {
+            scnEditor editor = scnEditor.instance;
+            if (editor == null || editor.levelData == null)
+            {
+                return;
+            }
+            List<LevelEvent> events = editor.levelData.levelEvents;
+            if (events == null || perm == null || perm.Length == 0)
+            {
+                return;
+            }
+            if (perm.Length != events.Count)
+            {
+                Main.Logger.Warning("[批8] 没同步内存：文件里有 " + fileEventCount
+                    + " 条事件、排列长度 " + perm.Length + "，而内存里是 " + events.Count
+                    + " 条。多半是改过事件还没存盘 —— 先保存谱面，再写回一次。");
+                return;
+            }
+
+            LevelEvent[] snapshot = events.ToArray();
+            for (int i = 0; i < perm.Length; i++)
+            {
+                int from = perm[i];
+                if (from < 0 || from >= snapshot.Length)
+                {
+                    // 排列越界：宁可放弃（文件已经写了，内存保持原样并告警），
+                    // 也不能写出一份和文件对不上的内存顺序。
+                    Main.Logger.Warning("[批8] 没同步内存：排列第 " + i + " 位指向 "
+                        + from + "，超出事件数 " + snapshot.Length + "。");
+                    return;
+                }
+                events[i] = snapshot[from];
+            }
+
+            // 同格内顺序会影响预览求值的施加顺序 —— 让求值器重建一次通道，
+            // 否则预览里看到的效果还是旧顺序。
+            // 不需要重烘格（floor / speed 没变，只是同格内的先后）。
+            EditorPlaybackBridge.RequestEvaluatorRebuild("action-order");
+
+            Main.Logger.Log("[批8] 内存里的事件顺序已按同一排列同步（" + events.Count + " 条）。");
+        }
+
+        /// <summary>上次自动同步时，所有块行号算出的指纹。见 `SyncActionOrderToMemory`。</summary>
+        private int lastActionOrderRowFingerprint;
+
+        /// <summary>
+        /// 「自动重排」的总入口：**行号变了就把内存里的事件顺序排过来**。
+        ///
+        /// 和 `ApplyActionOrderToMemory` 的分工：
+        ///
+        /// | | 用哪个排列 | 什么时候 |
+        /// | --- | --- | --- |
+        /// | `ApplyActionOrderToMemory` | **写回文件时**算出的那个 | 手动「写回 actions 顺序」之后 |
+        /// | `SyncActionOrderToMemory` | 按**内存里**的 floor + 行号现算 | 行号一变就调（设置项开关） |
+        ///
+        /// 这个不碰文件，所以不需要和文件条数对账 —— 行号是纯会话状态，
+        /// 而内存里的 `floor` 永远是最新的。
+        ///
+        /// ## 用行号指纹节流
+        ///
+        /// 调用点在 `MarkBlocksDirty()` 上（拖动、选中、重绑都可能调到）。
+        /// 真正重排一张 2500 条事件的列表要分配快照 + 排序，不能频繁做。
+        /// 所以先算一个「所有块行号」的指纹，和上次同步时比 —— 一样就直接返回。
+        ///
+        /// 指纹只认「块 → 行号」，**和顺序无关**：只要行号分配变了，它就不同。
+        /// </summary>
+        private void SyncActionOrderToMemory(string reason)
+        {
+            if (Main.Settings != null && !Main.Settings.AutoActionOrder)
+            {
+                return;
+            }
+            scnEditor editor = scnEditor.instance;
+            if (editor == null || editor.levelData == null
+                || editor.levelData.levelEvents == null)
+            {
+                return;
+            }
+            List<LevelEvent> events = editor.levelData.levelEvents;
+            if (events.Count < 2 || blockPlacements.Count == 0)
+            {
+                return;
+            }
+
+            int fingerprint = 17;
+            for (int i = 0; i < blockPlacements.Count; i++)
+            {
+                BlockPlacement placement = blockPlacements[i];
+                int row = placement == null ? 0 : placement.Row;
+                fingerprint = fingerprint * 31 + row;
+            }
+            if (fingerprint == lastActionOrderRowFingerprint)
+            {
+                return;
+            }
+            lastActionOrderRowFingerprint = fingerprint;
+
+            // 建「事件 → 行号」。没有对应块的事件（装饰物 / 还没排版的）用它
+            // **当前的位置**当行号，保证它不会因为别人重排被挤走。
+            var rowByEvent = new Dictionary<LevelEvent, int>(blockPlacements.Count);
+            for (int i = 0; i < blockPlacements.Count; i++)
+            {
+                BlockPlacement placement = blockPlacements[i];
+                if (placement == null || placement.Item == null
+                    || placement.Item.Event == null)
+                {
+                    continue;
+                }
+                rowByEvent[placement.Item.Event] = placement.Row;
+            }
+
+            var entries = new List<TimelineActionOrder.Entry>(events.Count);
+            for (int i = 0; i < events.Count; i++)
+            {
+                LevelEvent levelEvent = events[i];
+                int row = i;
+                if (levelEvent != null)
+                {
+                    int found;
+                    if (rowByEvent.TryGetValue(levelEvent, out found))
+                    {
+                        row = found;
+                    }
+                }
+                entries.Add(new TimelineActionOrder.Entry
+                {
+                    Index = i,
+                    Floor = levelEvent == null ? 0 : levelEvent.floor,
+                    Row = row,
+                });
+            }
+
+            int[] perm = TimelineActionOrder.ComputePermutation(entries);
+            if (TimelineActionOrder.IsIdentity(perm))
+            {
+                // 行号变了，但同格内排完还是原序（比如只是在同一行里换了位置）。
+                return;
+            }
+
+            LevelEvent[] snapshot = events.ToArray();
+            for (int i = 0; i < perm.Length; i++)
+            {
+                events[i] = snapshot[perm[i]];
+            }
+
+            // 同格内顺序影响预览求值的施加顺序 —— 重建一次通道。
+            EditorPlaybackBridge.RequestEvaluatorRebuild("auto-action-order");
+            Main.Logger.Log("[批8] 自动重排（" + reason + "）：行号变了，内存事件顺序"
+                + "已按同格行号同步（" + events.Count + " 条）。");
+        }
+
+        /// <summary>
         /// 丢掉工程里存的位置，强制整张**重新自动装箱**。
         /// 「工程 → 重置时间轴排版」用它。
         ///
@@ -8430,7 +8344,6 @@ private static float MinimumPixelsPerSecond
             // 整张重排，之前删掉那些事件的行号对新布局没有意义。
             removedRows.Clear();
             EnsureBlockPlacements();
-            visualsDirty = true;
             // 整张重排过了：每个块的行号和纵向位置全变了，块绑定必须立即重刷
             // （这符合规格里"布局重排要置脏"，别依赖 30 帧兜底）。
             MarkBlocksDirty();
@@ -8487,7 +8400,7 @@ private static float MinimumPixelsPerSecond
 
             // **清单取自全部车道，不按车道可见性过滤。**
             //
-            // 原来取的是 `layoutItems`，而它是"只拼可见车道"的。于是关掉一个车道，
+            // 原来取的是一份"只拼可见车道"的清单。于是关掉一个车道，
             // 那些事件就从清单里消失 —— `RebindBlockPlacements` 找不到它们，把行号
             // 丢了；再打开时按 `++maxRow` 补到最底下。玩家摆好的位置当场作废。
             //
@@ -8677,7 +8590,6 @@ private static float MinimumPixelsPerSecond
                 viewStartTime = 0f;
                 ClampViewStart();
                 UpdateZoomText();
-                visualsDirty = true;
             }
 
             // 块刚全部重新装箱，归属要跟着重算。
@@ -8728,7 +8640,8 @@ private static float MinimumPixelsPerSecond
 
                 // 画出来的宽度（像素）再换回秒，末尾补一道 `BlockGap` 的缝，
                 // 免得两个正好贴着的块画出来连成一条。
-                float drawnPixels = Mathf.Max(BlockMinWidth, item.Duration * speed - BlockGap);
+                float drawnPixels = TimelineBlockGeometry.DrawnWidth(
+                    item.Duration, speed);
                 float end = start + (drawnPixels + BlockGap) / speed;
 
                 int row = -1;
@@ -9151,10 +9064,10 @@ private static float MinimumPixelsPerSecond
         private static bool TimeOverlaps(BlockPlacement a, BlockPlacement b, float speed)
         {
             float aLeft = a.Time * speed;
-            float aRight = aLeft + Mathf.Max(BlockMinWidth, a.Item.Duration * speed - BlockGap);
+            float aRight = aLeft + TimelineBlockGeometry.DrawnWidth(a.Item.Duration, speed);
             float bLeft = b.Time * speed;
-            float bRight = bLeft + Mathf.Max(BlockMinWidth, b.Item.Duration * speed - BlockGap);
-            return aLeft < bRight && bLeft < aRight;
+            float bRight = bLeft + TimelineBlockGeometry.DrawnWidth(b.Item.Duration, speed);
+            return TimelineRowLayout.Overlaps(aLeft, aRight, bLeft, bRight);
         }
 
         /// <summary>
@@ -9195,8 +9108,8 @@ private static float MinimumPixelsPerSecond
             }
             float speed = Mathf.Max(1f, pixelsPerSecond);
             float selfLeft = item.StartTime * speed;
-            float selfRight = selfLeft + Mathf.Max(BlockMinWidth,
-                item.Duration * speed - BlockGap);
+            float selfRight = selfLeft + TimelineBlockGeometry.DrawnWidth(
+                item.Duration, speed);
 
             for (int i = 0; i < blockPlacements.Count; i++)
             {
@@ -9206,9 +9119,9 @@ private static float MinimumPixelsPerSecond
                     continue;
                 }
                 float otherLeft = other.Time * speed;
-                float otherRight = otherLeft + Mathf.Max(BlockMinWidth,
-                    other.Item.Duration * speed - BlockGap);
-                if (selfLeft < otherRight && otherLeft < selfRight)
+                float otherRight = otherLeft + TimelineBlockGeometry.DrawnWidth(
+                other.Item.Duration, speed);
+                if (TimelineRowLayout.Overlaps(selfLeft, selfRight, otherLeft, otherRight))
                 {
                     return true;
                 }
@@ -9357,7 +9270,7 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private bool CollectBlocksUnchanged()
         {
-            if (!collectBoundOnce || blockDragActive || imBlockDrag || draggingModule != null)
+            if (!collectBoundOnce || blockDragActive || draggingModule != null)
             {
                 return false;
             }
@@ -9429,16 +9342,14 @@ private static float MinimumPixelsPerSecond
             blockViews.Clear();
             int rows = 0;
             // **提到循环外。** `scnEditor.instance` 是属性，每访问一次都要查一遍，
-            // 而它在一帧里不会变 —— 4237 个块就是白查 4237 次。`imBlockDrag` 同理
-            // （循环里没有改它的地方）。
+            // 而它在一帧里不会变 —— 4237 个块就是白查 4237 次。
             scnEditor chartEditor = scnEditor.instance;
-            // 三条拖动路径都要算「正在拖」：`imBlockDrag` 是 ImGui 时代那条，
-            // `blockDragActive` 是现在 uGUI 标记块走的这条，`draggingModule` 是
-            // 拖整个模块那条。少判一个，拖动期间位置表就会被谱面（还没提交的
-            // 旧值）覆盖回去，块不跟手 —— 拖模块时就是这么全军覆没的：
+            // 两条拖动路径都要算「正在拖」：`blockDragActive` 是拖单个/一批块那条，
+            // `draggingModule` 是拖整个模块那条。少判一个，拖动期间位置表就会被谱面
+            // （还没提交的旧值）覆盖回去，块不跟手 —— 拖模块时就是这么全军覆没的：
             // `DragModule` 刚写好的 `placement.Time`，下一句就被这里的
             // `GetEventStartTime` 按旧谱面算回去了，块纹丝不动。
-            bool liveTimeBase = !imBlockDrag && !blockDragActive
+            bool liveTimeBase = !blockDragActive
                 && draggingModule == null && chartEditor != null
                 && chartEditor.floors != null && chartEditor.floors.Count > 0;
             for (int i = 0; i < blockPlacements.Count; i++)
@@ -9574,265 +9485,6 @@ private static float MinimumPixelsPerSecond
             collectBoundPlacementCount = blockPlacements.Count;
         }
 
-        // -------------------------------- ImGui 版块拖动：**这条是改谱面的**
-
-        /// <summary>拖动方式。</summary>
-        internal enum BlockDragMode
-        {
-            Move,
-            ResizeLeft,
-            ResizeRight
-        }
-
-        private bool imBlockDrag;
-        private BlockDragMode imBlockDragMode;
-        private DragOrigin imBlockDragOrigin;
-        private float imBlockDragPressTime;
-        /// <summary>
-        /// 一起拖的那一批（[0] 是被拖的那个）。
-        ///
-        /// **只在"整体移动"时组队**：拉长/缩短是"改这一个的时长"，
-        /// 把一批的时长一起改掉不会有人想要。而且被拖的那个必须**在选中里**
-        /// 才组队 —— 否则拖一个没选中的块会把旁边选中的一批也带走。
-        /// </summary>
-        private readonly List<DragOrigin> imBlockDragOrigins = new List<DragOrigin>();
-
-        internal bool ImBlockDragActive { get { return imBlockDrag; } }
-
-        /// <summary>边缘多宽算「贴边」—— 和旧版同一个数，够宽才好瞄准。</summary>
-        internal const float BlockEdgeZone = 6f;
-
-        /// <summary>
-        /// 拖动时「回到原位」的吸附半径（像素），和屏幕上那条竖线配套。
-        /// 比格吸附优先：看得见原点的线，就该吸得回原点。
-        /// </summary>
-        private const float OriginSnapPixels = 14f;
-
-        /// <summary>
-        /// 开始拖一个块。
-        ///
-        /// **横向拖和拖边缘是"改谱面"**：它们走的是和 uGUI 那版**同一套**
-        /// `CaptureDragOrigin`（抓原值）/ `SnapBlockTime`（吸附）/ `CommitBlockDrag`
-        /// （写回 + 撤销 + 联机上报）—— 那套是踩出来的，不重写一份。
-        /// 纵向（行号）是布局，不归这里管。
-        /// </summary>
-        internal bool BeginBlockDrag(LevelEvent target, BlockDragMode mode, float pointerTime)
-        {
-            imBlockDrag = false;
-
-            // 只读模式：块拖不动 —— 拖块会改谱面里的时间（提示统一由 AllowEdit 发）。
-            if (owner != null && !owner.AllowEdit())
-            {
-                return false;
-            }
-
-            if (target == null)
-            {
-                return false;
-            }
-            scnEditor editor = scnEditor.instance;
-            if (editor == null)
-            {
-                return false;
-            }
-            TimelineItem item = FindItemForEvent(target);
-            if (item == null || !IsEventStillLive(editor, target))
-            {
-                return false;
-            }
-            imBlockDragMode = mode;
-            imBlockDragOrigin = CaptureDragOrigin(item);
-            imBlockDragOrigins.Clear();
-            imBlockDragOrigins.Add(imBlockDragOrigin);
-            if (mode == BlockDragMode.Move && multiSelection.Count > 1
-                && multiSelection.Contains(target))
-            {
-                foreach (LevelEvent selected in multiSelection)
-                {
-                    if (selected == null || ReferenceEquals(selected, target))
-                    {
-                        continue;
-                    }
-                    TimelineItem other = FindItemForEvent(selected);
-                    if (other != null)
-                    {
-                        imBlockDragOrigins.Add(CaptureDragOrigin(other));
-                    }
-                }
-            }
-            imBlockDragPressTime = pointerTime;
-            imBlockDrag = true;
-            // ImGui 那条拖动也置脏：拖动期间早退被那条"拖动中永不早退"挡住，
-            // 但一开始这一笔能让块立刻进入跟随状态。
-            MarkBlocksDirty();
-            return true;
-        }
-
-        /// <summary>拖到 `pointerTime` 这个时间点（秒）。吸附和"吸回原地"的防护照抄旧版。</summary>
-        internal void DragBlockTo(float pointerTime)
-        {
-            if (!imBlockDrag)
-            {
-                return;
-            }
-            TimelineItem item = imBlockDragOrigin.Item;
-            if (item == null)
-            {
-                return;
-            }
-
-            float delta = pointerTime - imBlockDragPressTime;
-            float start = imBlockDragOrigin.Start;
-            float duration = imBlockDragOrigin.StartDuration;
-
-            switch (imBlockDragMode)
-            {
-                case BlockDragMode.Move:
-                    // **先看有没有回到原位。** 屏幕上那条竖线标的就是它 ——
-                    // 看得见就该吸得上。
-                    //
-                    // 只按格边界吸的话，拖回来会停在"最近的格"，未必是出发那一格：
-                    // 块的起点本来就不一定压在格边界上（角度偏移、变速都会让它偏），
-                    // 于是"拖回原来的地方"变成了"拖回附近的某个格"。
-                    if (Mathf.Abs(start + delta - imBlockDragOrigin.Start)
-                        <= OriginSnapPixels / Mathf.Max(1f, pixelsPerSecond))
-                    {
-                        start = imBlockDragOrigin.Start;
-                    }
-                    else
-                    {
-                        start = SnapBlockTime(start + delta);
-                    }
-                    break;
-                case BlockDragMode.ResizeRight:
-                {
-                    // 防「吸回起点」：原时长比半格还短时，最近的边界就是起点自己，
-                    // 时长会塌成 0、块缩到最小宽度，看起来像拉不动。宁可自由伸缩。
-                    float rawEnd = start + duration + delta;
-                    float end = SnapBlockTime(rawEnd);
-                    if (end <= start)
-                    {
-                        end = Mathf.Max(start, rawEnd);
-                    }
-                    duration = Mathf.Max(0f, end - start);
-                    break;
-                }
-                case BlockDragMode.ResizeLeft:
-                {
-                    // 右端钉住不动。同样防「吸过右端」——那样时长会变成负数。
-                    float end = start + duration;
-                    float newStart = SnapBlockTime(start + delta);
-                    if (newStart >= end)
-                    {
-                        newStart = Mathf.Clamp(start + delta, 0f, end);
-                    }
-                    duration = Mathf.Max(0f, end - newStart);
-                    start = newStart;
-                    break;
-                }
-            }
-
-            // **预览直接写在位置表上** —— 画布每帧现取，写进去就等于立刻跟手。
-            // 旧版是写 marker 的 Rect，这边没有 marker。
-            BlockPlacement placement = FindPlacementForEvent(item.Event);
-            if (placement != null)
-            {
-                placement.Time = start;
-                placement.PreviewDuration = duration;
-            }
-
-            // 整批跟着走，位移以被拖的那个为准（旧版同一套）。
-            // 跟随者只挪**位置**，时长不动。
-            if (imBlockDragOrigins.Count > 1
-                && ReferenceEquals(imBlockDragOrigins[0].Item, item))
-            {
-                float shift = start - imBlockDragOrigin.Start;
-                for (int i = 1; i < imBlockDragOrigins.Count; i++)
-                {
-                    DragOrigin follower = imBlockDragOrigins[i];
-                    if (follower.Item == null || follower.Item.Event == null)
-                    {
-                        continue;
-                    }
-                    BlockPlacement followerPlacement = FindPlacementForEvent(follower.Item.Event);
-                    if (followerPlacement != null)
-                    {
-                        followerPlacement.Time = follower.Start + shift;
-                    }
-                }
-            }
-        }
-
-        /// <summary>松手：还原原值（让提交那边能判"真的改了没有"）→ 写回谱面。</summary>
-        internal void EndBlockDrag()
-        {
-            if (!imBlockDrag)
-            {
-                return;
-            }
-            imBlockDrag = false;
-            // 拖动结束：拖尾状态作废 —— 松手后块要落在真实位置，不能再追。
-            dragTrailPositions.Clear();
-            // 拖动结束：块要落回提交/还原后的位置，立即重绑。
-            MarkBlocksDirty();
-
-            TimelineItem item = imBlockDragOrigin.Item;
-            scnEditor editor = scnEditor.instance;
-            if (item == null || item.Event == null || editor == null)
-            {
-                visualsDirty = true;
-                return;
-            }
-
-            BlockPlacement placement = FindPlacementForEvent(item.Event);
-            float finalStart = placement != null ? placement.Time : item.StartTime;
-            float finalDuration = placement != null && !float.IsNaN(placement.PreviewDuration)
-                ? placement.PreviewDuration
-                : item.Duration;
-
-            // 先还原成原值：CommitBlockDrag 要用**真实的 old** 判断有没有真的改动。
-            item.StartTime = imBlockDragOrigin.Start;
-            item.Duration = imBlockDragOrigin.StartDuration;
-
-            // **鼠标拖动：钉死 floor、只改偏移**（keepFloor: true）。
-            CommitBlockDrag(editor, item, finalStart, finalDuration,
-                imBlockDragOrigin.Floor, imBlockDragOrigin.AngleOffset,
-                imBlockDragOrigin.DataDuration, imBlockDragOrigin.HadDuration,
-                keepFloor: true);
-
-            // 提交之后 item 上的时间是**真实生效的**那个（没改动时就是原值），
-            // 位置表跟着它走，免得和参数栏显示的值对不上。
-            if (placement != null)
-            {
-                placement.PreviewDuration = float.NaN;
-                placement.Time = item.StartTime;
-            }
-
-            // 跟随者：和整批同一个时间位移，但**只改 angleOffset、不动 floor**
-            // （见 CommitFollowerDrag 的说明）。每项用**它自己的最终时间**算位移 ——
-            // 吸附之后各自对到了不同的格边界，位移不再相同。
-            for (int i = 1; i < imBlockDragOrigins.Count; i++)
-            {
-                DragOrigin follower = imBlockDragOrigins[i];
-                if (follower.Item == null || follower.Item.Event == null)
-                {
-                    continue;
-                }
-                BlockPlacement followerPlacement = FindPlacementForEvent(follower.Item.Event);
-                float finalFollowerStart = followerPlacement != null
-                    ? followerPlacement.Time
-                    : follower.Item.StartTime;
-                follower.Item.StartTime = follower.Start;
-                follower.Item.Duration = follower.StartDuration;
-                CommitFollowerDrag(editor, follower, finalFollowerStart - follower.Start);
-                if (followerPlacement != null)
-                {
-                    followerPlacement.Time = follower.Item.StartTime;
-                }
-            }
-            imBlockDragOrigins.Clear();
-        }
-
         private BlockPlacement FindPlacementForEvent(LevelEvent target)
         {
             if (target == null)
@@ -9865,7 +9517,6 @@ private static float MinimumPixelsPerSecond
             viewStartTime += dxPixels / Mathf.Max(1f, pixelsPerSecond);
             ClampViewStart();
             MarkManualNavigation();
-            visualsDirty = true;
         }
 
         /// <summary>画布上选中的块数（排查框选用）。</summary>
@@ -9900,7 +9551,7 @@ private static float MinimumPixelsPerSecond
             bool additive)
         {
             EnsureBlockPlacements();
-            float speed = Mathf.Max(1f, pixelsPerSecond);
+            TimelineViewport coord = CurrentViewport;
             if (!additive)
             {
                 multiSelection.Clear();
@@ -9912,15 +9563,15 @@ private static float MinimumPixelsPerSecond
                 {
                     continue;
                 }
-                float blockLeft = (placement.Time - viewStartTime) * speed;
-                float blockRight = blockLeft + Mathf.Max(BlockMinWidth,
-                    placement.Item.Duration * speed);
-                if (blockRight < left || blockLeft > right)
+                // **宽度含块间缝的扣减** —— 旧框选那版少减了 4 像素，
+                // 会把「框边界压在块之间的空白上」也算成命中。这里和绘制对齐。
+                TimelineBlockRect blockRect = TimelineBlockGeometry.Compute(
+                    placement.Time, placement.Item.Duration, placement.Row, coord);
+                if (blockRect.Right < left || blockRect.Left > right)
                 {
                     continue;
                 }
-                float blockTop = RulerHeight + placement.Row * BlockStridePixels - verticalScrollOffset;
-                if (blockTop + BlockHeightPixels < top || blockTop > bottom)
+                if (blockRect.Bottom < top || blockRect.Top > bottom)
                 {
                     continue;
                 }
@@ -9940,7 +9591,10 @@ private static float MinimumPixelsPerSecond
                 multiSelection.Add(selectedEvent);
             }
 
-            visualsDirty = true;
+            // **多选集合不进 `selectionFingerprint`，所以要显式重绑块。**
+            // 不然"只框了几个、主选中本来就是空"时描边不灭（同 ToggleSelectionOf）。
+            // 行表不用重建 —— 框选只改选中，不动任何事件的时间。
+            MarkBlocksDirty();
         }
 
         /// <summary>这个块在不在选中集里。选中状态归时间轴所有，ImGui 只是读。</summary>
@@ -9987,7 +9641,6 @@ private static float MinimumPixelsPerSecond
             // **游戏那一侧的选择也要跟上。**（装饰物和格子各有一份，
             // 见 SyncSceneSelection —— ImGui 点块这条路上原来漏了这一步。）
             SyncSceneSelection(item);
-            visualsDirty = true;
             // 单选换了块，描边要立刻重绑。
             MarkBlocksDirty();
         }
@@ -10077,7 +9730,7 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            float viewEnd = viewStartTime + bodyWidth / Mathf.Max(1f, pixelsPerSecond);
+            float viewEnd = CurrentViewport.XToTime(bodyWidth);
 
             int firstVisible = LowerBoundFloors(editor.floors, viewStartTime);
             int lastVisible = LowerBoundFloors(editor.floors, viewEnd);
@@ -10099,7 +9752,7 @@ private static float MinimumPixelsPerSecond
                 }
                 rulerTickMarks.Add(new RulerTick
                 {
-                    X = (floorTime - viewStartTime) * pixelsPerSecond,
+                    X = CurrentViewport.TimeToX(floorTime),
                     Label = floor.seqID.ToString()
                 });
             }
@@ -10382,26 +10035,13 @@ private static float MinimumPixelsPerSecond
             moduleLayer = CreateRect("ModuleLayer", viewport, 0f, 0f, bodyWidth, bodyHeight);
             moduleGraphic = moduleLayer.gameObject.AddComponent<ModulePolygonGraphic>();
             moduleGraphic.raycastTarget = false;
-            // 事件块层：夹在标尺上沿与视口之间，播放头在它上面。
+            // 拖拽原位竖线层：夹在格线之上、模块之下。
             //
-            // **不要再给它加 RectMask2D。** 视口自己已经有遮罩了；这一层
-            // 建的时候按当时的 bodyHeight 定尺寸，面板拉高之后它不跟着变 ——
-            // 多出来那一段就被它自己裁掉（用户看到「下面又被剪了」）。
+            // 事件块本身已经不再有 uGUI 实体（画在 UI Toolkit 画布上），
+            // 这一层现在只剩 `dragOriginGuide` 一根竖线，也没有任何交互组件 ——
+            // 于是既不需要 RectMask2D，也不需要铅笔模式下的 CanvasGroup 让路。
             blockLayer = CreateRect("BlockLayer", viewport, 0f, 0f, bodyWidth, bodyHeight);
-            // **铅笔模式要能压过块。**
-            //
-            // 每个块身上挂着 Button 和 TimelineBlockDrag，它们自己实现
-            // IPointerDownHandler —— 从块上按下时事件被块吃掉，视图这条
-            // OnPointerDown 根本不跑。画圈时手一定会划过块，那样就画不成。
-            //
-            // 挂个 CanvasGroup，开着铅笔时把 `blocksRaycasts` 关掉，
-            // 事件就会穿过块层落到视图上（视图组件在 panel 根节点上）。
-            blockLayerGroup = blockLayer.gameObject.AddComponent<CanvasGroup>();
-            markerLayer = CreateRect("MarkerLayer", viewport, 0f, 0f, bodyWidth, bodyHeight);
-            // 网格线是时间块层的独立同级节点。让可交互的事件块
-            // 压在这些线上方，同时把播放头留在
-            // 最顶层的可视元素。
-            markerLayer.SetAsLastSibling();
+            // 播放头建在这一层之后，所以仍在它上面。
 
             Image rulerImage = CreateImage("RulerBackdrop", viewport, 0f, 0f, bodyWidth, RulerHeight, RulerStrip);
             rulerImage.raycastTarget = true;
@@ -10655,7 +10295,6 @@ private static float MinimumPixelsPerSecond
                     viewGliding = true;
                 }
                 MarkManualNavigation();
-                visualsDirty = true;
             }
 
             if (jumpField != null)
@@ -10928,7 +10567,6 @@ private static float MinimumPixelsPerSecond
             {
                 laneItems[i].Clear();
             }
-            layoutItems.Clear();
             verticalScrollOffset = 0f;
 
             totalDuration = 0f;
@@ -10942,7 +10580,6 @@ private static float MinimumPixelsPerSecond
                 // 停在零，而 keptScroll 白留一份。
                 verticalScrollOffset = keptScroll;
                 layoutDirty = true;
-                visualsDirty = true;
                 // 谱面数据重建成空集了，块清单也得跟着重绑。
                 MarkBlocksDirty();
                 return;
@@ -10992,7 +10629,6 @@ private static float MinimumPixelsPerSecond
             ClampVerticalScroll();
             UpdateSummary();
             layoutDirty = true;
-            visualsDirty = true;
 
             // **事件清单变了，模块归属要跟着重算。**
             //
@@ -11098,7 +10734,7 @@ private static float MinimumPixelsPerSecond
             // 为什么这个组合在这一版是稳的：
             //   · **改参数**（透明度、颜色、缓速…）→ 键确实会变，但重绑那边
             //     有"按位置兜底"（见 `RebindBlockPlacements`），改完块**留在原地**；
-            //   · **拖动** → `DragBlockTo` 只写 `placement`（画布预览），
+            //   · **拖动** → `PreviewBlockDrag` 只写 `placement`（画布预览），
             //     事件数据要等 `EndBlockDrag` 才提交 —— 拖动**全程**键不变；
             //     但**提交之后**格和时间都变了，键跟着变，所以重绑那边还留了一手
             //     「按事件对象认」（见 `RebindBlockPlacements` 里的 `oldRowsByEvent`），
@@ -11171,7 +10807,10 @@ private static float MinimumPixelsPerSecond
 
         private void RebuildDynamicRows()
         {
-            layoutItems.Clear();
+            // 参与装箱的只有可见车道的块。这份清单是**纯局部量**：装完箱就没人
+            // 再读它的顺序了（原来最后还有一次按时间重排的 `Sort`，那是喂给已删的
+            // 分类框池的），所以不挂字段。
+            var layoutItems = new List<TimelineItem>();
             for (int lane = 0; lane < LaneCount; lane++)
             {
                 if (LaneIsVisible((TimelineLane)lane))
@@ -11181,128 +10820,54 @@ private static float MinimumPixelsPerSecond
             }
             layoutItems.Sort(CompareTimelineItemsForLayout);
 
-            // Each event type gets its own band of rows, so a row never mixes colours
-            // and same-length blocks of one type line up. Types are walked in the order
-            // they first appear in the chart, which keeps the bands stable as events are
-            // edited instead of reshuffling with the time.
-            Dictionary<int, TimelineSection> collapsedByType = SnapshotCollapsedSections();
-            Dictionary<int, float> scrollByType = SnapshotRowScroll();
-            layoutSections.Clear();
             layoutRows.Clear();
             float minimumDuration = (MinimumPointEventWidth + EventGap)
                 / Mathf.Max(1f, pixelsPerSecond);
-            // 图层模式的排法是「所有事件按时间重叠全局装箱」，不按类型分组：
-            // 每个事件贪心放进第一个放得下的行，行高固定。所以这一模式
-            // 只产出一个 section，把全部事件丢进去一起装箱。
+            // **所有可见事件按时间重叠全局装箱**，不再按事件类型分桶 ——
+            // 分组装箱是旧「分类卷帘」模型的骨架，那一整套（分类框、折叠、
+            // 每框独立滚动）已经删掉，分类收窄现在靠预览工具栏那排车道图标。
             //
-            // 分类收窄靠预览工具栏上那排车道图标。
-            var bucketsByType = new Dictionary<int, List<TimelineItem>>();
-            var orderedTypes = new List<int>();
-            if (layoutMode == TimelineLayoutMode.LayerStack)
+            // 每个事件贪心放进第一个放得下的行，行高固定。
+            for (int itemIndex = 0; itemIndex < layoutItems.Count; itemIndex++)
             {
-                bucketsByType[LayerStackTypeKey] = new List<TimelineItem>(layoutItems);
-                orderedTypes.Add(LayerStackTypeKey);
-            }
-            else
-                // 卷帘模式：每个事件类型一个桶，桶内按类型独立装箱。
+                TimelineItem item = layoutItems[itemIndex];
+
+                float layoutDuration = Mathf.Max(item.Duration, minimumDuration);
+                var interval = new RowInterval
                 {
-                for (int scanIndex = 0; scanIndex < layoutItems.Count; scanIndex++)
-                {
-                    int scanKey = GetLayoutTypeKey(layoutItems[scanIndex]);
-                    List<TimelineItem> existingBucket;
-                    if (!bucketsByType.TryGetValue(scanKey, out existingBucket))
-                    {
-                        existingBucket = new List<TimelineItem>();
-                        bucketsByType.Add(scanKey, existingBucket);
-                        orderedTypes.Add(scanKey);
-                    }
-                    existingBucket.Add(layoutItems[scanIndex]);
-                }
-            }
-
-            for (int typeIndex = 0; typeIndex < orderedTypes.Count; typeIndex++)
-            {
-                int typeKey = orderedTypes[typeIndex];
-                int bandStart = layoutRows.Count;
-                List<TimelineItem> bucket = bucketsByType[typeKey];
-                for (int itemIndex = 0; itemIndex < bucket.Count; itemIndex++)
-                {
-                    TimelineItem item = bucket[itemIndex];
-
-                    float layoutDuration = Mathf.Max(item.Duration, minimumDuration);
-                    var interval = new RowInterval
-                    {
-                        StartTime = item.StartTime,
-                        EndTime = item.StartTime + layoutDuration,
-                        Item = item
-                    };
-
-                    // Only this type's rows are candidates, and they are scanned in
-                    // order, so a long block claims an upper row and everything it
-                    // overlaps is pushed below it.
-                    int rowIndex = bandStart;
-                    int insertionIndex = 0;
-                    for (; rowIndex < layoutRows.Count; rowIndex++)
-                    {
-                        if (TryFindRowInsertion(layoutRows[rowIndex], interval, out insertionIndex))
-                        {
-                            break;
-                        }
-                    }
-                    if (rowIndex == layoutRows.Count)
-                    {
-                        layoutRows.Add(new List<RowInterval>());
-                        insertionIndex = 0;
-                    }
-
-                    item.DisplayRow = rowIndex;
-                    layoutRows[rowIndex].Insert(insertionIndex, interval);
-                }
-
-                bool layerStack = layoutMode == TimelineLayoutMode.LayerStack;
-                var section = new TimelineSection
-                {
-                    TypeKey = typeKey,
-                    // 图层模式没有「某个类型」可言——它是全部事件混装，
-                    // 所以不该套用事件类型的名字和图标。
-                    Title = layerStack ? "全部事件" : GetEventName((LevelEventType)typeKey),
-                    Icon = layerStack ? null : GetTypeIcon((LevelEventType)typeKey),
-                    EventRowBandStart = bandStart,
-                    EventRowCount = layoutRows.Count - bandStart
+                    StartTime = item.StartTime,
+                    EndTime = item.StartTime + layoutDuration,
+                    Item = item
                 };
-                TimelineSection collapsed;
-                if (collapsedByType.TryGetValue(typeKey, out collapsed))
+
+                // 每行的区间按 StartTime 有序，从上往下扫到第一个放得下的就停 ——
+                // 长块先占住上面的行，和它重叠的都被挤到下面去。
+                int rowIndex = 0;
+                int insertionIndex = 0;
+                for (; rowIndex < layoutRows.Count; rowIndex++)
                 {
-                    section.Collapsed = collapsed.Collapsed;
+                    if (TryFindRowInsertion(layoutRows[rowIndex], interval, out insertionIndex))
+                    {
+                        break;
+                    }
                 }
-                // 平铺模式没有表头，也就没有东西能把一个折叠的盒子展开 ——
-                // 万一留着旧状态，整条会被折成一行又没法救。所以强制展开。
-                if (layerStack)
+                if (rowIndex == layoutRows.Count)
                 {
-                    section.Collapsed = false;
+                    layoutRows.Add(new List<RowInterval>());
+                    insertionIndex = 0;
                 }
-                float keptScroll;
-                if (scrollByType.TryGetValue(typeKey, out keptScroll))
-                {
-                    section.RowScrollOffset = keptScroll;
-                }
-                // 层堆叠模式没有框在滚，每个分类整个展开。残留的滚动偏移
-                // 必须清掉：那个模式的布局不减去它（行直接从框顶往下排），
-                // 而标记的位置仍然减——两侧不一致会让整框的行整体上移。
-                if (layoutMode != TimelineLayoutMode.SectionRoll)
-                {
-                    section.RowScrollOffset = 0f;
-                }
-                section.ShownRows = section.Collapsed
-                    ? Mathf.Min(1, section.EventRowCount)
-                    : section.EventRowCount;
-                layoutSections.Add(section);
+
+                item.DisplayRow = rowIndex;
+                layoutRows[rowIndex].Insert(insertionIndex, interval);
             }
 
             // 这里原来还有一次 `BuildRowTable()` —— 它把 marker 池、分类框池、
             // 表头池、行底衬池、标尺池全建出来。现在时间轴是 ImGui 画的，
             // 那些池子一个都不用了，连创建一起删了。
-            layoutItems.Sort(CompareTimelineItems);
+            //
+            // 紧随其后的那次 `layoutItems.Sort(CompareTimelineItems)` 也一起删了：
+            // 它喂的就是那几个池子的遍历顺序，池子没了之后这一句排的是个再也没人
+            // 读的局部清单 —— 纯空转。
 
             // **重建「事件 → 排版格」索引。** `layoutRows` 只在这里被改，所以放在
             // 这里就永远同步（见 `itemByEvent` 的说明）。同一个事件在同一帧里
@@ -11331,73 +10896,9 @@ private static float MinimumPixelsPerSecond
             UpdateSummary();
         }
 
-        private static int GetLayoutTypeKey(TimelineItem item)
-        {
-            return (int)item.Event.eventType;
-        }
-
-        /// <summary>
-        /// Captures which bands were collapsed before the rows are recomputed. The
-        /// sections themselves are rebuilt from scratch each pass, so the state has to
-        /// survive by type rather than by object identity.
-        /// </summary>
-        /// <summary>
-        /// Each band's own scroll, keyed by type.
-        ///
-        /// Needed for the same reason the collapsed set is: RebuildDynamicRows clears
-        /// layoutSections and builds new ones, so a scroll kept only on the old objects is lost
-        /// the moment anything marks the layout dirty -- which is exactly what scrolling does,
-        /// so the band snapped back to its first row on the next frame.
-        /// </summary>
-
-        /// <summary>
-        /// Captures which bands were collapsed before the rows are recomputed. The
-        /// sections themselves are rebuilt from scratch each pass, so the state has to
-        /// survive by type rather than by object identity.
-        /// </summary>
-        /// <summary>
-        /// Each band's own scroll, keyed by type.
-        ///
-        /// Needed for the same reason the collapsed set is: RebuildDynamicRows clears
-        /// layoutSections and builds new ones, so a scroll kept only on the old objects is lost
-        /// the moment anything marks the layout dirty -- which is exactly what scrolling does,
-        /// so the band snapped back to its first row on the next frame.
-        /// </summary>
-        private Dictionary<int, float> SnapshotRowScroll()
-        {
-            var scroll = new Dictionary<int, float>();
-            for (int i = 0; i < layoutSections.Count; i++)
-            {
-                TimelineSection section = layoutSections[i];
-                if (section != null && section.RowScrollOffset > 0.01f)
-                {
-                    scroll[section.TypeKey] = section.RowScrollOffset;
-                }
-            }
-            return scroll;
-        }
-
-        private Dictionary<int, TimelineSection> SnapshotCollapsedSections()
-        {
-            var collapsed = new Dictionary<int, TimelineSection>();
-            for (int i = 0; i < layoutSections.Count; i++)
-            {
-                TimelineSection section = layoutSections[i];
-                if (section != null && section.Collapsed)
-                {
-                    collapsed[section.TypeKey] = section;
-                }
-            }
-            return collapsed;
-        }
         /// <summary>
         /// The editor icon for an event type, straight from the sprite table the game
-        /// fills when the editor opens. Also used for the band header.
-        /// </summary>
-
-        /// <summary>
-        /// The editor icon for an event type, straight from the sprite table the game
-        /// fills when the editor opens. Also used for the band header.
+        /// fills when the editor opens. Also used by the lane filter icons.
         /// </summary>
         private static Sprite GetTypeIcon(LevelEventType eventType)
         {
@@ -11443,28 +10944,6 @@ private static float MinimumPixelsPerSecond
             return !overlapsPrevious && !overlapsNext;
         }
 
-        private void RefreshGeometry()
-        {
-            visualsDirty = false;
-            if (!viewInitialized || bodyWidth <= 1f)
-            {
-                return;
-            }
-
-            if (layoutDirty)
-            {
-                RebuildDynamicRows();
-            }
-            // **这里是旧排版模型的"摆位"那一段，已经整段删掉了。**
-            //
-            // 原来它每帧按分类框把 320 个 marker、分类框、表头、行底衬、
-            // 折叠徽标一个个摆到 RectTransform 上。现在时间轴是 ImGui 画的
-            // （见 EditorImGuiTimelineBody），这一段全成了白算。
-            //
-            // 上面那几行**保留**：`RebuildDynamicRows` 会重建 `layoutItems`
-            // （有哪些事件），而画布那边正是拿它当数据源。行装箱、layoutRows /
-            // layoutRowY 那些留到第二阶段再清。
-        }
         /// <summary>
         /// Content-space Y of the last row a band shows, in the band's current state.
         /// </summary>
@@ -11560,12 +11039,8 @@ private static float MinimumPixelsPerSecond
         // Feathering spreads the stroke's apparent weight, so the solid core is set a
         // little wider than a plain hairline to end up reading as the same thickness.
         // 1.4 → 2.4：块变小/变暗之后 1.4 的线几乎看不见。
-        /// <summary>块高低于这个值就不画缓速曲线（扁到没有可读形状）。</summary>
-        private const float EaseCurveHideBelowHeight = 26f;
 
         internal const float EaseCurveThickness = 2.4f;
-        internal const float EaseCurveMarginX = 3f;
-        internal const float EaseCurveMarginY = 2f;
 
         // Width of the feathered edge drawn outside the stroke, in UI pixels. A hard
         // edged strip stair-steps once a steep ease is squeezed into a block only ~18
@@ -11839,52 +11314,81 @@ private static float MinimumPixelsPerSecond
         private bool blockDragActive;
 
         /// <summary>
-        /// 诊断用：这一轮"卡住"是否已经报过。
+        /// 这一轮「收尾丢失」是否已经报过（<see cref="RecoverLostBlockDrag"/> 与
+        /// 拖动提交路径共用）。
         ///
-        /// 只在 VerboseDiagnostics 下有意义。卡住会持续很多帧，不设这个会把日志刷爆。
+        /// 收尾丢失会持续很多帧（每帧都满足判据），不设这个会把日志刷爆。
         /// </summary>
         private bool diagStuckLogged;
 
-        /// <summary>诊断用：跟随者越界报过几条（限流，免得刷爆日志）。</summary>
+        /// <summary>收尾丢失已连续成立几帧（见 <see cref="RecoverLostDrag"/>）。</summary>
+        private int lostDragFrames;
+
+        /// <summary>跟随者越界报过几条（限流，免得刷爆日志）。</summary>
         private int diagClampLogged;
 
-        /// <summary>诊断用：拖动中的 marker 被回收循环拦下过几次（限流）。</summary>
-
         /// <summary>
-        /// 诊断：抓「块拖动收尾没走到」。
+        /// 兜底：块拖动该收没收，就在这里收掉。
         ///
-        /// 正常路径是松手 → marker.OnEndDrag → EndBlockDrag / CancelBlockDrag 把
-        /// blockDragActive 清掉。而 marker 故意不实现 IPointerUpHandler，退出拖动
-        /// 只有 OnEndDrag 这一条路；OnEndDrag 里又有个「框选优先」的分支会直接
-        /// return。所以只要有一次没走到收尾，这个标志就永久挂着：
-        /// 块按 dragPointerLocal 停在空中（RefreshGeometry 的分支），
-        /// 滚轮被 OnScroll 挡掉，RefreshData 也被跳过（撤回后画面不动）。
+        /// **为什么要兜底。** 退出拖动本来只有 `marker.OnEndDrag` 一条路 ——
+        /// marker 故意不实现 `IPointerUpHandler`（它和 Button 抢事件，见类头注释）。
+        /// 那条路会丢的情况是真实存在的：被拖的块滑出视口时如果落进回收循环，
+        /// GameObject 一 inactive，Unity 就派发不到 OnEndDrag。拖动中的 marker
+        /// 已经被排除在回收之外，但别的路径（重建工作台、切换谱面、切场景）
+        /// 同样能让事件到不了。
         ///
-        /// 这里不做任何修复，只把当时的完整状态打出来 —— 先看清是哪条分支漏的。
+        /// 一旦漏掉，`blockDragActive` 就永久挂着，后果是连锁的：块按
+        /// `dragPointerLocal` 停在空中（CollectBlocks 的拖动分支）、滚轮被
+        /// OnScroll 挡掉、RefreshData 也被跳过（撤回后画面不动）。
+        ///
+        /// **判据只有一条：左键松了但拖动还挂着。** 拖块只能由左键发起，
+        /// 拖动期间左键必然一直按着 —— 不成立就说明收尾丢了。
+        ///
+        /// 用 `CancelBlockDrag` 而不是 `EndBlockDrag`：事件已经丢了，这一下算
+        /// 没拖成，把行表和预览退回起点，不要凭空提交一次用户没松手确认的编辑。
         /// </summary>
-        private void DiagCheckStuckBlockDrag()
+        private void RecoverLostDrag()
         {
-            if (Main.Settings == null || !Main.Settings.VerboseDiagnostics)
+            bool lost = (blockDragActive || draggingModule != null) && !Input.GetMouseButton(0);
+            if (!lost)
+            {
+                lostDragFrames = 0;
+                diagStuckLogged = false;
+                return;
+            }
+
+            // **必须连续两帧都成立才动手。** 事件派发（EventSystem.Update）与
+            // 组件 Update 之间的先后没有保证：若本帧 Update 先跑、OnEndDrag 后派发，
+            // 只看一帧就会在用户还按着的时候误取消。第二帧还挂着才是真没人来收。
+            lostDragFrames++;
+            if (lostDragFrames < 2)
             {
                 return;
             }
 
-            if (blockDragActive && !Input.GetMouseButton(0))
+            if (!diagStuckLogged)
             {
-                if (diagStuckLogged)
-                {
-                    return;
-                }
                 diagStuckLogged = true;
-                Main.Logger.Log("[TimelineDrag] 卡住：左键已松开但 blockDragActive 还在"
+                Main.Logger.Log("[TimelineDrag] 拖动收尾丢失，已自动收掉："
+                    + " block=" + blockDragActive
+                    + " module=" + (draggingModule == null ? "null" : draggingModule.Name)
                     + " marqueeActive=" + marqueeActive
-                    + " dragPointerValid=" + dragPointerValid
                     + " members=" + dragOrigins.Count
                     + " item=" + (blockDragItem == null ? "null" : blockDragItem.Name));
             }
-            else if (!blockDragActive)
+
+            // **两者收法不同。**
+            //   · 块拖动是「预览未提交」—— 取消，行表和预览退回起点，
+            //     绝不凭空写一次用户没松手确认的编辑。
+            //   · 模块拖动时多边形已经实时挪到位了 —— 走 EndModuleDrag 收
+            //     （没真正移动过它内部什么都不记），取消会让框跳回原处。
+            if (blockDragActive)
             {
-                diagStuckLogged = false;
+                CancelBlockDrag();
+            }
+            if (draggingModule != null)
+            {
+                EndModuleDrag();
             }
         }
 
@@ -11899,17 +11403,7 @@ private static float MinimumPixelsPerSecond
         private TimelineItem blockDragItem;
 
         /// <summary>
-        /// 正在拖的那个 marker 组件。
-        ///
-        /// 用途只有一个：在 RefreshGeometry 末尾的回收循环里放行它。
-        /// 被拖的块滑出视口时会被跳过分配（那两处 continue），落进回收循环
-        /// 就会 SetActive(false)；GameObject 一 inactive，Unity 就派发不到
-        /// OnEndDrag（GetComponents 拿不到组件），drag 状态永久卡住。
-        /// </summary>
-        private TimelineMarker blockDragMarker;
-
-        /// <summary>
-        /// 拖动中块要跟的光标位置（`markerLayer` 的左上角原点坐标），
+        /// 拖动中块要跟的光标位置（**视口坐标：左上原点、y 向下**），
         /// 以及"抓取偏移" —— 按下时块的左上角相对光标的位移。
         ///
         /// 有了抓取偏移，块才是"被拎着走"而不是"左上角吸到光标上"。
@@ -11964,57 +11458,27 @@ private static float MinimumPixelsPerSecond
 
         private readonly List<DragOrigin> dragOrigins = new List<DragOrigin>();
 
-        /// <summary>屏幕点 → `markerLayer` 的左上角原点坐标（x 向右、y 向下）。</summary>
-        private Vector2 ToMarkerLayerTopLeft(Vector2 screenPoint)
-        {
-            if (markerLayer == null)
-            {
-                return Vector2.zero;
-            }
-
-            Vector2 local;
-            if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(
-                    markerLayer, screenPoint, null, out local))
-            {
-                return Vector2.zero;
-            }
-
-            // 用 rect 的边界换算，和轴心在哪无关。
-            Rect rect = markerLayer.rect;
-            return new Vector2(local.x - rect.xMin, rect.yMax - local.y);
-        }
-
-        /// <summary>某个块的**左上角**在 markerLayer 左上角坐标系里的位置。</summary>
-        private Vector2 MarkerLayerTopLeftOf(RectTransform rect)
-        {
-            if (markerLayer == null || rect == null)
-            {
-                return Vector2.zero;
-            }
-
-            Vector3[] corners = new Vector3[4];
-            rect.GetWorldCorners(corners);
-            // GetWorldCorners 的顺序：0=左下 1=左上 2=右上 3=右下。
-            Vector3 local = markerLayer.InverseTransformPoint(corners[1]);
-            Rect layer = markerLayer.rect;
-            return new Vector2(local.x - layer.xMin, layer.yMax - local.y);
-        }
-
         /// <summary>
         /// 拖动开始：记下抓取偏移。有了它，块才是"被拎着走"，
         /// 而不是左上角吸到光标上。
+        ///
+        /// **坐标系是视口左上角、y 向下那一套。** 以前这里换算到 `markerLayer`，
+        /// 而 marker 层已经随 uGUI 后端删掉了；块矩形本来就由
+        /// `TimelineBlockGeometry.Compute` 在视口坐标里算出来，两套坐标没有
+        /// 再对齐一次的必要 —— 少一层换算就少一处能算错的地方。
         /// </summary>
-        private void BeginBlockDragPointer(Vector2 screenPoint, TimelineMarker marker)
+        private void BeginBlockDragPointer(Vector2 screenPoint, TimelineBlockRect blockRect)
         {
-            if (marker == null || marker.Rect == null)
+            Vector2 point;
+            if (!TryGetViewportPoint(screenPoint, out point))
             {
                 dragPointerValid = false;
                 return;
             }
 
-            dragPointerLocal = ToMarkerLayerTopLeft(screenPoint);
+            dragPointerLocal = point;
             dragPressPointerLocal = dragPointerLocal;
-            dragGrabOffset = dragPointerLocal - MarkerLayerTopLeftOf(marker.Rect);
+            dragGrabOffset = dragPointerLocal - new Vector2(blockRect.Left, blockRect.Top);
             dragPointerValid = true;
         }
 
@@ -12025,7 +11489,12 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            dragPointerLocal = ToMarkerLayerTopLeft(screenPoint);
+            Vector2 point;
+            if (!TryGetViewportPoint(screenPoint, out point))
+            {
+                return;
+            }
+            dragPointerLocal = point;
             dragPointerValid = true;
 
             // **纵向也跟手。**
@@ -12058,7 +11527,8 @@ private static float MinimumPixelsPerSecond
             }
             float stride = Mathf.Max(1f, BlockStridePixels);
             float desiredTop = dragPointerLocal.y - dragGrabOffset.y;
-            int row = Mathf.Max(0, Mathf.RoundToInt((desiredTop - ContentTop()) / stride));
+            int row = Mathf.Max(0, Mathf.RoundToInt(
+                (desiredTop - CurrentViewport.ContentTop) / stride));
             if (blockDragRow >= 0 && row == blockDragRow)
             {
                 return;
@@ -12102,7 +11572,6 @@ private static float MinimumPixelsPerSecond
             float depth = Mathf.Abs(direction);
             verticalScrollOffset += direction * 900f * depth * depth * Time.unscaledDeltaTime;
             ClampVerticalScroll();
-            visualsDirty = true;
             ApplyBlockDragRowFromPointer();
         }
 
@@ -12123,7 +11592,6 @@ private static float MinimumPixelsPerSecond
             if (fixedLayout)
             {
                 RepackRowsByTypePriority();
-                visualsDirty = true;
             }
             if (Main.Overlay != null)
             {
@@ -12264,55 +11732,57 @@ private static float MinimumPixelsPerSecond
                 return byTime != 0 ? byTime : a.Item.FloorId.CompareTo(b.Item.FloorId);
             });
 
-            // **全局首次适配 + 行内二分。**
+            // 占位口径**暂时原样保留**（步 3 才改成纯时间，那一步会让缩放彻底退出排版）。
             //
-            // 每一行维护"按起点排好的区间表"，插入时二分找位置，只比较相邻两段
-            // —— 原来每块都线性扫整行，3400 块 × 上百行要几百毫秒，只能挂在载入
-            // 时；现在单次约几毫秒，可以跟着缩放做（防抖后重排）。
-            List<List<float>> rowStarts = new List<List<float>>();
-            List<List<float>> rowEnds = new List<List<float>>();
-            // 占位要把**块间距**也算进去：绘制时块宽是
+            // 现在仍然是「像素宽换算成秒」：块画出来是
             // `max(BlockMinWidth, 时长×pps − BlockGap)`，两块贴边时若只按
             // 最小块宽占位，视觉上还会蹭在一起（最小缩放档最明显）。
             float perSecond = Mathf.Max(1f, pixelsPerSecond);
             float minSpan = (BlockMinWidth + BlockGap) / perSecond;
 
+            // **装箱交给纯函数**（`Timeline/RowPacking.cs`）。
+            //
+            // 它内部按「优先级 → 起点 → 次序 → 原下标」排序再做全局首次适配，
+            // 和上面 `ordered` 的排序口径一致。多一层**原下标兜底**是为了
+            // 可复现 —— `List.Sort` 不稳定，完全相同的两块先后本来不确定。
+            var items = new List<RowPackingItem>(ordered.Count);
             for (int i = 0; i < ordered.Count; i++)
             {
                 BlockPlacement placement = ordered[i];
-                float blockStart = placement.Time;
-                float blockEnd = blockStart + Mathf.Max(minSpan,
-                    placement.Item.Duration + BlockGap / perSecond);
-
-                int row = -1;
-                for (int r = 0; r < rowStarts.Count; r++)
+                items.Add(new RowPackingItem
                 {
-                    List<float> starts = rowStarts[r];
-                    List<float> ends = rowEnds[r];
-                    int at = LowerBound(starts, blockStart);
-                    bool clash = (at > 0 && ends[at - 1] > blockStart)
-                        || (at < starts.Count && starts[at] < blockEnd);
-                    if (!clash)
-                    {
-                        starts.Insert(at, blockStart);
-                        ends.Insert(at, blockEnd);
-                        row = r;
-                        break;
-                    }
-                }
-                if (row < 0)
-                {
-                    rowStarts.Add(new List<float> { blockStart });
-                    rowEnds.Add(new List<float> { blockEnd });
-                    row = rowStarts.Count - 1;
-                }
-                placement.Row = row;
+                    Priority = LayoutPriorityOf(placement.Item.Event),
+                    Start = placement.Time,
+                    Span = Mathf.Max(minSpan,
+                        placement.Item.Duration + BlockGap / perSecond),
+                    TieBreak = placement.Item.FloorId,
+                });
             }
-            // **脚底置脏。** 早退判据只看 `blocksDirtyVersion`，不看
-            // `visualsDirty`；不 +1 的话缩放重排完照样早退，块位置要等
-            // 30 帧兜底才更新（见字段声明处的说明）。
+            // **严格分带**（`PackGrouped`），不是全局首次适配 —— 后者会让
+            // 后一类的块钻进前一类的空隙里，看起来就是"A 类里混进一个 B"。
+            // **全局首次适配**（`Pack`）—— 就是用户 2026-12-06 之前满意的那份效果。
+            //
+            // 曾经试过两版"严格分带"（`PackGrouped`），都不行：
+            //
+            //   · 全类型分带 → 几十种类型各占一行，纵向全是空行
+            //   · 阈值 3 分带 → 大类型独占一段，但它的块若都在别的时段，
+            //     那段在视口里就是几行空白（用户截图里的"很多空行"）
+            //
+            // 全局首次适配虽然允许后一类的块钻进前一类的空隙（看起来偶尔"交错"），
+            // 但**最紧凑、没有空行**，而且这正是用户说"很满意"的那份效果。
+            //
+            // 交错只在"缩放后重排"时才会显现（每次用新缩放重算）；
+            // 那个触发点已经删掉了 —— 现在排版只在「打开谱面」和
+            // 「工程 → 重置时间轴排版」时发生。
+            int[] packedRows = RowPacking.Pack(items);
+            for (int i = 0; i < ordered.Count && i < packedRows.Length; i++)
+            {
+                ordered[i].Row = packedRows[i];
+            }
+
+            // **脚底置脏。** 早退判据只比 `blocksDirtyVersion`；不 +1 的话
+            // 缩放重排完照样早退，块位置要等 30 帧兜底才更新（见字段声明处的说明）。
             blocksDirtyVersion++;
-            visualsDirty = true;
         }
 
         /// <summary>`list` 里第一个 >= value 的下标（二分）。</summary>
@@ -12333,21 +11803,6 @@ private static float MinimumPixelsPerSecond
                 }
             }
             return low;
-        }
-
-
-
-        private static bool RowFits(List<Vector2> intervals, float start, float end)
-        {
-            for (int i = 0; i < intervals.Count; i++)
-            {
-                Vector2 interval = intervals[i];
-                if (start < interval.y && interval.x < end)
-                {
-                    return false;
-                }
-            }
-            return true;
         }
 
         /// <summary>
@@ -12398,7 +11853,6 @@ private static float MinimumPixelsPerSecond
                 if (placement.Row != row)
                 {
                     placement.Row = row;
-                    visualsDirty = true;
                     // **行号是工程数据。** 不置这个位，Ctrl+S 不会写、关工作台
                     // 也不会提示保存 —— 重开谱面时位置就"自己没了"。
                     projectDirty = true;
@@ -12426,7 +11880,7 @@ private static float MinimumPixelsPerSecond
             }
             float speed = Mathf.Max(1f, pixelsPerSecond);
             float selfLeft = self.Time * speed;
-            float selfWidth = Mathf.Max(BlockMinWidth, self.Item.Duration * speed - BlockGap);
+            float selfWidth = TimelineBlockGeometry.DrawnWidth(self.Item.Duration, speed);
             float selfRight = selfLeft + selfWidth;
 
             for (int i = 0; i < blockPlacements.Count; i++)
@@ -12447,9 +11901,10 @@ private static float MinimumPixelsPerSecond
                     continue;
                 }
                 float otherLeft = other.Time * speed;
-                float otherWidth = Mathf.Max(BlockMinWidth,
-                    other.Item.Duration * speed - BlockGap);
-                if (selfLeft < otherLeft + otherWidth && otherLeft < selfRight)
+                float otherWidth = TimelineBlockGeometry.DrawnWidth(
+                    other.Item.Duration, speed);
+                float otherRight = otherLeft + otherWidth;
+                if (TimelineRowLayout.Overlaps(selfLeft, selfRight, otherLeft, otherRight))
                 {
                     return true;
                 }
@@ -12522,9 +11977,8 @@ private static float MinimumPixelsPerSecond
 
             // 起点表清掉：横纵都不再提交。
             origins.Clear();
-            // 行号已退回原值，得让 `CollectBlocks` 重跑（它不看 visualsDirty）。
+            // 行号已退回原值，得让 `CollectBlocks` 重跑（它只看指纹与脏版本）。
             blocksDirtyVersion++;
-            visualsDirty = true;
             return true;
         }
 
@@ -12579,8 +12033,11 @@ private static float MinimumPixelsPerSecond
                 }
             }
             // 行号变了就得让 `CollectBlocks` 重跑一遍（见字段声明处的说明）。
-            blocksDirtyVersion++;
-            visualsDirty = true;
+            //
+            // **走 `MarkBlocksDirty()` 而不是直接 `blocksDirtyVersion++`**：
+            // 撤销 / 重做也是"行号变了"，要顺带把内存里的事件顺序同步回来
+            // （用户 2026-12-06 定的：撤销后也重排一次）。
+            MarkBlocksDirty();
         }
 
         /// <summary>
@@ -12624,7 +12081,7 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
-            EditorCommandHistory.RecordBlockRows(this,
+            EditorCommandHistory.RecordBlockRows(ApplyBlockRows,
                 targets.ToArray(), fromRows.ToArray(), toRows.ToArray());
         }
 
@@ -12644,13 +12101,6 @@ private static float MinimumPixelsPerSecond
             }
             // 整张行表换回快照了，`CollectBlocks` 必须重跑。
             blocksDirtyVersion++;
-            visualsDirty = true;
-        }
-
-        /// <summary>内容区（标尺以下）在标记层坐标系里的顶端。</summary>
-        private float ContentTop()
-        {
-            return RulerHeight - verticalScrollOffset;
         }
 
         private DragOrigin CaptureDragOrigin(TimelineItem item)
@@ -12717,7 +12167,12 @@ private static float MinimumPixelsPerSecond
             return null;
         }
 
-        /// <summary>拖动中的块描红：和别人的像素区间叠上了，松手会作废。</summary>
+        /// <summary>
+        /// 拖动中的块描红：和别人的像素区间叠上了，松手会作废。
+        ///
+        /// 画布（UiToolkitTimelineCanvas）只认一个描边色，所以「选中白边」
+        /// 和「重叠红边」要靠 OutlineColorFor 先把优先级合成一个颜色再传下去。
+        /// </summary>
         private static readonly Color DragOverlapColor = new Color(0.92f, 0.26f, 0.28f, 1f);
 
         /// <summary>这次拖动涉及的块（描边和重叠判定要按它认人）。</summary>
@@ -12768,9 +12223,44 @@ private static float MinimumPixelsPerSecond
         /// <summary>拉边缘时抓的是左边缘吗 —— 整批跟随者的起点要不要一起平移。</summary>
         private bool blockDragResizeFromLeft;
 
-        private void BeginBlockDrag(TimelineMarker marker, bool resizing, bool fromLeft = false)
+        /// <summary>块的左右边缘各留多宽算"抓边"（改时长）。</summary>
+        private const float BlockEdgeZone = 6f;
+
+        /// <summary>块身上横拖不到这个距离就不算拖动，只当一次点击。</summary>
+        private const float BlockDragThreshold = 3f;
+
+        // ── 块按压 ────────────────────────────────────────────────────────
+        //
+        // 删掉 uGUI marker 之后，块身上不再有 Button / TimelineBlockDrag，
+        // 所有指针事件直接落到视图自己身上。于是"按下 → 起拖 → 松手"
+        // 这三步必须由视图自己记住：
+        //
+        //   · `pressedBlockItem` 是这次按下命中的块，松手时如果没拖成，
+        //     就把它当成一次点击（这正是原来 `Button.onClick` 干的事）；
+        //   · 按下那一刻**不改选中**。原来的 click 只在"按下和抬起都没离开
+        //     这个块"时才触发，拖块从来不动选中 —— 多选状态下拖其中一个，
+        //     整批跟着走靠的就是选中没被清掉。所以选中要等到松手才做。
+        //   · `pressedBlockRect` 是按下那一刻的块矩形，用来判左右边缘。
+        private TimelineItem pressedBlockItem;
+        private Vector2 pressedBlockPoint;
+        private TimelineBlockRect pressedBlockRect;
+
+        // ── 块拖动的方式 ──────────────────────────────────────────────────
+        //
+        // 原来这是 `TimelineBlockDrag.Mode` 私有枚举，跟着交互类一起删。
+        // 枚举搬进视图没必要，三个常量足够，也省得再引一层类型。
+        private const int BlockDragNone = 0;
+        private const int BlockDragMove = 1;
+        private const int BlockDragResizeLeft = 2;
+        private const int BlockDragResizeRight = 3;
+
+        private int blockDragMode = BlockDragNone;
+        /// <summary>起拖那一刻的时间 / 时长，拖动换算全以它为基准。</summary>
+        private float blockDragStartTime;
+        private float blockDragStartDuration;
+
+        private void BeginBlockDrag(TimelineItem item, bool resizing, bool fromLeft = false)
         {
-            TimelineItem item = marker == null ? null : marker.Item;
             if (item == null || item.Event == null)
             {
                 return;
@@ -12784,7 +12274,6 @@ private static float MinimumPixelsPerSecond
             // （之后拖动期间 `BlocksViewUnchanged` 里那条"拖动中永早退"会接管）。
             MarkBlocksDirty();
             blockDragItem = item;
-            blockDragMarker = marker;
             // 拉长/缩短不参与纵向挪行（见 UpdateBlockDragPointer）。
             blockDragResizing = resizing;
             blockDragResizeFromLeft = resizing && fromLeft;
@@ -12863,9 +12352,8 @@ private static float MinimumPixelsPerSecond
         /// <summary>
         /// 拖动中的视觉预览。只改内存里的 TimelineItem，不碰谱面数据。
         /// </summary>
-        private void PreviewBlockDrag(TimelineMarker marker, float startTime, float duration)
+        private void PreviewBlockDrag(TimelineItem item, float startTime, float duration)
         {
-            TimelineItem item = marker == null ? null : marker.Item;
             if (item == null)
             {
                 return;
@@ -12880,7 +12368,7 @@ private static float MinimumPixelsPerSecond
             // **同时写进位置表。**
             //
             // 画布摆块读的是 `placement.Time`，不是 `item.StartTime`；而拖动期间
-            // `RefreshGeometry` 又会让位置表“听位置表自己的”（见 `liveTimeBase`）。
+            // `CollectBlocks` 又会让位置表“听位置表自己的”（见 `liveTimeBase`）。
             // 只改 item 的话，位置表里还是拖动前那一份 —— 表现就是**块不跟手，
             // 松手提交之后才落到新位置**。
             BlockPlacement preview = FindPlacementForEvent(item.Event);
@@ -12970,7 +12458,7 @@ private static float MinimumPixelsPerSecond
 
                     // 诊断：跟随者越界。拖到左边缘时 delta 固定、各自被钳到 0
                     // （组内间距丢失），拖到右边缘时被推出谱面末尾（滑出视口、
-                    // RefreshGeometry 里 continue 掉，不再跟随）。
+                    // CollectBlocks 里 continue 掉，不再跟随）。
                     if (Main.Settings != null && Main.Settings.VerboseDiagnostics
                         && diagClampLogged < 8)
                     {
@@ -13004,16 +12492,15 @@ private static float MinimumPixelsPerSecond
                 }
             }
 
-            // visualsDirty 会在下一帧走 RefreshGeometry 重新摆这一块，
-            // 但不碰 layoutRows，所以它留在原来的行里。
-            visualsDirty = true;
+            // 松手前块要跟着光标动，靠 `BlocksViewUnchanged` 的「拖动中永不早退」
+            // 每帧重绑；这里不碰 layoutRows，所以它留在原来的行里。
             UpdateSummary();
         }
 
         /// <summary>
         /// 松手：把拖动结果转换成一次真实编辑并提交。
         /// </summary>
-        private void EndBlockDrag(TimelineMarker marker, float originalStart, float originalDuration)
+        private void EndBlockDrag(float originalStart, float originalDuration)
         {
             if (Main.Settings != null && Main.Settings.VerboseDiagnostics)
             {
@@ -13028,11 +12515,15 @@ private static float MinimumPixelsPerSecond
             // 拖动结束：松手后块要落回提交/还原后的位置，立即重绑。
             // 放在这个赋值之后就置脏，下面的几条提前 return 也都被覆盖到。
             MarkBlocksDirty();
+            // **被拖的那个块要在下面清零之前先抓下来。** 原先这里一直是
+            // `marker.Item`，而 marker 在删掉 uGUI 后端之后已经不存在了；
+            // `blockDragItem` 就是同一份东西，但下一条语句会把它置 null，
+            // 所以顺序不能动。
+            TimelineItem item = blockDragItem;
             // 提交要不要写时长，取决于这一下是移动还是拉边缘 ——
             // 下面几行会把它清掉，所以先留一份。
             bool wasResizing = blockDragResizing;
             blockDragItem = null;
-            blockDragMarker = null;
             dragPointerValid = false;
             blockDragResizing = false;
             blockDragResizeFromLeft = false;
@@ -13047,12 +12538,10 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            TimelineItem item = marker == null ? null : marker.Item;
             scnEditor editor = scnEditor.instance;
             if (item == null || item.Event == null || editor == null
                 || editor.floors == null || editor.floors.Count == 0)
             {
-                visualsDirty = true;
                 return;
             }
 
@@ -13095,7 +12584,7 @@ private static float MinimumPixelsPerSecond
                 {
                     // 被拖的那个排在最前，它带着时长的变化。
                     // **鼠标拖动一律钉死 floor、只改偏移**（keepFloor: true）——
-                    // 和 ImGui 那条 `DragBlockTo` / `EndBlockDrag` 保持同一套语义。
+                    // 吸附、抓原值、写回撤销全走同一套 `CaptureDragOrigin` / `CommitBlockDrag`。
                     CommitBlockDrag(editor, item, finalStart, finalDuration,
                         dragOrigins[0].Floor, dragOrigins[0].AngleOffset,
                         dragOrigins[0].DataDuration, dragOrigins[0].HadDuration,
@@ -13181,7 +12670,6 @@ private static float MinimumPixelsPerSecond
             // 拖动被取消：位置已经退回快照，块要按退回后的位置重绑。
             MarkBlocksDirty();
             blockDragItem = null;
-            blockDragMarker = null;
             dragPointerValid = false;
             blockDragResizing = false;
             blockDragResizeFromLeft = false;
@@ -13193,7 +12681,6 @@ private static float MinimumPixelsPerSecond
             dragRowSnapshot = null;
             dragMembers.Clear();
             dragOrigins.Clear();
-            visualsDirty = true;
         }
 
         /// <summary>
@@ -13221,7 +12708,6 @@ private static float MinimumPixelsPerSecond
             LevelEvent levelEvent = item.Event;
             if (levelEvent == null || !IsEventStillLive(editor, levelEvent))
             {
-                visualsDirty = true;
                 return;
             }
 
@@ -13255,7 +12741,6 @@ private static float MinimumPixelsPerSecond
             if (!floorChanged && !angleChanged && !durationChanged)
             {
                 // 原地按下去又原样放开，不占一步撤销。
-                visualsDirty = true;
                 layoutDirty = true;
                 return;
             }
@@ -13332,7 +12817,6 @@ private static float MinimumPixelsPerSecond
 
             // 松手才重排：拖动中不排，否则块会在手指底下跳行。
             layoutDirty = true;
-            visualsDirty = true;
             UpdateSummary();
 
             if (Main.Settings != null && Main.Settings.VerboseDiagnostics)
@@ -13372,8 +12856,9 @@ private static float MinimumPixelsPerSecond
 
             int floorIndex = Mathf.Clamp(origin.Floor, 0, editor.floors.Count - 1);
             scrFloor floor = editor.floors[floorIndex];
-            float bpm = Mathf.Max(0.001f, editor.levelData.bpm * floor.speed);
-            float newAngle = origin.AngleOffset + deltaSeconds * bpm * 3f;
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
+            float newAngle = origin.AngleOffset
+                + TimelineEventTime.AngleDelta(deltaSeconds, bpm);
 
             bool changed = !Mathf.Approximately(newAngle, origin.AngleOffset);
             bool oldDisabled = IsDisabledKey(levelEvent, "angleOffset");
@@ -13426,8 +12911,9 @@ private static float MinimumPixelsPerSecond
 
             int floorIndex = Mathf.Clamp(origin.Floor, 0, editor.floors.Count - 1);
             scrFloor floor = editor.floors[floorIndex];
-            float bpm = Mathf.Max(0.001f, editor.levelData.bpm * floor.speed);
-            float newAngle = origin.AngleOffset + deltaSeconds * bpm * 3f;
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
+            float newAngle = origin.AngleOffset
+                + TimelineEventTime.AngleDelta(deltaSeconds, bpm);
 
             float newDuration = origin.HadDuration
                 ? ConvertDurationToData(editor, origin.Floor, finalDuration)
@@ -13566,9 +13052,9 @@ private static float MinimumPixelsPerSecond
         {
             int index = Mathf.Clamp(floorId, 0, editor.floors.Count - 1);
             scrFloor floor = editor.floors[index];
-            float bpm = Mathf.Max(0.001f, editor.levelData.bpm * floor.speed);
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
             float secondsIntoFloor = time - Convert.ToSingle(floor.entryTime);
-            angleOffset = secondsIntoFloor * bpm * 3f;
+            angleOffset = TimelineEventTime.AngleDelta(secondsIntoFloor, bpm);
         }
 
         /// <summary>
@@ -13610,7 +13096,7 @@ private static float MinimumPixelsPerSecond
             floorId = Mathf.Clamp(low - 1, 0, last);
 
             scrFloor floor = editor.floors[floorId];
-            float bpm = Mathf.Max(0.001f, editor.levelData.bpm * floor.speed);
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
             float secondsIntoFloor = time - Convert.ToSingle(floor.entryTime);
             angleOffset = secondsIntoFloor * bpm * 180f / 60f;
 
@@ -13628,7 +13114,7 @@ private static float MinimumPixelsPerSecond
             }
             int clamped = Mathf.Clamp(floorId, 0, editor.floors.Count - 1);
             scrFloor floor = editor.floors[clamped];
-            float bpm = Mathf.Max(0.001f, editor.levelData.bpm * floor.speed);
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
             return Mathf.Max(0f, seconds * bpm / 60f);
         }
 
@@ -13671,8 +13157,14 @@ private static float MinimumPixelsPerSecond
 
             float before = Convert.ToSingle(floors[index - 1].entryTime);
             float after = Convert.ToSingle(floors[index].entryTime);
-            return (time - before) <= (after - time) ? before : after;
+            return TimelineSnapping.NearestBoundary(time, before, after);
         }
+
+        /// <summary>
+        /// 拖动时「回到原位」的吸附半径（像素），和屏幕上那条竖线配套。
+        /// 比格吸附优先：看得见原点的线，就该吸得回原点。
+        /// </summary>
+        private const float OriginSnapPixels = 14f;
 
         /// <summary>
         /// 带格内偏移的块怎么吸。
@@ -14165,7 +13657,7 @@ private static float MinimumPixelsPerSecond
                 timeText.text = TimeTextBuilder.ToString();
             }
 
-            float x = (current - viewStartTime) * pixelsPerSecond;
+            float x = CurrentViewport.TimeToX(current);
             bool inside = viewInitialized && x >= 0f && x <= bodyWidth;
 
             // **位置计算一个字没改，只是换个地方画。**
@@ -14279,7 +13771,6 @@ private static float MinimumPixelsPerSecond
         {
             verticalScrollOffset = 0f;
             layoutDirty = true;
-            visualsDirty = true;
             // **车道切换必须立即置脏。** 关掉一个车道后那些块要从 `BlockViews`
             // 里消失，而几何量（viewStart/缩放/滚动/行高）一个都没变 ——
             // 不置脏的话要等 30 帧兜底才会重绑。
@@ -14328,27 +13819,31 @@ private static float MinimumPixelsPerSecond
                 summaryText.text = GetEventName(selectedEvent.eventType) + "  ·  第 " + selectedEvent.floor + " 格  ·  " + FormatTime(FindEventTime(selectedEvent));
                 return;
             }
-            summaryText.text = GetFilteredItemCount() + " 个事件"
-                + "  ·  " + layoutSections.Count + " 类";
+            summaryText.text = GetFilteredItemCount() + " 个事件";
         }
 
-        private void ActivateMarker(TimelineMarker marker)
+        /// <summary>
+        /// 点中一个块。
+        ///
+        /// 这是原来 `ActivateMarker` 的整段逻辑，只是入口从 uGUI 的
+        /// `Button.onClick` 换成了视图自己的 OnPointerUp —— 删掉 marker 之后
+        /// 块身上没有任何组件能替我们把"按下 + 抬起都没离开"这件事判出来，
+        /// 所以由 `pressedBlockItem` 记账、在松手时调到这里。
+        /// </summary>
+        private void ActivateBlock(TimelineItem item)
         {
-            TimelineItem item = marker == null ? null : marker.Item;
             scnEditor editor = scnEditor.instance;
             if (item == null || editor == null)
             {
                 return;
             }
 
-            // **Ctrl + 点击 = 切换多选。这条是主路，不是兜底。**
+            // **Ctrl + 点击 = 切换多选。**
             //
-            // 块身上挂着 Button，而 Button **自己就实现了 IPointerDownHandler /
-            // IPointerUpHandler**。事件系统是从按下点沿父链找第一个实现者的，
-            // 所以点在块上时，按下和松开都被这个 Button 吃掉了 —— 视图那条
-            // 「Ctrl 从块上按下就开框选」的路根本收不到事件。于是"Ctrl 点块"
-            // 唯一能走到的地方就是这里；原先这里直接 return，表现就是
-            // 一点反应都没有。
+            // 判据留在这一层，是因为它和执行顺序绑在一起：Ctrl 时按下的那一下
+            // 走的是框选（小到 4×4 以内会被 FinishMarquee 折成一次点击，
+            // 落到 ToggleSelectionAt 上），而这里是"按住 Ctrl 点块"的那条路。
+            // 两条路最终都收敛到 `ToggleSelectionOf`，语义只有一处。
             if (MarqueeModifierHeld)
             {
                 ToggleSelectionOf(item);
@@ -14384,7 +13879,6 @@ private static float MinimumPixelsPerSecond
             selectedEvent = item.Event;
             SyncSceneSelection(item);
             UpdateSummary();
-            visualsDirty = true;
             // 点击换选中，描边要立刻重绑。
             MarkBlocksDirty();
         }
@@ -14440,7 +13934,6 @@ private static float MinimumPixelsPerSecond
         {
             viewStartTime = 0f;
             MarkManualNavigation();
-            visualsDirty = true;
 
             string status;
             if (!EditorPlaybackBridge.TryReturnToStart(out status)
@@ -14460,7 +13953,6 @@ private static float MinimumPixelsPerSecond
             layoutDirty = true;
             MarkManualNavigation();
             UpdateZoomText();
-            visualsDirty = true;
         }
 
         private void ZoomAt(float factor, float anchorX)
@@ -14497,33 +13989,21 @@ private static float MinimumPixelsPerSecond
                 viewStartTime = anchorTime - anchorX / pixelsPerSecond;
                 ClampViewStart();
             }
-            // **缩放后要重排行号。**
+            // **缩放不再重排行号。**（2026-12-06 用户定）
             //
-            // 块有最小像素宽度，缩小时"名义不重叠"的两个块在屏幕上照样会叠在
-            // 一起。固定排版下重排一次，让间距按新的像素尺度重新分配。
+            // 原来固定排版下每次缩放停手都要全量装箱（3400 块要几百毫秒），
+            // 而且占位用「当前缩放」算 —— 同一张谱每次结果都不同；
+            // 类型带还会被撑出大量空行（用户截图里那些空行的直接来源）。
             //
-            // **平滑缩放期间两条重排都必须推迟。**
+            // 现在只有两件事会改行号：
             //
-            // 原来只挡住了 `RepackRowsByTypePriority`，但下一句
-            // `layoutDirty = true` 会让 `RefreshGeometry` 去跑
-            // `RebuildDynamicRows` —— 那也是全量装箱（3400 块要几毫秒）。
-            // 平滑之后每帧都在调，于是每帧一次几毫秒的装箱，60 次/秒的
-            // 主线程抖动就是用户说的"一直正向滚动也细碎地卡"。
+            //   · **打开谱面**（`AssignInitialRows`）
+            //   · **工程 → 重置时间轴排版**（`ResetPlacementsToAuto`）
             //
-            // 两者都攒到欠账花完（停手）那一次再排。
+            // 缩放只改"画多宽"。`repackDueTime` 仍清零（表示没有待办），
+            // 但不再有"补偿重排"这一步。
+            repackDueTime = 0f;
             bool zooming = Mathf.Abs(zoomPendingLog) > 1e-5f;
-            if (FixedTimelineLayout)
-            {
-                if (zooming)
-                {
-                    repackDueTime = -1f;
-                }
-                else
-                {
-                    RepackRowsByTypePriority();
-                    repackDueTime = 0f;
-                }
-            }
             // 装箱只依赖 `pixelsPerSecond`（块最小像素宽、块间距），
             // 所以缩放期间攒着、停手后补一次即可 —— 中途那一帧用旧行号
             // 画出来只是"块还没重新贴紧"，肉眼看不出来。
@@ -14533,7 +14013,6 @@ private static float MinimumPixelsPerSecond
             }
             MarkManualNavigation();
             UpdateZoomText();
-            visualsDirty = true;
         }
 
         private void UpdateZoomText()
@@ -14824,9 +14303,10 @@ private static float MinimumPixelsPerSecond
         {
             int floorId = Mathf.Clamp(levelEvent.floor, 0, editor.floors.Count - 1);
             scrFloor floor = editor.floors[floorId];
-            float bpm = Mathf.Max(0.001f, editor.levelData.bpm * floor.speed);
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
             float angleOffset = GetEnabledFloat(levelEvent, "angleOffset");
-            return Mathf.Max(0f, Convert.ToSingle(floor.entryTime) + angleOffset / 180f * 60f / bpm);
+            return TimelineEventTime.StartTime(
+                Convert.ToSingle(floor.entryTime), bpm, angleOffset);
         }
 
         private static float GetEventDuration(scnEditor editor, LevelEvent levelEvent)
@@ -14838,8 +14318,8 @@ private static float MinimumPixelsPerSecond
             }
             int floorId = Mathf.Clamp(levelEvent.floor, 0, editor.floors.Count - 1);
             scrFloor floor = editor.floors[floorId];
-            float bpm = Mathf.Max(0.001f, editor.levelData.bpm * floor.speed);
-            return duration * 60f / bpm;
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
+            return TimelineEventTime.Duration(duration, bpm);
         }
 
         private static float GetEnabledFloat(LevelEvent levelEvent, string key)
@@ -15159,15 +14639,6 @@ private static float MinimumPixelsPerSecond
                 // Custom or newly introduced events may not have a localization key.
             }
             return eventType.ToString();
-        }
-
-        /// <summary>
-        /// 给别处（装饰物列表那个「新建其它事件」弹层）取事件名的口子。
-        /// 显示名和事件块上标的是同一个，用户看到的词才一致。
-        /// </summary>
-        internal static string GetEventNameForPicker(LevelEventType eventType)
-        {
-            return GetEventName(eventType);
         }
 
         private static string FormatTime(float seconds)
@@ -15524,7 +14995,6 @@ private static float MinimumPixelsPerSecond
             {
                 // 固定播放头下本来就一直在摆正，按一下只要放开"手动让位"即可。
                 centeredHoldUntil = 0f;
-                visualsDirty = true;
             }
             else
             {
@@ -15533,7 +15003,6 @@ private static float MinimumPixelsPerSecond
                     / Mathf.Max(1f, pixelsPerSecond);
                 viewGliding = true;
                 MarkManualNavigation();
-                visualsDirty = true;
             }
             if (Main.Overlay != null)
             {
@@ -17042,96 +16511,6 @@ private static float MinimumPixelsPerSecond
             }
         }
 
-        /// <summary>按需把块对象建到池子里（上限 `MarkerPoolSize`）。</summary>
-        private TimelineMarker CreateMarker()
-        {
-            {
-                int index = markerPool.Count;
-                RectTransform rect = CreateRect("Block" + index, blockLayer,
-                    0f, 0f, 100f, DefaultRowHeight);
-                // **事件块用矢量圆角，不用贴图九宫格。**
-                //
-                // 原来挂的是 32×32 的 `roundedSprite`、九宫格边距 8 ——
-                // 而块宽经常只有 64px 左右，左右各吃掉 8px 就只剩中间 48px，
-                // 圆角被压缩变形，看着就是「圆角上有像素点」。
-                // 块高也只有 24~48px，固定 7px 的半径占比太大。
-                //
-                // 改成现算几何之后，半径按块的实际短边挑档，窄块自然不会
-                // 出现被挤压的圆角。
-                UiShapeGraphic background =
-                    rect.gameObject.AddComponent<UiShapeGraphic>();
-                background.raycastTarget = true;
-
-                TimelineMarker marker = new TimelineMarker();
-                marker.GameObject = rect.gameObject;
-                marker.Rect = rect;
-                marker.Background = background;
-
-                // 选中用**白色描边**表示，不再提亮底色。
-                if (outlineSprite != null)
-                {
-                    Image outline = CreateImage("Outline", rect, 0f, 0f, 100f,
-                        DefaultRowHeight, Color.white);
-                    outline.sprite = outlineSprite;
-                    outline.type = Image.Type.Sliced;
-                    outline.raycastTarget = false;
-                    marker.Outline = outline;
-                    outline.gameObject.SetActive(false);
-                }
-
-                Button button = rect.gameObject.AddComponent<Button>();
-                button.targetGraphic = background;
-                button.transition = Selectable.Transition.None;
-                // **交给 ActivateMarker**：它区分「Ctrl 切换多选」和
-                // 「普通点击替换选择」。原来这里直接调 ToggleSelectionOf，
-                // 于是不按 Ctrl 连点几个块会变成多选（用户报的问题）。
-                button.onClick.AddListener(delegate { ActivateMarker(marker); });
-
-                TimelineBlockDrag drag = rect.gameObject.AddComponent<TimelineBlockDrag>();
-                drag.Initialize(this, marker);
-                marker.Drag = drag;
-
-                marker.Label = CreateText("Label", rect, 22f, 0f, 80f, DefaultRowHeight,
-                    string.Empty, 11f, Color.white, TextAlignmentOptions.MidlineLeft, false);
-                marker.Label.overflowMode = TextOverflowModes.Ellipsis;
-                marker.Label.raycastTarget = false;
-                // **去掉阴影/描边**：块上的文字要干净，阴影会让黑字糊成一团。
-                marker.Label.fontStyle = FontStyles.Normal;
-                marker.Label.outlineWidth = 0f;
-                Shadow labelShadow = marker.Label.GetComponent<Shadow>();
-                if (labelShadow != null)
-                {
-                    Destroy(labelShadow);
-                }
-                Outline labelOutline = marker.Label.GetComponent<Outline>();
-                if (labelOutline != null)
-                {
-                    Destroy(labelOutline);
-                }
-                // **关掉字体材质里的下投影（underlay）。** TMP 的阴影不是
-                // `Shadow` 组件，而是材质上的 UNDERLAY 关键字 —— 只删组件
-                // 是删不掉的（用户反馈「文字阴影还是没去掉」）。
-                Material labelMaterial = marker.Label.fontMaterial;
-                if (labelMaterial != null)
-                {
-                    labelMaterial.DisableKeyword("UNDERLAY_ON");
-                    labelMaterial.DisableKeyword("UNDERLAY_INNER");
-                }
-
-                marker.Icon = CreateImage("Icon", rect, 4f, 5f, 16f, 16f, Color.white);
-                marker.Icon.preserveAspect = true;
-                marker.Icon.raycastTarget = false;
-
-                RectTransform curveRect = CreateRect("Curve", rect, 4f, 4f, 40f, 10f);
-                EaseCurveImage curve = curveRect.gameObject.AddComponent<EaseCurveImage>();
-                curve.raycastTarget = false;
-                marker.Curve = curve;
-
-                markerPool.Add(marker);
-                return marker;
-            }
-        }
-
         /// <summary>拖动时那条「原位置」竖线：每帧跟着视图换算，松手就藏。</summary>
         private void UpdateDragOriginGuide(float viewStart, float pixelsPerSecond,
             float viewHeight)
@@ -17177,6 +16556,15 @@ private static float MinimumPixelsPerSecond
         private void MarkBlocksDirty()
         {
             blocksDirtyVersion++;
+            // **「自动重排 actions 顺序」的挂钩点。**
+            //
+            // 所有会让块重绑的入口最后都走到这里（拖动提交、键盘移行、
+            // 折叠展开、车道切换、缩放重排、Relayout），而行号一变一定伴随
+            // 一次重绑 —— 所以这里挂一次就够，不用在十几个调用点各写一遍。
+            //
+            // 内部用**行号指纹**节流：行号没变就直接返回，
+            // 不会每帧去重排那 2500 条事件。
+            SyncActionOrderToMemory("blocks-dirty");
         }
 
         /// <summary>
@@ -17193,7 +16581,7 @@ private static float MinimumPixelsPerSecond
             // 拖模块改的是 `blockPlacements[i].Time / Row`（和多选拖动同一条路），
             // 视图几何、数据指纹、选中指纹全都不变 —— 只靠快照会把块冻在原地，
             // 拖框的时候块不跟手，松手后才"啪"地跳过去。
-            if (!blocksBoundOnce || blockDragActive || imBlockDrag || draggingModule != null)
+            if (!blocksBoundOnce || blockDragActive || draggingModule != null)
             {
                 return false;
             }
@@ -17216,8 +16604,31 @@ private static float MinimumPixelsPerSecond
         }
 
         /// <summary>
-        /// 把这一帧可见的块绑到池子里。几何直接照 ImGui 主体那套公式：
+        /// 一块该配什么描边色。**画布只认一个颜色**，所以这里先把两种语义合成一个：
+        /// 拖动重叠（红，松手会作废）压过选中（白），都不是就返回全透明表示不画。
+        ///
+        /// 删掉 uGUI marker 之前这是两套东西：选中靠 marker 的 Image 描边、重叠靠
+        /// marker.Outline 换色。现在两者都走画布的同一次 RoundRect + Stroke。
+        /// </summary>
+        private Color OutlineColorFor(BlockView block)
+        {
+            bool dragging = blockDragActive || draggingModule != null;
+            bool dragMember = dragging && block.Event != null && dragMembers.Contains(block.Event);
+            if (dragMember && BlockOverlapsOthers(block.Event))
+            {
+                return DragOverlapColor;
+            }
+
+            return block.Selected || dragMember ? Color.white : Color.clear;
+        }
+
+        /// <summary>
+        /// 把这一帧可见的块交给画布画。几何直接照 ImGui 主体那套公式：
         /// 横轴按 `PixelsPerSecond`，纵轴按行号 × 行距，标尺高度以上被裁掉。
+        ///
+        /// uGUI 的 marker 池删掉之后，这个方法只剩两件事：算几何 + 调
+        /// `toolkitCanvas.AddBlock`。命中、选中、拖动全在本类自己的指针回调里，
+        /// 块不再有 GameObject，所以这里也不再需要「复用 / 回收」。
         /// </summary>
         private void UpdateBlocks()
         {
@@ -17235,42 +16646,41 @@ private static float MinimumPixelsPerSecond
             }
             blocksSkippedFrames = 0;
 
-            float pixelsPerSecond = Mathf.Max(1f, PixelsPerSecond);
-            float viewStart = ViewStartSeconds;
-            float contentTop = RulerHeight - verticalScrollOffset;
-            float stride = BlockStridePixels;
+            TimelineViewport coord = CurrentViewport;
+            float pixelsPerSecond = coord.PixelsPerSecond;
+            float viewStart = coord.ViewStartTime;
             float blockHeight = BlockHeightPixels;
             float viewWidth = viewport.rect.width;
             float viewHeight = viewport.rect.height;
 
             UpdateDragOriginGuide(viewStart, pixelsPerSecond, viewHeight);
 
-            // **不要在这里清空 `freeMarkers`** —— 里面的对象是上一帧帧尾收进来的，
-            // 正是这一帧绑定阶段要复用的。清在这一步的话，绑定阶段永远拿不到
-            // 空闲对象，只能一路新建到池上限再 break（拖一下还是会丢一大片）。
-            // **有 UI Toolkit 画布就走那边。** 位置/尺寸/颜色全在本方法里算好了
-            // （行池、拖尾插值、可见性剔除都在这一层），只是换个地方画。
+            // 位置/尺寸/颜色全在本方法里算好（行池、拖尾插值、可见性剔除都在这一层），
+            // 只是换个地方画。**画布不存在时什么也不画** —— 原来 uGUI 那套 marker
+            // 兜底已经删了：标尺、模块、播放头早就全在画布上，块单独留一条旧渲染
+            // 路径只会让它和别的东西对不齐。
             bool useToolkitBlocks = toolkitCanvas != null;
             if (useToolkitBlocks)
             {
                 toolkitCanvas.BeginBlocks();
             }
 
-            activeBlockIds.Clear();
             for (int i = 0; i < blockViews.Count; i++)
             {
                 BlockView block = blockViews[i];
-                float left = (block.Time - viewStart) * pixelsPerSecond;
-                float width = Mathf.Max(BlockMinWidth,
-                    block.Duration * pixelsPerSecond - BlockGap);
-                float top = contentTop + block.Row * stride;
+                // 块矩形由 `TimelineBlockGeometry` 算 —— 时间轴唯一的一处。
+                TimelineBlockRect blockRect = TimelineBlockGeometry.Compute(
+                    block.Time, block.Duration, block.Row, coord);
+                float left = blockRect.Left;
+                float width = blockRect.Width;
+                float top = blockRect.Top;
 
                 // **拖尾：拖动中的块，屏幕位置慢一拍追上去。**
                 //
                 // 只改画在哪儿，不改数据 —— 块的 `Time` / `Row` 照常即时更新，
                 // 松手提交的也是真实值。所以这个滞后纯粹是观感，不会让落点
                 // 变得不准（用户要求"不影响落下"）。
-                if ((blockDragActive || imBlockDrag) && dragMembers.Contains(block.Event))
+                if (blockDragActive && dragMembers.Contains(block.Event))
                 {
                     Vector2 target = new Vector2(left, top);
                     Vector2 current;
@@ -17301,219 +16711,13 @@ private static float MinimumPixelsPerSecond
                 {
                     continue;
                 }
-                // **UITK 分支：数据喂给画布，但 marker 仍然要建。**
-                //
-                // 第一版我在这里直接 `continue`、跳过 marker 创建 —— 结果是
-                // **块拖不动、也选不中**。原因是交互并不走 `Input.mousePosition`：
-                //   · 选中靠 marker 上的 `Button`（它实现 `IPointerDownHandler`）；
-                //   · 拖动靠 marker 上的 `TimelineBlockDrag`（`IBeginDragHandler` 等）。
-                // 这两个都是 uGUI 组件，挂在 marker 的 GameObject 上。
-                //
-                // 所以正确切法是：**marker 照建（交互在），但把它看得见的部分
-                // （背景、描边、文字、图标、曲线）全部藏掉**，视觉由画布负责。
-                // 这样交互和渲染彻底分开，各自都能单独退回。
-                bool useToolkitBlock = useToolkitBlocks;
-                if (useToolkitBlock)
+                if (useToolkitBlocks)
                 {
-                    BlockView captured = block;
-                    Color blockFill = captured.BlockColor;
                     toolkitCanvas.AddBlock(left, top, width, blockHeight,
-                        blockFill, Color.black, captured.Name,
-                        captured.Selected, captured.Active,
-                        captured.Curve, captured.Icon);
+                        block.BlockColor, Color.black, block.Name,
+                        OutlineColorFor(block), block.Active,
+                        block.Curve, block.Icon);
                 }
-
-                TimelineMarker marker;
-                if (!markerByBlockId.TryGetValue(block.Id, out marker))
-                {
-                    // **池满时回收"上一帧收起"的对象，而不是 break。**
-                    //
-                    // 原来撞到上限就跳出循环：滚一下视口，新进来的块都要新建
-                    // 对象，一旦满了，后面所有块都没有实体 —— 表现就是
-                    // "稍微动一下就消失一大片"（数据还在，拖过去照样判重叠变红）。
-                    if (freeMarkers.Count > 0)
-                    {
-                        marker = freeMarkers[freeMarkers.Count - 1];
-                        freeMarkers.RemoveAt(freeMarkers.Count - 1);
-                        if (marker.BoundBlockId >= 0)
-                        {
-                            markerByBlockId.Remove(marker.BoundBlockId);
-                        }
-                    }
-                    else if (markerPool.Count < MarkerPoolSize)
-                    {
-                        marker = CreateMarker();
-                    }
-                    else
-                    {
-                        break;
-                    }
-                    marker.BoundBlockId = block.Id;
-                    markerByBlockId[block.Id] = marker;
-                }
-                activeBlockIds.Add(block.Id);
-                activeBlockIds.Add(block.Id);
-
-
-                marker.Item = FindItemForEvent(block.Event);
-                if (!marker.GameObject.activeSelf)
-                {
-                    marker.GameObject.SetActive(true);
-                }
-                SetTopLeft(marker.Rect, left, top, width, blockHeight);
-
-                // **走 UI Toolkit 时，marker 只当交互热区用，视觉全藏掉。**
-                // 背景/描边/文字/图标/曲线都由画布画，这里不碰它们。
-                if (useToolkitBlock)
-                {
-                    // **背景不能 `enabled = false`。**
-                    //
-                    // `UiShapeGraphic` 是 `MaskableGraphic`，它同时是
-                    // `Button.targetGraphic` —— **uGUI 的射线检测靠 Graphic 的
-                    // `raycastTarget`**，而 Graphic 一旦 disabled 就不再参与
-                    // raycaster：块就点不中了。
-                    //
-                    // 框选为啥没事：它走 `EditorTimelineView.OnPointerDown`，
-                    // 挂在**视图自己**身上，根本不经过块。
-                    //
-                    // 所以这里改成「视觉透明、但继续吃射线」。
-                    if (marker.Background != null)
-                    {
-                        marker.Background.color = Color.clear;
-                        marker.Background.raycastTarget = true;
-                    }
-                    if (marker.Label != null && marker.Label.gameObject.activeSelf)
-                    {
-                        marker.Label.gameObject.SetActive(false);
-                    }
-                    if (marker.Icon != null && marker.Icon.gameObject.activeSelf)
-                    {
-                        marker.Icon.gameObject.SetActive(false);
-                    }
-                    if (marker.Outline != null && marker.Outline.gameObject.activeSelf)
-                    {
-                        marker.Outline.gameObject.SetActive(false);
-                    }
-                    if (marker.Curve != null && marker.Curve.gameObject.activeSelf)
-                    {
-                        marker.Curve.gameObject.SetActive(false);
-                    }
-                    continue;
-                }
-
-                // **块的形状每帧按新尺寸重画。**
-                //
-                // 块的宽度跟着事件时长走、高度跟着行高走，两者都会变；
-                // 矢量圆角是按尺寸现算的，不重画就会停在上一帧的形状上。
-                // `SubmitShapes` 内部会比较内容，尺寸没变时不会真的重建网格，
-                // 所以每帧调一次的代价只有一次字段比较。
-                UiShapeGraphic blockShape = marker.Background as UiShapeGraphic;
-                if (blockShape != null)
-                {
-                    blockShape.BeginShapes();
-                    blockShape.AddRoundedRect(new Rect(0f, 0f, width, blockHeight),
-                        UiRadius.ForSize(Mathf.Min(width, blockHeight)),
-                        Color.white, Color.clear, 0f);
-                    blockShape.SubmitShapes();
-                }
-
-                // 选中不再改底色 —— 用描边表达（见下）。
-                Color fill = block.BlockColor;
-                fill.a = block.Active ? 1f : 0.46f;
-                marker.Background.color = fill;
-
-                if (marker.Outline != null)
-                {
-                    // **拖动中、而且还跟别人叠着 → 描红边**，松手时这一下会作废。
-                    //
-                    // 长事件往右铺得很远，拖动时只看这一块根本看不出后面撞没撞
-                    // —— 这个红边就是那个提示（没有它，用户只能靠"撤回之后位置
-                    // 怎么不对"来反推）。只查被拖着的那几块，每帧 O(块数)。
-                    // **拖模块也算「这次拖动涉及的块」** —— 否则拖整组时
-                    // 一块红边都不亮，松手整批作废，用户只看到"东西自己弹回去了"。
-                    bool dragMember = (blockDragActive || draggingModule != null)
-                        && block.Event != null && dragMembers.Contains(block.Event);
-                    bool showOutline = block.Selected || dragMember;
-                    if (marker.Outline.gameObject.activeSelf != showOutline)
-                    {
-                        marker.Outline.gameObject.SetActive(showOutline);
-                    }
-                    if (showOutline)
-                    {
-                        marker.Outline.color = dragMember && BlockOverlapsOthers(block.Event)
-                            ? DragOverlapColor
-                            : Color.white;
-                        SetTopLeft(marker.Outline.rectTransform, -1f, -1f,
-                            width + 2f, blockHeight + 2f);
-                    }
-                }
-
-                marker.Label.text = block.Name ?? string.Empty;
-                // 块上的文字/图标统一**纯黑**，在彩色底上对比最强。
-                marker.Label.color = Color.black;
-                SetTopLeft(marker.Label.rectTransform, block.Icon != null ? 22f : 8f, 0f,
-                    Mathf.Max(10f, width - 28f), blockHeight);
-
-                bool hasIcon = block.Icon != null;
-                if (marker.Icon.gameObject.activeSelf != hasIcon)
-                {
-                    marker.Icon.gameObject.SetActive(hasIcon);
-                }
-                if (hasIcon)
-                {
-                    marker.Icon.sprite = block.Icon;
-                    marker.Icon.color = Color.black;
-                }
-
-                // **行高压到一定程度就不画曲线了。** 再扁下去它只剩一条几乎
-                // 贴着中线的细线，既读不出缓动形状、又和块名抢像素 ——
-                // 不如干脆空出来。阈值取 26：最扁档（24）隐藏，默认档（30）正常画。
-                bool hasCurve = block.Curve != null && block.Curve.Length >= 2
-                    && width >= 44f && blockHeight >= EaseCurveHideBelowHeight;
-                if (marker.Curve.gameObject.activeSelf != hasCurve)
-                {
-                    marker.Curve.gameObject.SetActive(hasCurve);
-                }
-                if (hasCurve)
-                {
-                    // **同一个数组不重复塞。** 每帧重设会让曲线跟着池子换绑抖动
-                    // （用户看到「拖动时缓速一直在变」）。
-                    if (!ReferenceEquals(marker.CurveValues, block.Curve))
-                    {
-                        marker.CurveValues = block.Curve;
-                        marker.Curve.SetCurve(block.Curve);
-                    }
-                    // 缓速曲线**不用纯黑**：比文字浅一档，免得和名字糊在一起。
-                    marker.Curve.color = new Color(0.12f, 0.12f, 0.12f, 0.95f);
-
-                    // **轴心必须是左下角。** `EaseCurveImage` 的顶点是按
-                    // 「(0,0) 在左下」写的（和 UILineRenderer 同一套约定）；
-                    // 用左上角轴心就会上下镜像 —— 用户看到的就是
-                    // 「拖动时曲线像 Y 轴反复翻转」。
-                    RectTransform curveRect = marker.Curve.rectTransform;
-                    curveRect.anchorMin = new Vector2(0f, 1f);
-                    curveRect.anchorMax = new Vector2(0f, 1f);
-                    curveRect.pivot = new Vector2(0f, 0f);
-                    curveRect.anchoredPosition = new Vector2(4f, -(blockHeight - 4f));
-                    curveRect.sizeDelta = new Vector2(width - 8f, blockHeight - 8f);
-                }
-            }
-
-            // 这一帧没出现的块：把它的对象收进空闲表，留给下一帧的新块复用。
-            // 先清空再重建，避免跨帧累积重复项（本帧复用过的不在此列，
-            // 它们已经在 `activeBlockIds` 里）。
-            freeMarkers.Clear();
-            foreach (KeyValuePair<int, TimelineMarker> pair in markerByBlockId)
-            {
-                if (activeBlockIds.Contains(pair.Key))
-                {
-                    continue;
-                }
-                if (pair.Value.GameObject.activeSelf)
-                {
-                    pair.Value.GameObject.SetActive(false);
-                }
-                freeMarkers.Add(pair.Value);
             }
 
             // **记下这一帧的视图快照**，下一帧早退就靠它判等。
@@ -17528,11 +16732,6 @@ private static float MinimumPixelsPerSecond
             if (useToolkitBlocks)
             {
                 toolkitCanvas.SubmitBlocks();
-                // **绝不能 `blockLayer.SetActive(false)`。**
-                //
-                // 块层里的 `Button` 和 `TimelineBlockDrag` 是**交互的唯一载体** ——
-                // 关掉它等于把点击和拖动一起关掉（第一版就是这么把自己坑了：
-                // 块拖不动、也选不中）。视觉已经由画布负责，这一层只剩透明热区。
             }
 
             boundViewportWidth = viewport.rect.width;
@@ -17660,26 +16859,6 @@ private static float MinimumPixelsPerSecond
         {
             RefreshData(true);
             nextDataRefresh = Time.unscaledTime + DataRefreshInterval;
-        }
-
-        /// <summary>
-        /// 请求"滚到这一块那儿"，**允许重试**。
-        ///
-        /// 新加的事件要等求值器重建（0.5 秒一轮）才会进 `ordered`，
-        /// 立刻找是找不到的 —— 一次性滚动很可能在块还不存在时就把视口滚了一遍，
-        /// 用户看着就是"没反应"。这里挂进 `pendingRevealEvent` 那条带重试的队列。
-        ///
-        /// **只有粘贴走这条路。** 新建事件 / 新建装饰物**不滚**
-        /// （它们就近填空落下，抢视口反而把用户正在看的地方挪走）。
-        /// </summary>
-        internal void RequestReveal(LevelEvent target)
-        {
-            if (target == null)
-            {
-                return;
-            }
-            pendingRevealEvent = target;
-            revealAttempts = 0;
         }
 
         /// <summary>
@@ -18164,12 +17343,6 @@ private static float MinimumPixelsPerSecond
                 submitted.Add(pending[i]);
             }
             SetVerticesDirty();
-        }
-
-        /// <summary>强制下一帧重画（颜色/形状之外的状态变了时用，比如选中态切换）。</summary>
-        internal void MarkDirty()
-        {
-            forceDirty = true;
         }
 
         private bool SameAsSubmitted()

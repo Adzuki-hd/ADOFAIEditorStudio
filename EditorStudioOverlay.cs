@@ -1435,6 +1435,25 @@ namespace ADOFAIEditorStudio
             SetTransientStatus("时间轴排版已重置为自动排列");
         }
 
+        /// <summary>
+        /// 「写回 actions 顺序」：把时间轴同格内的行号顺序写进谱面文件。
+        ///
+        /// **这会改 `.adofai` 本身**，和「保存工程」（只写 `.aesprj`）不是一回事。
+        /// 写之前由 `ChartActionWriter` 自动备份到同目录的 `.bak-<时间戳>`。
+        /// </summary>
+        internal void MenuWriteActionOrder()
+        {
+            if (Timeline == null)
+            {
+                SetTransientStatus("时间轴还没就绪");
+                return;
+            }
+            string error = Timeline.WriteActionOrderInteractive();
+            SetTransientStatus(string.IsNullOrEmpty(error)
+                ? "已按时间轴行号重排谱面 actions（原文件已备份）"
+                : "写回没做成：" + error);
+        }
+
         /// <summary>「保存工程」：按约定路径写 `.aesprj`。</summary>
         /// <summary>
         /// 关游戏（或卸载 mod）前自动存一份布局。**没有未保存改动时什么都不做。**
@@ -2771,6 +2790,8 @@ namespace ADOFAIEditorStudio
                     Action = delegate { MenuResetTimelineLayout(); } },
                 new MenuEntry { Label = "保存工程", SeparatorBefore = true, EnabledWhen = edit,
                     Action = delegate { MenuSaveProject(); } },
+                new MenuEntry { Label = "写回 actions 顺序", EnabledWhen = edit,
+                    Action = delegate { MenuWriteActionOrder(); } },
                 new MenuEntry { Label = "另存工程（开发中）", Placeholder = true },
             };
         }

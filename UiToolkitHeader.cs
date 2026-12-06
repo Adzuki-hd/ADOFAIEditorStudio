@@ -951,6 +951,8 @@ namespace ADOFAIEditorStudio
                     Action = delegate { overlay.MenuResetTimelineLayout(); } },
                 new MenuEntry { Label = "保存工程", SeparatorBefore = true, EnabledWhen = edit,
                     Action = delegate { overlay.MenuSaveProject(); } },
+                new MenuEntry { Label = "写回 actions 顺序", EnabledWhen = edit,
+                    Action = delegate { overlay.MenuWriteActionOrder(); } },
                 new MenuEntry { Label = "另存工程（开发中）", Placeholder = true },
             };
         }

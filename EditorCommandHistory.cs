@@ -547,11 +547,16 @@ namespace ADOFAIEditorStudio
         /// 行号只活在工作台会话里（不写 `.aes`、不写回 `.adofai`），但它是
         /// **执行优先级**：拖乱了再撤销，横向回去了、纵向没回去，看起来就是
         /// "撤销把块拆散架了"。所以这一条也要进历史。
+        ///
+        /// **回调而不是视图引用。** 这里只需要"把行号写回去"这一个动作，
+        /// 传一个视图就把整个时间轴（800KB、几十个字段）拖进撤销栈里 ——
+        /// 命令层从此认识 EditorTimelineView，想换实现、想写测试都绕不开它。
+        /// 传 <see cref="Action{T1,T2}"/> 之后，命令层只知道"有这么个动作"。
         /// </summary>
-        internal static void RecordBlockRows(EditorTimelineView view,
+        internal static void RecordBlockRows(Action<LevelEvent[], int[]> applyRows,
             LevelEvent[] targets, int[] fromRows, int[] toRows)
         {
-            if (view == null || targets == null || fromRows == null || toRows == null
+            if (applyRows == null || targets == null || fromRows == null || toRows == null
                 || targets.Length == 0)
             {
                 return;
@@ -571,7 +576,7 @@ namespace ADOFAIEditorStudio
             }
             Record(new BlockRowsCommand
             {
-                View = view,
+                ApplyRows = applyRows,
                 Targets = targets,
                 FromRows = fromRows,
                 ToRows = toRows
@@ -580,7 +585,7 @@ namespace ADOFAIEditorStudio
 
         private sealed class BlockRowsCommand : ICommand
         {
-            internal EditorTimelineView View;
+            internal Action<LevelEvent[], int[]> ApplyRows;
             internal LevelEvent[] Targets;
             internal int[] FromRows;
             internal int[] ToRows;
@@ -602,11 +607,11 @@ namespace ADOFAIEditorStudio
 
             private bool Apply(int[] rows)
             {
-                if (View == null || Targets == null || rows == null)
+                if (ApplyRows == null || Targets == null || rows == null)
                 {
                     return false;
                 }
-                View.ApplyBlockRows(Targets, rows);
+                ApplyRows(Targets, rows);
                 return true;
             }
         }
@@ -633,10 +638,10 @@ namespace ADOFAIEditorStudio
         ///
         /// 前后一样就什么都不记，免得点一下模块也留下一条撤销记录。
         /// </summary>
-        internal static void RecordModuleChange(EditorTimelineView view, string label,
-            List<ModuleSnapshot> before, List<ModuleSnapshot> after)
+        internal static void RecordModuleChange(Func<List<ModuleSnapshot>, bool> restore,
+            string label, List<ModuleSnapshot> before, List<ModuleSnapshot> after)
         {
-            if (view == null || before == null || after == null)
+            if (restore == null || before == null || after == null)
             {
                 return;
             }
@@ -646,7 +651,7 @@ namespace ADOFAIEditorStudio
             }
             Record(new ModuleChangeCommand
             {
-                View = view,
+                Restore = restore,
                 Label = string.IsNullOrEmpty(label) ? "模块改动" : label,
                 Before = before,
                 After = after
@@ -655,7 +660,7 @@ namespace ADOFAIEditorStudio
 
         private sealed class ModuleChangeCommand : ICommand
         {
-            internal EditorTimelineView View;
+            internal Func<List<ModuleSnapshot>, bool> Restore;
             internal string Label;
             internal List<ModuleSnapshot> Before;
             internal List<ModuleSnapshot> After;
@@ -667,12 +672,12 @@ namespace ADOFAIEditorStudio
 
             public bool Undo()
             {
-                return View != null && View.RestoreModuleSnapshot(Before);
+                return Restore != null && Restore(Before);
             }
 
             public bool Redo()
             {
-                return View != null && View.RestoreModuleSnapshot(After);
+                return Restore != null && Restore(After);
             }
         }
 
@@ -762,22 +767,6 @@ namespace ADOFAIEditorStudio
             Push(command);
         }
 
-        /// <summary>
-        /// 把这次改动报给联机层。
-        ///
-        /// 放在 <see cref="Record"/> 里是因为**它是所有命令唯一的收口**——
-        /// 五个 RecordXxx 入口都经过它，在这里接一次就全覆盖了。
-        ///
-        /// 分两类：
-        ///
-        ///   **值改动**（改属性、拖块）→ 报「哪个事件的哪个键变成了什么」。
-        ///   联机按这个增量同步，几百字节的事。
-        ///
-        ///   **结构性改动**（新建/删除装饰物）→ 只报「结构变了」。
-        ///   这类绝不能增量同步：事件没有 ID，全靠数组下标定位，
-        ///   删掉一个后面全部位移，按旧下标去写就会改到别人的事件上。
-        ///   所以接收方收到这个信号后走整体重同步。
-        /// </summary>
         /// <summary>
         /// 把这次改动报给联机层。
         ///

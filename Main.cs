@@ -368,6 +368,26 @@ namespace ADOFAIEditorStudio
         // 节拍吸附，这正是做谱时绝大多数时候想要的。要微调时
         // 按住 Alt 可临时反转，不用来回点开关。
         public bool SnapTimelineDrag = true;
+
+        /// <summary>
+        /// **自动按同格行号重排 `actions` 顺序**（默认开启）。
+        ///
+        /// 开启时：时间轴上改了行号（拖块上下 / 键盘移行 / 模块推挤）之后，
+        /// 立刻把内存里的 `levelData.levelEvents` 按「同格内行号升序」重排一次。
+        /// 这样保存谱面时文件里的顺序就等于时间轴看到的上下顺序 ——
+        /// 不用再手动点「写回 actions 顺序」。
+        ///
+        /// **只重排同格内**：跨格顺序对游戏无影响（`ApplyEventsToFloors` 按 floor
+        /// 分桶），而且游戏存盘时 `LevelData.Encode` 的 `OrderBy(floor)` 会把它抹掉。
+        ///
+        /// 关掉 = 内存顺序保持文件原样，改行号只影响排版、不影响谱面。
+        ///
+        /// ⚠ 已知牵扯：**自动装箱 / 缩放重排也会改行号**，所以开启时打开谱面、
+        /// 缩放时间轴都可能让顺序跟着变。这两处属于「排版」范畴，
+        /// 等排版重置功能对齐之后再收细（见 `时间轴重构进度.md`）。
+        /// </summary>
+        public bool AutoActionOrder = true;
+
         public float TimelineHeight = 292f;
         public float TimelineRowHeight = 30f;
         // 滚轮调装饰物的灵敏度乘数。1 = 原手感。

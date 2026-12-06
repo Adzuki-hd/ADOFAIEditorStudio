@@ -7754,92 +7754,69 @@ namespace ADOFAIEditorStudio
                 return false;
             }
 
-            bool togglePlayback = Input.GetKeyDown(KeyCode.Space);
+            // **本帧该做的键盘动作，由 TimelineKeyBinding 一处判定。**
+            //
+            // 这里以前自己把每个键算一遍（Space / Ctrl+Z / Shift+C / Ctrl+S /
+            // Ctrl+C X V / Delete / Ctrl+J K L …），时间轴那边另有一份 ——
+            // 两份各自判，于是同一个键被做两遍（删模块连块一起删），
+            // 某个键两边都不认就漏给原生（铅笔模式按退格既撤点又删格）。
+            //
+            // 收口之后清单是同一份：时间轴先跑就复用它判好的那份，
+            // 否则这里判一次。**按帧缓存**是必须的 —— 铅笔模式被 Esc 关掉之后
+            // 再采一次快照就是"铅笔没开"，PencilCancel 会凭空消失，
+            // Esc 就漏给原生了。
+            List<TimelineKeyAction> actions = EditorKeyInput.PeekForFrame(
+                overlay.Timeline);
+
             bool controlHeld = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
             bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
             bool shiftHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
 
-            bool undo = controlHeld && !shiftHeld && Input.GetKeyDown(KeyCode.Z);
-            // Shift+C：清除选中。
-            //
-            // 原生编辑器把 KeyCode.C 绑到了「用字符 C 创建一格」
-            // （KeyModifier.None 和 Shift 都注册了同一个动作）。我们只在
-            // 工作台可见时抢——这种帧 Prefix 会返回 false、原生输入循环
-            // 整帧被跳过，和 Space、Ctrl+Z 是同一套做法。工作台关掉时
-            // Shift+C 仍然是原生的「建格」。
-            bool clearSelection = shiftHeld && !controlHeld && !altHeld
-                && Input.GetKeyDown(KeyCode.C);
-            // Ctrl+S：保存。
-            //
-            // 原生编辑器本来就把 Ctrl+S 绑在 `SaveLevelEditorAction` 上，
-            // 工作台不认的键也一律放行给原生 —— 但它显然没跑到，所以这里
-            // 显式接住。**走的是原生那同一个 `scnEditor.SaveLevel()`**，
-            // 也就是 `levelData.Encode()` + `RDFile.WriteAllText`，存出来的
-            // 内容跟原版逐字节一样。绝不自己拼 JSON —— 那会把尾逗号、
-            // `3.201651E-06` 这类格式改坏（这是本项目最早踩到的坑）。
-            bool save = controlHeld && !shiftHeld && !altHeld
-                && Input.GetKeyDown(KeyCode.S);
-            // 时间轴选区的 复制 / 剪切 / 粘贴 / 删除。
-            //
-            // Ctrl+C 是空的（Shift+C 才是"清除选中"，见上面），所以不冲突。
-            // 删除同时认 Delete 和 Backspace：前者是 Windows 的键，后者是
-            // Mac 的；文本输入框里的那两种由 IsTextInputFocused 挡在前面。
-            bool copySelection = controlHeld && !shiftHeld && !altHeld
-                && Input.GetKeyDown(KeyCode.C);
-            bool cutSelection = controlHeld && !shiftHeld && !altHeld
-                && Input.GetKeyDown(KeyCode.X);
-            bool pasteSelection = controlHeld && !shiftHeld && !altHeld
-                && Input.GetKeyDown(KeyCode.V);
-            // **只有 Delete 删块，退格不删。**
-            //
-            // 原来两个都认（Windows 用 Delete、Mac 用退格）。但 ImGui 那边的
-            // 输入框**不在 `IsTextInputFocused` 的覆盖范围里**（那只认 uGUI），
-            // 所以在一个 ImGui 框里按退格改字，会顺手把选中的事件块删掉。
-            // 退格是打字时最常用的键，留着这个口子太容易误伤。
-            bool deleteSelection = !controlHeld && !altHeld
-                && Input.GetKeyDown(KeyCode.Delete);
-            bool selectionShortcut = copySelection || cutSelection || pasteSelection
-                || deleteSelection;
-            // Ctrl+Y 和 Ctrl+Shift+Z，与 scnEditor 原生注册的快捷键一致。
-            bool redo = controlHeld
-                && ((!shiftHeld && Input.GetKeyDown(KeyCode.Y))
-                    || (shiftHeld && Input.GetKeyDown(KeyCode.Z)));
-            bool timelinePlus = Input.GetKeyDown(KeyCode.Equals) || Input.GetKeyDown(KeyCode.KeypadPlus);            bool timelineMinus = Input.GetKeyDown(KeyCode.Minus) || Input.GetKeyDown(KeyCode.KeypadMinus);
-            bool timelineReset = Input.GetKeyDown(KeyCode.Alpha0) || Input.GetKeyDown(KeyCode.Keypad0);
-
-            bool timelineShortcut = (controlHeld && (timelinePlus || timelineMinus || timelineReset))
-                || (altHeld && (timelinePlus || timelineMinus));
+            // 指针悬在时间轴上时，Ctrl/Alt + 滚轮归时间轴（它那一档缩放），
+            // 原生这一帧不许再缩放一次。滚轮不是"按下"的键，不在清单里。
             bool timelineWheel = (controlHeld || altHeld)
                 && Mathf.Abs(Input.mouseScrollDelta.y) > 0.001f;
+            if (timelineWheel
+                && overlay.IsPointerInsideTimeline(Input.mousePosition)
+                && !overlay.IsTextInputFocused())
+            {
+                return false;
+            }
 
-            // 定位（点轨道跳画面）与自动翻页的开关。
+            // **清单里有归时间轴的动作，这一帧原生整帧跳过。**
             //
-            // **只有一组：Ctrl+J = 定位、Ctrl+K = 自动翻页。**
-            //
-            // 历史（别再走一遍）：
-            //   · 最初用 Ctrl+Alt+字母，实测本机按住 Ctrl+Alt 时 Unity
-            //     **根本收不到字母键**、`inputString` 也是空的
-            //     （`[快捷键] ctrl=True alt=True L=False input=""`）——
-            //     键在进 Unity 之前就被输入法拦掉了；
-            //   · Ctrl+Shift+字母 也不行：中文输入法里那是"切换输入法"；
-            //   · 功能性单键（F8/F9）按用户要求不采用。
-            // 纯 Ctrl 组合不在上面这些名单里，所以只留这一组，不再挂备用。
-            //
-            // 选 J / K 是因为**原生编辑器没绑它们**（原生绑的是
-            // N O V S X C Z Y T Q F E A H L P）。
-            // 工作台可见时命中就整帧吃掉（返回 false）。
-            bool ctrlOnly = controlHeld && !altHeld && !shiftHeld;
-            bool locateToggle = ctrlOnly && Input.GetKeyDown(KeyCode.J);
-            // Ctrl+K 现在是「定位到播放头」（一次性动作），不再是自动翻页开关。
-            bool locatePlayhead = ctrlOnly && Input.GetKeyDown(KeyCode.K);
-            // Ctrl+L：切换「固定排版 / 自由排版」。
-            bool layoutToggle = ctrlOnly && Input.GetKeyDown(KeyCode.L);
-            bool featureToggle = locateToggle || locatePlayhead || layoutToggle;
+            // 这是收口的关键一步：以前只有"Ctrl 加减 0 且指针在时间轴上"这一档
+            // 会吃掉原生，其余全靠下面那张布尔表逐个分支 return false。
+            // 于是清单外的键（铅笔模式的退格 / 回车 / Esc）两边都不认，
+            // 一路放行给原生 —— 一次退格既撤点又删格。
+            for (int i = 0; i < actions.Count; i++)
+            {
+                if (TimelineKeyBinding.OwnedByTimeline(actions[i]))
+                {
+                    return false;
+                }
+            }
 
-            // 探针：只记 Ctrl+J / Ctrl+K（上限 20 行）。判读：J/K 为 True 即通；
-            // 都是 False 且 input="" 说明这组键也在进 Unity 之前被吃掉。
-            if (ctrlOnly && (Input.GetKeyDown(KeyCode.J) || Input.GetKeyDown(KeyCode.K))
-                && Main.VerboseLog && featureProbeCount < 20)
+            bool clearSelection = TimelineKeyBinding.Contains(actions, TimelineKeyAction.ClearSelection);
+            bool save = TimelineKeyBinding.Contains(actions, TimelineKeyAction.SaveProject);
+            bool copySelection = TimelineKeyBinding.Contains(actions, TimelineKeyAction.CopySelection);
+            bool cutSelection = TimelineKeyBinding.Contains(actions, TimelineKeyAction.CutSelection);
+            bool pasteSelection = TimelineKeyBinding.Contains(actions, TimelineKeyAction.PasteSelection);
+            bool deleteSelection = TimelineKeyBinding.Contains(actions, TimelineKeyAction.DeleteSelection);
+            bool selectionShortcut = copySelection || cutSelection || pasteSelection
+                || deleteSelection;
+            bool undo = TimelineKeyBinding.Contains(actions, TimelineKeyAction.Undo);
+            bool redo = TimelineKeyBinding.Contains(actions, TimelineKeyAction.Redo);
+            bool togglePlayback = TimelineKeyBinding.Contains(actions, TimelineKeyAction.TogglePlayback);
+            bool featureToggle = TimelineKeyBinding.Contains(actions, TimelineKeyAction.ToggleFixedLayout)
+                || TimelineKeyBinding.Contains(actions, TimelineKeyAction.ToggleLocateOnClick)
+                || TimelineKeyBinding.Contains(actions, TimelineKeyAction.LocateToPlayhead);
+
+            // 只有 Ctrl+J / Ctrl+K 需要探针（历史上这两个键有没有被输入法吃掉
+            // 直接决定功能能不能用）。上限 20 行，VerboseLog 打开时才打。
+            if (Main.VerboseLog && featureProbeCount < 20
+                && (TimelineKeyBinding.Contains(actions, TimelineKeyAction.ToggleLocateOnClick)
+                    || TimelineKeyBinding.Contains(actions, TimelineKeyAction.LocateToPlayhead)))
             {
                 featureProbeCount++;
                 Main.Logger.Log("[快捷键] ctrl=" + controlHeld + " alt=" + altHeld
@@ -7847,15 +7824,6 @@ namespace ADOFAIEditorStudio
                     + " J=" + Input.GetKeyDown(KeyCode.J)
                     + " K=" + Input.GetKeyDown(KeyCode.K)
                     + " input=\"" + Input.inputString + "\".");
-            }
-
-            // 原生编辑器也会消费这些快捷键。时间轴在悬停期间
-            // 拥有它们，所以跳过原生输入循环的这一帧。
-            if ((timelineWheel || timelineShortcut)
-                && overlay.IsPointerInsideTimeline(Input.mousePosition)
-                && !overlay.IsTextInputFocused())
-            {
-                return false;
             }
 
             // 只要工作台历史有东西可给，撤销/重做就归它管。它的栈
@@ -7888,6 +7856,20 @@ namespace ADOFAIEditorStudio
                 return true;
             }
 
+            if (overlay.IsTextInputFocused())
+            {
+                // 走到这儿说明**已经按下了**一个该生效的快捷键，却被焦点挡掉了。
+                // 这种情况以前只会静默地"没反应"，查起来毫无线索 —— 打一行
+                // 出来，下次再出现直接能看到是哪个物体占着焦点。
+                UnityEngine.EventSystems.EventSystem events
+                    = UnityEngine.EventSystems.EventSystem.current;
+                UnityEngine.GameObject focused = events == null
+                    ? null : events.currentSelectedGameObject;
+                Main.Logger.Log("[Keys] 快捷键被输入框焦点挡掉："
+                    + (focused == null ? "(空)" : focused.name));
+                return true;
+            }
+
             if (clearSelection)
             {
                 ClearEditorSelection();
@@ -7901,15 +7883,15 @@ namespace ADOFAIEditorStudio
                 EditorTimelineView featureTimeline = overlay.Timeline;
                 if (featureTimeline != null)
                 {
-                    if (locateToggle)
+                    if (TimelineKeyBinding.Contains(actions, TimelineKeyAction.ToggleLocateOnClick))
                     {
                         featureTimeline.ToggleLocateOnTrackClick();
                     }
-                    if (locatePlayhead)
+                    if (TimelineKeyBinding.Contains(actions, TimelineKeyAction.LocateToPlayhead))
                     {
                         featureTimeline.LocateToPlayhead();
                     }
-                    if (layoutToggle)
+                    if (TimelineKeyBinding.Contains(actions, TimelineKeyAction.ToggleFixedLayout))
                     {
                         featureTimeline.ToggleFixedTimelineLayout();
                     }
@@ -7967,15 +7949,10 @@ namespace ADOFAIEditorStudio
 
                 if (selectionTimeline != null)
                 {
-                    // **这一帧的 Delete 可能已经被"删模块"用掉了。**
-                    //
-                    // 删模块是"只去分组、块留着"，它会顺手把成员塞进多选集
-                    // （用户要的"释放并保持选中"）。而这里看到多选非空就会
-                    // 再删一遍 —— 表现就是「删模块连里面的一起删了」。
-                    if (deleteSelection && selectionTimeline.ModuleDeleteHandledThisFrame)
-                    {
-                        return false;
-                    }
+                    // 这里以前要问一句 ModuleDeleteHandledThisFrame：删模块会把
+                    // 成员塞进多选集（"释放并保持选中"），这里看到多选非空就会
+                    // 再删一遍。现在两者由 TimelineKeyBinding 统一判定，同一帧只会
+                    // 产生 DeleteModule 一条，单一帧号握手已删。
 
                     if (deleteSelection)
                     {

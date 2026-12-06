@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using ADOFAIEditorStudio.Ui;
 using UnityEngine;
@@ -133,7 +133,12 @@ namespace ADOFAIEditorStudio
             internal Color Fill;
             internal Color LabelColor;
             internal string Text;
-            internal bool Selected;
+            /// <summary>
+            /// 描边色。**alpha = 0 表示不画描边** —— 用一个颜色顶掉原来的
+            /// 布尔选中位，是因为删掉 uGUI marker 之后描边有两种来源：
+            /// 选中（白）和「拖动中跟别人叠上了」（红）。一个布尔装不下。
+            /// </summary>
+            internal Color Outline;
             internal bool Active;
             internal float[] Curve;
             internal Sprite Icon;
@@ -293,7 +298,7 @@ namespace ADOFAIEditorStudio
                 rulerLayer = MakeLayer("RulerBackdrop", root);
                 tickLayer = MakeLayer("TickLines", root);
                 labelLayer = MakeLayer("TickLabels", root);
-                // **播放头最后建 = 最上层**，和 uGUI 版 `markerLayer.SetAsLastSibling()` 同一个意图。
+                // **播放头最后建 = 最上层**，和 uGUI 版同一条意图（那个版本靠 markerLayer.SetAsLastSibling() 兜，marker 层已随 uGUI 后端删掉）。
                 playheadLayer = MakeLayer("Playhead", root);
 
                 // **提示气泡挂在宿主层最上面。** 它要能压过所有东西，
@@ -637,7 +642,7 @@ namespace ADOFAIEditorStudio
 
         /// <summary>加一块。位置/尺寸/颜色全由调用方算好。</summary>
         internal void AddBlock(float left, float top, float width, float height,
-            Color fill, Color labelColor, string text, bool selected, bool active,
+            Color fill, Color labelColor, string text, Color outline, bool active,
             float[] curve, Sprite icon)
         {
             BlockDraw draw;
@@ -657,7 +662,7 @@ namespace ADOFAIEditorStudio
             draw.Fill = fill;
             draw.LabelColor = labelColor;
             draw.Text = text;
-            draw.Selected = selected;
+            draw.Outline = outline;
             draw.Active = active;
             draw.Curve = curve;
             draw.Icon = icon;
@@ -703,7 +708,7 @@ namespace ADOFAIEditorStudio
                     || !Mathf.Approximately(a.Top, b.Top)
                     || !Mathf.Approximately(a.Width, b.Width)
                     || !Mathf.Approximately(a.Height, b.Height)
-                    || a.Selected != b.Selected
+                    || a.Outline != b.Outline
                     || a.Active != b.Active
                     || a.Fill != b.Fill
                     || !string.Equals(a.Text, b.Text, StringComparison.Ordinal)
@@ -752,10 +757,11 @@ namespace ADOFAIEditorStudio
                 RoundRect(painter, block.Left, block.Top, block.Width, block.Height, radius);
                 painter.Fill();
 
-                // 选中：白色描边，不提亮底色（uGUI 版同一条规则）。
-                if (block.Selected)
+                // 描边：颜色由调用方给 —— 选中是白，拖动中叠上了是红。
+                // 「不提亮底色」这条规则没变：选中只加边，不改填充。
+                if (block.Outline.a > 0f)
                 {
-                    painter.strokeColor = new Color(1f, 1f, 1f, 0.9f);
+                    painter.strokeColor = block.Outline;
                     painter.lineWidth = 1.5f;
                     RoundRect(painter, block.Left + 0.75f, block.Top + 0.75f,
                         Mathf.Max(0f, block.Width - 1.5f), Mathf.Max(0f, block.Height - 1.5f), radius);
@@ -927,7 +933,7 @@ namespace ADOFAIEditorStudio
                 // **图标的染色走 `unityBackgroundImageTintColor`。**
                 //
                 // 游戏的事件图标都是**白色剪影**，uGUI 那边靠 `Image.color`
-                // 染色（`marker.Icon.color = Color.black`）。
+                // 染色（原实现在 marker 的 Icon 上，随 uGUI 后端一起删了）。
                 // `Background.FromSprite` 本身不带 tint，UITK 里对应的口子
                 // 就是这个 unity 前缀的样式属性（反编译 `IStyle` 确认存在）。
                 icon.style.unityBackgroundImageTintColor = Color.black;

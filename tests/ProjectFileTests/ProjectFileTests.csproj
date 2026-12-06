@@ -34,6 +34,26 @@
     <Compile Include="..\\..\\Preview\\Timeline\\AnimateTrackTranslator.cs" Link="AnimateTrackTranslator.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\ScreenScrollTrack.cs" Link="ScreenScrollTrack.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\SetTextTrack.cs" Link="SetTextTrack.cs" />
+    <!-- 时间轴视口的坐标换算。**纯函数、不依赖 Unity**，所以能进这个控制台工程。它是时间轴唯一的一处「时间 ↔ 像素」入口，测试锁的是搬移前的公式。 -->
+    <Compile Include="..\..\Timeline\TimelineViewport.cs" Link="TimelineViewport.cs" />
+    <!-- 块矩形。**纯函数、不依赖 Unity**。搬移前同一个矩形被算了四遍，其中一处少减了 4 像素的块间缝。 -->
+    <Compile Include="..\..\Timeline\TimelineBlockGeometry.cs" Link="TimelineBlockGeometry.cs" />
+    <!-- 行布局。**纯函数、不依赖 Unity**。搬移前「两个占位是否撞」被写了 5 遍，数学一样、排除规则不同。 -->
+    <Compile Include="..\..\Timeline\TimelineRowLayout.cs" Link="TimelineRowLayout.cs" />
+    <!-- 事件时间换算。**纯函数、不依赖 Unity**。搬移前同一套算法散在三处，其中一处是内联重算的。 -->
+    <Compile Include="..\..\Timeline\TimelineEventTime.cs" Link="TimelineEventTime.cs" />
+    <!-- 吸附。**纯函数、不依赖 Unity**。二分的部分留在 EditorTimelineView（拖动每帧调用，不能每帧拷贝边界数组）。 -->
+    <Compile Include="..\..\Timeline\TimelineSnapping.cs" Link="TimelineSnapping.cs" />
+    <!-- 行装箱。**纯函数、不依赖 Unity**。这是时间轴唯一一处「块该放第几行」，四个入口都要走它。 -->
+    <Compile Include="..\..\Timeline\RowPacking.cs" Link="RowPacking.cs" />
+    <!-- 快捷键判定。**纯函数、不依赖 Unity**。搬移前键盘判定散在两处（时间轴 / 播放桥），同一按键被各做一遍。 -->
+    <Compile Include="..\..\Timeline\TimelineKeyBinding.cs" Link="TimelineKeyBinding.cs" />
+    <!-- 同格事件重排。**纯函数、不依赖 Unity**。它决定写回 .adofai 时把哪一行搬到哪一行，搬错就是改坏用户谱面。 -->
+    <Compile Include="..\..\Timeline\TimelineActionOrder.cs" Link="TimelineActionOrder.cs" />
+    <!-- .adofai 的 actions 文本层搬行。**纯函数、不依赖 Unity**。它直接改谱面字节，必须逐条钉住「除了搬动那几行，一个字节不变」。 -->
+    <Compile Include="..\..\Timeline\ChartActionText.cs" Link="ChartActionText.cs" />
+    <!-- actions 写回（备份 + 临时文件替换）。**不依赖 Unity**，日志交给调用方打，所以能在这里做端到端测试。 -->
+    <Compile Include="..\..\Timeline\ChartActionWriter.cs" Link="ChartActionWriter.cs" />
   </ItemGroup>
 
   <ItemGroup>
