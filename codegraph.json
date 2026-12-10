@@ -1,0 +1,12 @@
+{
+  "exclude": [
+    ".tmp-decomp/",
+    ".tmp-analysis/",
+    ".tmp-uitk/",
+    ".tmp-user-backup/",
+    "Backups/",
+    "site/docs/.vitepress/cache/",
+    ".gitnexus/",
+    "graphify-out/"
+  ]
+}

@@ -20,13 +20,21 @@ namespace ADOFAIEditorStudio
     /// 工程文件是我们自己写的、也只由我们自己读，标准 JSON 没有任何问题。
     ///
     /// **表里存的是什么：**
-    /// 键 = 事件身份（类型 + 格 + 同类型同格里的序号），值 = 它坐在时间轴第几行。
-    /// 身份不包含任何参数值，所以在 AES 里改透明度、颜色、位置都不会让布局丢。
+    /// 键 = 事件身份（类型 : 格 : 起点时间 : 参数哈希，见 `TimelineItem.Key`），
+    /// 值 = 它坐在时间轴第几行。
+    ///
+    /// 身份里带时间和参数，所以它会过期 —— 加载时按「精确键 → 类型:格:时间前缀 →
+    /// 类型:格」逐级兜底（见 `RebindBlockPlacements`）。模块成员用的是同一套身份。
     /// </summary>
     internal static class EditorProjectFile
     {
-        /// <summary>文件格式版本。将来改结构时用它做兼容分支。</summary>
-        internal const int CurrentFormatVersion = 2;
+        /// <summary>
+        /// 文件格式版本。将来改结构时用它做兼容分支。
+        ///
+        /// 3 = 模块成员改为 `ProjectModule.MemberKeys`（真正读写）。
+        /// 版本 2 及更早的 `Members` 字段读出来直接丢弃，加载后按多边形圈选一次重建。
+        /// </summary>
+        internal const int CurrentFormatVersion = 3;
 
         /// <summary>工程文件的扩展名。</summary>
         internal const string FileExtension = ".aesprj";
@@ -38,8 +46,8 @@ namespace ADOFAIEditorStudio
         /// 一个时间轴模块（分组）。
         ///
         /// 用户用钢笔工具在时间轴上点出一圈多边形，落在圈里的块就归到这个模块。
-        /// 圈本身**只是用来定义归属**：一旦生成，成员表就是准的；多边形的顶点
-        /// 还能继续拖动改形状，那时会按新形状重新算一次成员。
+        /// **成员是显式存下来的**（`MemberKeys`），不再由多边形每帧重算 ——
+        /// 多边形只是视觉标记，拖动整组时跟着一起平移。
         ///
         /// 坐标是**时间轴内容坐标**（时间和行空间像素），不是屏幕坐标 ——
         /// 存屏幕坐标的话，滚动或缩放之后形状就和块对不上了。这一条和框选
@@ -61,26 +69,33 @@ namespace ADOFAIEditorStudio
             public bool Collapsed;
 
             /// <summary>
-            /// **旧格式遗留字段，不再写入。**
+            /// 成员事件的身份键（`TimelineItem.Key`：类型 : 格 : 起点时间 : 参数哈希）。
             ///
-            /// 以前成员是用「事件身份」存的，而身份里带着起点时间和参数哈希 ——
-            /// 拖一下、改个参数，整批键就失效，成员表和实际几何开始漂移。
-            /// 为此在十几个调用点各写了一套"查不到就按几何兜底"，
-            /// 兜底之间互不知情，bug 一个接一个（第二次拖不动、拖出拖回丢成员、
-            /// 拖一个模块别的模块块全冒出来……）。
+            /// **成员只存在这里。** 运行时是 `LevelEvent` 引用集合（引用没法序列化），
+            /// 写盘时才换成键 —— 键是唯一能跨会话传递的身份。
             ///
-            /// 现在**几何是唯一真相**：模块的归属完全由「多边形 + 块矩形」决定，
-            /// 每帧按需重算（`EnsureModuleMembersRebuilt`）。这个字段只为能读
-            /// 旧文件而保留，读出来会被忽略。
+            /// 键会过期（改时间 / 改参数都会变），所以加载时按「精确键 →
+            /// 类型:格:时间前缀 → 类型:格 + 最近时间」逐级解析；认不出来的就丢掉，
+            /// 和行号表（`Project.Rows`）的行为一致。
+            ///
+            /// 版本 2 及更早的文件里这个字段叫 `Members`（同样存键，但读出来直接丢弃、
+            /// 靠几何重算）。老文件的 `Members` 不再读取 —— `Version &lt; 3` 的模块
+            /// 加载后按多边形圈选一次重建成员。
             /// </summary>
-            public List<string> Members = new List<string>();
+            public List<string> MemberKeys = new List<string>();
         }
 
         /// <summary>工程文件的内容。</summary>
         internal sealed class Project
         {
-            /// <summary>格式版本。</summary>
-            public int Version = CurrentFormatVersion;
+            /// <summary>
+            /// 格式版本。**0 = 文件里没写**（或者代码里刚 new 出来还没存过）。
+            ///
+            /// 加载时按「小于当前版本」走兼容分支 —— 老文件没有这个字段时
+            /// 不能默认成最新版，否则版本 2 的成员表会被当成版本 3 的空表。
+            /// 写盘时 `Save` 会刷成 `CurrentFormatVersion`。
+            /// </summary>
+            public int Version;
 
             /// <summary>
             /// 这份工程对应的谱面文件名。**只作核对，不参与还原** ——
@@ -197,13 +212,13 @@ namespace ADOFAIEditorStudio
                         loaded.Modules.RemoveAt(i);
                         continue;
                     }
-                    if (module.Members == null)
+                    if (module.MemberKeys == null)
                     {
-                        module.Members = new List<string>();
+                        module.MemberKeys = new List<string>();
                     }
-                    // **旧文件里的成员表直接丢掉。** 现在是几何说了算，
-                    // 留着它只会和实际位置打架（见 `ProjectModule.Members` 的说明）。
-                    module.Members.Clear();
+                    // **版本 2 的 `Members` 不读。** 它是旧模型的遗留，成员已经不可信
+                    // —— 调用方看到 `Version < 3` 会按多边形圈选一次重建（见
+                    // `EditorTimelineView.LoadModulesFrom`）。
                     if (module.Name == null)
                     {
                         module.Name = "";

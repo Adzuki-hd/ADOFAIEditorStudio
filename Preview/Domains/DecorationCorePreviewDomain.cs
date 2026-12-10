@@ -2142,11 +2142,25 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
         public void EndSession()
         {
-            ApplyLegacyMaskPipeline(false);
-            // 还原占位图显隐：退出预览要回到编辑器那一档（显示），
-            // 否则关掉工作台后那批缺图装饰物会一直看不见，
-            // 作者就不知道它们缺图了。
-            ApplyEmptyDecorationVisibility(true);
+            // **重建时不要还原视觉状态。**
+            //
+            // 全量重建是「先 End() 每个域、下一帧再 TryBegin()」，中间那一帧
+            // 会被渲染出来。而这两句都是把画面切回**编辑器态**：
+            //   · `ApplyLegacyMaskPipeline(false)` 把 V15 管线切回去
+            //     → 遮罩件那一帧不裁剪，屏幕上闪一张大图；
+            //   · `ApplyEmptyDecorationVisibility(true)` 放出缺图占位图
+            //     → 一堆占位图标闪一下。
+            // 对光敏用户这类整屏明暗跳变尤其难受，所以重建路径一个都不还原
+            // （判据和 `RecolorTrackPreviewDomain` 同一套：`EndingForRebuild`）。
+            // 下一帧的 `Analyze` 会立刻把这两项重新设成预览态。
+            if (!PreviewEvaluationEngine.EndingForRebuild)
+            {
+                ApplyLegacyMaskPipeline(false);
+                // 还原占位图显隐：退出预览要回到编辑器那一档（显示），
+                // 否则关掉工作台后那批缺图装饰物会一直看不见，
+                // 作者就不知道它们缺图了。
+                ApplyEmptyDecorationVisibility(true);
+            }
             // 行星相对的装饰物被预加过行星坐标（见 Evaluate），退出预览得把
             // 干净的 pivotPosVec 还给原生：原生播放时 paused=false，它自己还会
             // 再加一次行星位置，旧偏移留着就是加两遍——退出工作台后这两个

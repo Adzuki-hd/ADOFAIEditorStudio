@@ -33,8 +33,85 @@ namespace ADOFAIEditorStudio.Tests
             TestSamePrioritySortedByStart();
             TestDeterministic();
             TestPackInvariants();
+            TestPinnedKeepsRow();
+            TestPinnedOccupiesRow();
+            TestPinnedRowGapShared();
+            TestPinnedNegativeFallsBack();
             TestGroupedBands();
             TestGroupedMergesSmallTypes();
+        }
+
+        /// <summary>
+        /// **钉住的行号原样保留。** 「重置时间轴排版」时模块整体不动就靠它：
+        /// 成员保持当前行，非成员块绕开。
+        /// </summary>
+        private static void TestPinnedKeepsRow()
+        {
+            var items = new List<RowPackingItem>
+            {
+                Item(0, 0f, 1f, 0),
+                Item(0, 0f, 1f, 1),
+            };
+            // 不钉：两块同一时段，分到 0 / 1 两行。
+            int[] free = RowPacking.Pack(items);
+            Program.Check(free[0] != free[1], "不钉：同时段两块不同行");
+
+            // 钉第二块到第 5 行：它必须留在 5，第一块照常贴顶。
+            int[] pinned = RowPacking.Pack(items, new[] { -1, 5 });
+            Program.CheckEqual(0, pinned[0], "钉住：非成员照常贴顶");
+            Program.CheckEqual(5, pinned[1], "钉住：成员保持在原行");
+        }
+
+        /// <summary>钉住的行已经被占了：非成员块不许挤进去。</summary>
+        private static void TestPinnedOccupiesRow()
+        {
+            var items = new List<RowPackingItem>
+            {
+                Item(0, 0f, 1f, 0),
+                Item(0, 0f, 1f, 1),
+            };
+            int[] rows = RowPacking.Pack(items, new[] { 0, -1 });
+            Program.CheckEqual(0, rows[0], "钉住：成员在第 0 行");
+            Program.CheckEqual(1, rows[1], "钉住：同时段的非成员被挤到下一行");
+        }
+
+        /// <summary>同一行里时间不重叠的话，非成员块仍然可以和钉住的成员共用。</summary>
+        private static void TestPinnedRowGapShared()
+        {
+            var items = new List<RowPackingItem>
+            {
+                Item(0, 10f, 1f, 0),   // 钉在第 0 行
+                Item(0, 0f, 1f, 1),    // 在它前面，能共用第 0 行
+                Item(0, 11f, 1f, 2),   // 贴着它后面，也能共用
+            };
+            int[] rows = RowPacking.Pack(items, new[] { 0, -1, -1 });
+            Program.CheckEqual(0, rows[0], "钉住：成员在第 0 行");
+            Program.CheckEqual(0, rows[1], "钉住：前面的空档可以共用");
+            Program.CheckEqual(0, rows[2], "钉住：后面的贴边可以共用");
+        }
+
+        /// <summary>`-1` 表示不钉；全是 `-1` 时和普通装箱完全一致。</summary>
+        private static void TestPinnedNegativeFallsBack()
+        {
+            var items = new List<RowPackingItem>
+            {
+                Item(0, 0f, 1f, 0),
+                Item(0, 0f, 1f, 1),
+                Item(1, 5f, 1f, 2),
+            };
+            int[] free = RowPacking.Pack(items);
+            int[] allFree = RowPacking.Pack(items, new[] { -1, -1, -1 });
+            for (int i = 0; i < free.Length; i++)
+            {
+                Program.CheckEqual(free[i], allFree[i], "钉住：全 -1 等价于普通装箱[" + i + "]");
+            }
+
+            // 长度对不上时退化成普通装箱（防御坏调用）。
+            int[] bad = RowPacking.Pack(items, new[] { 9 });
+            for (int i = 0; i < free.Length; i++)
+            {
+                Program.CheckEqual(free[i], bad[i], "钉住：长度不符退化成普通装箱[" + i + "]");
+            }
         }
 
         /// <summary>

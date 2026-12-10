@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using DG.Tweening;
 using UnityEngine;
 
 namespace ADOFAIEditorStudio.Preview
@@ -71,6 +72,39 @@ namespace ADOFAIEditorStudio.Preview
             SuppressFloorConnectors(scnEditor.instance);
             SuppressParticleGizmos();
             SuppressDecorationGizmos();
+            SuppressFloorSelectionHighlight(scnEditor.instance);
+        }
+
+        /// <summary>
+        /// 压住「编辑器选中格的高亮补间」。
+        ///
+        /// 选中一格时原生 `scnEditor.ShowSelectedColor` 会起一条**循环 yoyo
+        /// tween**（id = `selectedColorTween`，`isIndependentUpdate`），每帧改写
+        /// `floorRenderer.color`。而这一格同时被颜色域接管 —— 两个写入者打同一格，
+        /// 表现就是「选中的那几格一直在闪 / 卡在别的颜色」。
+        ///
+        /// 2026-12-07 实测：622 格里恰好 1 格（floor 101，当前选中格）每帧被改，
+        /// 颜色从 0.389 一路漂到 0.523 再回落 —— 就是这条 tween 的 yoyo 周期。
+        ///
+        /// 预览要的是「播放级画面」，原版播放没有选中高亮，所以这里杀 tween，
+        /// 并把取消选中的颜色写回去（`SetColor` 会同时写 `deselectedColor`，
+        /// 那正是颜色域写过的值）。选中框属于编辑器反馈，不在压制范围内。
+        /// </summary>
+        private static void SuppressFloorSelectionHighlight(scnEditor editor)
+        {
+            if (editor == null || !DOTween.IsTweening("selectedColorTween"))
+            {
+                return;
+            }
+
+            // **只杀 tween，不在这里写回颜色。**
+            //
+            // 曾经顺手 `SetColor(floorRenderer.deselectedColor)` 想让当帧就恢复，
+            // 但那一步在「烘焙刚重置过格子」的时机上会拿到**尚未重新上色的
+            // 初值（白色）**写回去 —— 用户看到的就是「轨道整段变白」。
+            // 现在只杀 tween：颜色域下一次求值会发现渲染值和它的缓存不一致
+            // （它已经带这层校验），当场重写正确颜色，最多迟一帧。
+            DOTween.Kill("selectedColorTween");
         }
 
         // ------------------------------------------------------------ 格子连接线

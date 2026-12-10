@@ -77,6 +77,27 @@ namespace ADOFAIEditorStudio.Preview.Domains
             Apply(foregroundRenderer, foreground, frame.Time, flashCamera);
         }
 
+        /// <summary>
+        /// 按**当前**相机取景，把两块闪光面片重新铺满一次。
+        ///
+        /// 由 `EditorStudioOverlay.ApplyPreviewViewport` 在设好 `camera.rect`
+        /// 之后调用。求值侧的 `Apply` 也会铺，但它跑在 Update，那时 aspect
+        /// 还是上一帧的；重建或改窗口那一帧两者会不一致，面片按旧 aspect
+        /// 缩放，就会盖住比画面大得多的区域（一层淡白罩住整屏）。
+        /// 渲染前在这里再对齐一次，成本只是两次 `localScale` 赋值。
+        /// </summary>
+        internal static void RescalePlanesToCameraNow()
+        {
+            scrCamera rig = scrCamera.instance;
+            if (rig == null)
+            {
+                return;
+            }
+            Camera camera = rig.camobj;
+            ScalePlaneToCamera(rig.flashPlusRendererFg, camera);
+            ScalePlaneToCamera(rig.flashPlusRendererBg, camera);
+        }
+
         public void EndSession()
         {
             background.Clear();

@@ -61,11 +61,28 @@ namespace ADOFAIEditorStudio
         /// </summary>
         internal static int[] Pack(IList<RowPackingItem> items)
         {
+            return Pack(items, null);
+        }
+
+        /// <summary>
+        /// 装箱，带「钉住」的行号：`pinnedRows[i] >= 0` 表示第 i 块固定在该行，
+        /// 不参与首次适配，只把它的时间区间先占进那一行。
+        ///
+        /// **用途：重置时间轴排版时模块整体不动** —— 成员保持当前行号，
+        /// 非成员块绕开它们装箱（同一行里时间不重叠的话仍然可以共用）。
+        /// `pinnedRows` 为 null 或长度对不上时退化成普通装箱。
+        /// </summary>
+        internal static int[] Pack(IList<RowPackingItem> items, IList<int> pinnedRows)
+        {
             if (items == null || items.Count == 0)
             {
                 return new int[0];
             }
             int count = items.Count;
+            if (pinnedRows != null && pinnedRows.Count != count)
+            {
+                pinnedRows = null;
+            }
             int[] rows = new int[count];
 
             // **排序：优先级 → 起点 → 次序 → 原下标。**
@@ -96,9 +113,53 @@ namespace ADOFAIEditorStudio
             var rowStarts = new List<List<float>>();
             var rowEnds = new List<List<float>>();
 
+            // **钉住的行先占好。** 行号可能跳得很远（模块在下面），
+            // 中间的空行也建出来 —— 首次适配会先填这些空行，不会浪费。
+            int maxPinned = -1;
+            if (pinnedRows != null)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (pinnedRows[i] > maxPinned)
+                    {
+                        maxPinned = pinnedRows[i];
+                    }
+                }
+            }
+            for (int r = 0; r <= maxPinned; r++)
+            {
+                rowStarts.Add(new List<float>());
+                rowEnds.Add(new List<float>());
+            }
+            if (pinnedRows != null)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    int pinned = pinnedRows[i];
+                    if (pinned < 0)
+                    {
+                        continue;
+                    }
+                    rows[i] = pinned;
+                    float start = items[i].Start;
+                    float span = items[i].Span;
+                    if (span < 0f)
+                    {
+                        span = 0f;
+                    }
+                    int at = LowerBound(rowStarts[pinned], start);
+                    rowStarts[pinned].Insert(at, start);
+                    rowEnds[pinned].Insert(at, start + span);
+                }
+            }
+
             for (int k = 0; k < count; k++)
             {
                 int index = order[k];
+                if (pinnedRows != null && pinnedRows[index] >= 0)
+                {
+                    continue;
+                }
                 float start = items[index].Start;
                 float span = items[index].Span;
                 if (span < 0f)

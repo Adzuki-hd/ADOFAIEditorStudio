@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Reflection;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -278,6 +278,40 @@ namespace ADOFAIEditorStudio
         // 只作为兼容回退保留，不是默认路径。
         public bool UseStaticTimelineEvaluation = false;
         public bool UseLegacyTimelineScrubFallback = false;
+
+        // ── 时间轴事件块配色（设置 → 常规设置）─────────────────────────
+        //
+        // 时间轴上的事件块按**事件类型**上色，不是只按泳道：同一泳道的
+        // RecolorTrack 和 MoveTrack 原来色相只差几个百分点，扫一眼分不开。
+        // 常用类型在 TimelineEventPalette 里有手写的固定色相（等距铺满色环），
+        // 其余类型按类型号散列落到泳道锚点色附近。
+        //
+        // **关掉**：回到只按泳道分色（同泳道全部一个色）。留着是为了出错时
+        // 能一键切回去对照，也方便只用泳道筛选的人。
+        public bool TimelineColourByType = true;
+
+        // 事件块填充的不透明度。默认 0.70 —— 要让块后面那条纵向格线透出来，
+        // 不然大面积同色块会把时间轴变成一块糊住的色带。范围在
+        // [0.25, 1] 之间夹：再低事件块本身就看不清了。
+        //
+        // 注意停用的事件块画布侧还会再乘 0.45，所以它们的实际透明度更低。
+        public float TimelineBlockOpacity = 0.70f;
+
+        // 用户手调的类型色相覆盖表，**换行分隔的字符串**而不是字典。
+        //
+        // 存的是「类型号=色相[,饱和,明度]」每行一条，例如：
+        //     17=0.25             ← 只存色相，明度仍压到统一亮度线
+        //     18=0.55,0.90,0.70   ← 整色，调色盘挑到什么就是什么
+        // 类型号是 (int)LevelEventType；色相/饱和/明度都是 [0,1] 的浮点数，
+        // 色相 0 = 红，明度 0 = 黑、1 = 白。
+        //
+        // 为什么不用 Dictionary<int,float>：XmlSerializer 对 ModSettings 的
+        // 集合字段只认字符串（见上面 FavoriteEases 那段），字典会直接抛
+        // 「There was an error reflecting type」。空字符串 = 没有覆盖，
+        // 全部走代码里那张表。
+        public string TimelineEventColorOverrides = string.Empty;
+
+
         // 输出 [AudioSync] / [PlanetState] / [VfxQueue] / [ConductorState]
         // 这些 trace，用来诊断「拖动定位后再恢复播放」的缺陷。默认关闭：它们
         // 很吵，只在排查特定播放问题时才需要。
@@ -362,7 +396,11 @@ namespace ADOFAIEditorStudio
         // 在 1440p / 4K 上会显得比工作台其它面板小一号。
         // 1.0 = 原始大小；面板不变大，里面的字和控件等比放大。
         public float PropertyPanelScale = 1.5f;
-        // 时间轴上拖动事件块时，要不要吸附到格边界。
+        // 时间轴上拖动事件块时，要不要吸附。
+        //
+        // 三条线一起参与（比距离，谁近吸谁）：**原位置**（14 像素）、
+        // **别的块的起止时刻**、**格边界**。锚点没有独立的像素窗口 ——
+        // 早先给过 10 像素，实测拖到别人块头上要来回瞄准好几次才吸得上。
         //
         // 默认开：ADOFAI 里一格就是一拍，所以对齐格边界天然就是
         // 节拍吸附，这正是做谱时绝大多数时候想要的。要微调时

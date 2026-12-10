@@ -109,7 +109,7 @@ namespace ADOFAIEditorStudio
         private float bodyTop;
         private VisualElement tickLayer;   // 刻度齿标
         private VisualElement labelLayer;  // 刻度标签
-        private VisualElement moduleLayer; // 模块多边形（格线之上、块之下）
+        private VisualElement moduleLayer; // 模块多边形（块之下）
         /// <summary>事件块层。夹在模块之上、播放头之下 —— 和 uGUI 版同一个序。</summary>
         private VisualElement blockLayer;
         /// <summary>
@@ -117,6 +117,45 @@ namespace ADOFAIEditorStudio
         /// 没有它时，走上去的块会盖掉 1 2 3 那些格号（用户报的层级 bug）。
         /// </summary>
         private VisualElement rulerLayer;
+        /// <summary>
+        /// 行线（视口内**最底层**）。每行一条淡横线。
+        ///
+        /// 必须在块**下面**：它是行内的横向参考线，块整行铺满、压在上面正好
+        /// 收边。纵向格线是另一回事，那一层在块上面（见 `gridLayer`）。
+        /// </summary>
+        private VisualElement rowLineLayer;
+        /// <summary>
+        /// 左侧行号条。挂在**窗口层**上、定位在视口左边 ——
+        /// 不挂在 `root` 下，因为 `root` 从视口左上角开始且裁剪，
+        /// 挂在里面会被切掉；挂在宿主层就不用改任何现有坐标换算。
+        /// </summary>
+        private VisualElement rowGutterLayer;
+        private readonly List<Label> rowLabels = new List<Label>();
+        /// <summary>行号 / 行线的重算缓存：纵向滚动、行距、高度都没变就不重画。</summary>
+        private float rowCacheScroll = float.NaN;
+        private float rowCacheStride = -1f;
+        private float rowCacheHeight = -1f;
+        /// <summary>行线颜色。和格线同一档 —— 两套参考线不该一深一浅。</summary>
+        private static Color RowLineColor { get { return new Color(1f, 1f, 1f, 0.06f); } }
+        /// <summary>
+        /// 拖动吸附时的「吸到哪根锚点」竖线。
+        ///
+        /// **必须建在块之上。** 块 70% 不透明，竖线留在块下面会被 70% 的填充
+        /// 压成一条几乎看不见的淡痕（uGUI 版就是这么个结果）—— 吸附提示的意义
+        /// 就是「看得见你贴上了谁」，看不见等于没有。
+        ///
+        /// 排在 `blockTextLayer` 之后、`rulerLayer` 之前：线不能压住块里的文字，
+        /// 而标尺带要盖住滚上去的块（连同线一起），所以标尺仍在它上面。
+        /// </summary>
+        private VisualElement snapGuideLayer;
+        private float snapGuideOriginX;
+        private bool snapGuideOriginVisible;
+        private float snapGuideX;
+        private bool snapGuideVisible;
+        private float snapGuideTop;
+        private float snapGuideHeight;
+        private static readonly Color SnapGuideColor = new Color(0.45f, 0.95f, 0.80f, 0.85f);
+        private static readonly Color OriginGuideColor = new Color(0.62f, 0.78f, 0.95f, 0.70f);
         private VisualElement playheadLayer; // 播放头（最上）
 
         /// <summary>
@@ -196,8 +235,16 @@ namespace ADOFAIEditorStudio
         /// <summary>刻度齿标：从标尺下沿往上 9 像素处开始，8 像素高。</summary>
         private const float TickTopInset = 9f;
         private const float TickHeight = 8f;
-        /// <summary>格线 / 齿标的颜色，和 uGUI 版同一档（6% / 55% 白）。</summary>
-        private static Color GridColor { get { return new Color(1f, 1f, 1f, 0.06f); } }
+        /// <summary>
+        /// 格线 / 齿标的颜色。
+        ///
+        /// 格线从 6% 提到 10%（2026-12-07）：它现在画在事件块**上面**
+        /// （块 70% 半透明，线留在下面透不出来）。压在彩色块上的线要比
+        /// 压在纯黑背景上的亮一档才读得出来，10% 在深色块上刚好是一条能
+        /// 对位、又不会把块切碎的白线。齿标仍是 55% —— 那条在标尺带上，
+        /// 本来就是强参考线。
+        /// </summary>
+        private static Color GridColor { get { return new Color(1f, 1f, 1f, 0.10f); } }
         private static Color TickColor { get { return new Color(1f, 1f, 1f, 0.55f); } }
 
         internal bool IsBuilt { get { return root != null; } }
@@ -276,12 +323,30 @@ namespace ADOFAIEditorStudio
                 jumpLayer.style.width = w;
                 jumpLayer.style.height = headerHeight;
 
-                gridLayer = MakeLayer("GridLines", root);
+                // 行线在最底下。它是淡横线（白 6%），块压在它上面也没关系 ——
+                // 用户要看的「块后面那条线」指的是**纵向格线**，见下面 gridLayer。
+                rowLineLayer = MakeLayer("RowLines", root);
                 moduleLayer = MakeLayer("Modules", root);
                 blockLayer = MakeLayer("Blocks", root);
+                // **纵向格线建在块之后 = 盖在块上面。**
+                //
+                // 块填充是 70% 不透明（见 `TimelineEventPalette.DefaultBlockAlpha`），
+                // 把格线留在块下面的话，一条 alpha 只有 6% 的白线透过 70% 的块
+                // 只剩不到 2%，等于没有 —— 用户报的「看不见后面的线」就是这个。
+                // 提到块之上以后线是完整的 1 像素，时间位置一眼能对上。
+                //
+                // 它排在 `blockTextLayer` 之前：线不能压在块里的文字和图标上，
+                // 那会读成「字被划掉了」。
+                gridLayer = MakeLayer("GridLines", root);
                 // 块的文字和图标单独一层放在上面：块的圆角底色用 `Painter2D` 画，
                 // 文字和图标是真实元素，两者不能混在同一个 `generateVisualContent` 里。
                 blockTextLayer = MakeLayer("BlockLabels", root);
+                // 吸附锚点竖线：在块文字之上、标尺之下（见字段处注释）。
+                snapGuideLayer = MakeLayer("SnapGuide", root);
+                snapGuideLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
+                {
+                    DrawSnapGuide(mgc.painter2D);
+                };
                 // **标尺那一条必须整体压在事件块上面。**
                 //
                 // 块的纵向位置是 `RulerHeight - 滚动偏移 + 行号 × 行高`，
@@ -300,6 +365,14 @@ namespace ADOFAIEditorStudio
                 labelLayer = MakeLayer("TickLabels", root);
                 // **播放头最后建 = 最上层**，和 uGUI 版同一条意图（那个版本靠 markerLayer.SetAsLastSibling() 兜，marker 层已随 uGUI 后端删掉）。
                 playheadLayer = MakeLayer("Playhead", root);
+
+                // **行号条挂在窗口层**（不是 root）：它位于视口左侧，
+                // 而 root 从视口左上角开始、并开了 `overflow: hidden`，
+                // 挂在里面会被整条裁掉。位置和尺寸在 `SetRect` 里跟着视口走。
+                rowGutterLayer = MakeLayer("TimelineRowGutter", layer);
+                rowGutterLayer.style.right = StyleKeyword.Auto;
+                rowGutterLayer.style.bottom = StyleKeyword.Auto;
+                rowGutterLayer.style.overflow = Overflow.Hidden;
 
                 // **提示气泡挂在宿主层最上面。** 它要能压过所有东西，
                 // 又不能被 root 的 `overflow: hidden` 裁掉 —— 气泡常常要
@@ -334,9 +407,36 @@ namespace ADOFAIEditorStudio
                 tipLabel.pickingMode = PickingMode.Ignore;
                 tipBody.Add(tipLabel);
 
+                rowLineLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
+                {
+                    DrawRowLines(mgc.painter2D);
+                };
+
                 gridLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
                 {
                     DrawVerticalLines(mgc.painter2D, gridXs, RulerHeight, bodyHeight - RulerHeight, GridColor);
+                };
+
+                rowGutterLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
+                {
+                    // 顶部和标尺同色的一条，让标尺带在行号条上连续；
+                    // 右缘一条 1px 分隔线，和视口分开。
+                    Painter2D painter = mgc.painter2D;
+                    painter.fillColor = EditorTimelineView.RulerStrip;
+                    painter.BeginPath();
+                    painter.MoveTo(new Vector2(0f, 0f));
+                    painter.LineTo(new Vector2(EditorTimelineView.RowGutterWidth, 0f));
+                    painter.LineTo(new Vector2(EditorTimelineView.RowGutterWidth, RulerHeight));
+                    painter.LineTo(new Vector2(0f, RulerHeight));
+                    painter.ClosePath();
+                    painter.Fill();
+
+                    painter.strokeColor = new Color(1f, 1f, 1f, 0.08f);
+                    painter.lineWidth = 1f;
+                    painter.BeginPath();
+                    painter.MoveTo(new Vector2(EditorTimelineView.RowGutterWidth - 0.5f, 0f));
+                    painter.LineTo(new Vector2(EditorTimelineView.RowGutterWidth - 0.5f, bodyHeight));
+                    painter.Stroke();
                 };
 
                 rulerLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
@@ -1061,6 +1161,76 @@ namespace ADOFAIEditorStudio
         /// 只看屏幕 X 分不出这两者，所以滚轮一滚，播放头在屏上往左走，
         /// 粒子就朝右甩 —— 用户看到的就是「滚动时粒子方向是反的」。
         /// </summary>
+        /// <summary>
+        /// 每帧喂一次拖动竖线的状态（原位置 + 吸附锚点两根）。
+        ///
+        /// 位置由 `EditorTimelineView` 那边按视图换算好（它攥着 `viewStart` 与缩放），
+        /// 这里只负责画。两根线合在同一层，是因为它们永远同进同出；
+        /// 谁压谁由绘制顺序决定 —— 吸附那根后画，正好压在原位置那根上面。
+        /// </summary>
+        internal void SetDragGuides(float originX, bool originVisible,
+            float anchorX, bool anchorVisible, float top, float height)
+        {
+            if (snapGuideLayer == null)
+            {
+                return;
+            }
+
+            bool changed = !Mathf.Approximately(snapGuideOriginX, originX)
+                || snapGuideOriginVisible != originVisible
+                || !Mathf.Approximately(snapGuideX, anchorX)
+                || snapGuideVisible != anchorVisible
+                || !Mathf.Approximately(snapGuideTop, top)
+                || !Mathf.Approximately(snapGuideHeight, height);
+            if (!changed)
+            {
+                return;
+            }
+            snapGuideOriginX = originX;
+            snapGuideOriginVisible = originVisible;
+            snapGuideX = anchorX;
+            snapGuideVisible = anchorVisible;
+            snapGuideTop = top;
+            snapGuideHeight = height;
+            snapGuideLayer.MarkDirtyRepaint();
+        }
+
+        /// <summary>
+        /// 拖动竖线：1 像素宽，对齐到整像素 + 0.5，和格线同一套取整口径。
+        ///
+        /// **两根线的语义是分开的**：灰蓝那根是「你从哪来」（原位置），
+        /// 青绿那根是「你贴上了谁」（吸附锚点）。颜色必须不同 —— 不然吸上的瞬间
+        /// 用户会以为自己只是把块挪到了原位置的延长线上。
+        /// </summary>
+        private void DrawSnapGuide(Painter2D painter)
+        {
+            if (snapGuideHeight <= 0f)
+            {
+                return;
+            }
+            if (snapGuideOriginVisible)
+            {
+                FillGuideLine(painter, snapGuideOriginX, OriginGuideColor);
+            }
+            if (snapGuideVisible)
+            {
+                FillGuideLine(painter, snapGuideX, SnapGuideColor);
+            }
+        }
+
+        private void FillGuideLine(Painter2D painter, float x, Color color)
+        {
+            float left = Mathf.Floor(x) + 0.5f;
+            painter.fillColor = color;
+            painter.BeginPath();
+            painter.MoveTo(new Vector2(left, snapGuideTop));
+            painter.LineTo(new Vector2(left + 1f, snapGuideTop));
+            painter.LineTo(new Vector2(left + 1f, snapGuideTop + snapGuideHeight));
+            painter.LineTo(new Vector2(left, snapGuideTop + snapGuideHeight));
+            painter.ClosePath();
+            painter.Fill();
+        }
+
         internal void SetPlayhead(float x, float viewShiftPixels, bool resetTrail,
             bool visible, float height)
         {
@@ -1163,6 +1333,10 @@ namespace ADOFAIEditorStudio
             {
                 return;
             }
+
+            // **行号 / 行线单独判脏。** 纵向滚动时横向数据（RulerLines）完全不变，
+            // 走下面那套判等会直接早退，行号就会跟着不动。
+            RefreshRowRuler(timeline.ViewportSnapshot);
 
             System.Collections.Generic.List<EditorTimelineView.RulerLine> lines = timeline.RulerLines;
             System.Collections.Generic.List<EditorTimelineView.RulerTick> ticks = timeline.RulerTicks;
@@ -1369,6 +1543,149 @@ namespace ADOFAIEditorStudio
                 // 标签贴在齿标右边 3 像素、顶到标尺上沿下 1 像素 —— 和 uGUI 版同一个数。
                 label.style.left = tickXs[i] + 3f;
                 label.style.top = 1f;
+            }
+        }
+
+        // ── 纵向行号条 / 行线 ──────────────────────────────────
+        //
+        // 数据只有一份来源：`TimelineViewport`（`ContentYToViewportY`）。
+        // 画布这边只按它算「这一屏有哪些行」，不另外维护一套「行号 → Y」。
+
+        /// <summary>
+        /// 行号 / 行线变了就重算。**判据只看纵向那三项** ——
+        /// 横向滚动、缩放、数据变化都不影响行号位置。
+        /// </summary>
+        private void RefreshRowRuler(TimelineViewport coord)
+        {
+            if (rowLineLayer == null)
+            {
+                return;
+            }
+
+            float stride = Mathf.Max(1f, coord.RowStride);
+            if (!float.IsNaN(rowCacheScroll)
+                && Mathf.Approximately(coord.VerticalScrollOffset, rowCacheScroll)
+                && Mathf.Approximately(stride, rowCacheStride)
+                && Mathf.Approximately(bodyHeight, rowCacheHeight))
+            {
+                return;
+            }
+
+            rowCacheScroll = coord.VerticalScrollOffset;
+            rowCacheStride = stride;
+            rowCacheHeight = bodyHeight;
+
+            rowLineLayer.MarkDirtyRepaint();
+            SyncRowLabels(coord, stride);
+        }
+
+        /// <summary>每行底边一条横线，从视口左缘铺到右缘。</summary>
+        private void DrawRowLines(Painter2D painter)
+        {
+            if (rowCacheStride < 0f || bodyHeight <= RulerHeight)
+            {
+                return;
+            }
+
+            float stride = rowCacheStride;
+            int first = Mathf.Max(0, Mathf.FloorToInt(rowCacheScroll / stride) - 1);
+
+            painter.strokeColor = RowLineColor;
+            painter.lineWidth = 1f;
+            painter.lineCap = LineCap.Butt;
+            painter.BeginPath();
+            bool any = false;
+            for (int row = first; ; row++)
+            {
+                float y = RulerHeight + (row + 1) * stride - rowCacheScroll;
+                if (y <= RulerHeight)
+                {
+                    continue;
+                }
+                if (y > bodyHeight)
+                {
+                    break;
+                }
+                // 半像素对齐，1px 线才不糊成两像素。
+                painter.MoveTo(new Vector2(0f, y - 0.5f));
+                painter.LineTo(new Vector2(bodyWidth, y - 0.5f));
+                any = true;
+            }
+
+            if (any)
+            {
+                painter.Stroke();
+            }
+        }
+
+        /// <summary>
+        /// 行号条上的数字。**池化**：滚动时每帧都换文字，删了重建会让主线程卡。
+        /// 数字从 1 起（人读的行号），内部行号仍是 0 起。
+        /// </summary>
+        private void SyncRowLabels(TimelineViewport coord, float stride)
+        {
+            if (rowGutterLayer == null)
+            {
+                return;
+            }
+
+            int first = Mathf.Max(0, Mathf.FloorToInt(coord.VerticalScrollOffset / stride));
+            int last = Mathf.Max(first, Mathf.FloorToInt(
+                (coord.VerticalScrollOffset + bodyHeight - RulerHeight) / stride));
+            int count = last - first + 1;
+
+            while (rowLabels.Count < count)
+            {
+                Label label = new Label(string.Empty);
+                label.name = "RowLabel" + rowLabels.Count;
+                label.style.position = Position.Absolute;
+                // 左边留 4、右边留 8（行号条宽 30，所以宽度 = 30 − 12）。
+                label.style.left = 4f;
+                label.style.width = EditorTimelineView.RowGutterWidth - 12f;
+                label.style.fontSize = 10f;
+                label.style.color = UiTheme.Current.TextMuted;
+                label.style.unityTextAlign = TextAnchor.MiddleRight;
+                label.style.whiteSpace = WhiteSpace.NoWrap;
+                label.pickingMode = PickingMode.Ignore;
+                label.style.display = DisplayStyle.None;
+                rowGutterLayer.Add(label);
+                rowLabels.Add(label);
+            }
+
+            for (int i = 0; i < rowLabels.Count; i++)
+            {
+                Label label = rowLabels[i];
+                if (i >= count)
+                {
+                    if (label.style.display != DisplayStyle.None)
+                    {
+                        label.style.display = DisplayStyle.None;
+                    }
+                    continue;
+                }
+
+                int row = first + i;
+                float top = RulerHeight + row * stride - coord.VerticalScrollOffset;
+                float bottom = top + stride;
+                if (bottom <= RulerHeight + 0.5f)
+                {
+                    if (label.style.display != DisplayStyle.None)
+                    {
+                        label.style.display = DisplayStyle.None;
+                    }
+                    continue;
+                }
+
+                if (label.style.display != DisplayStyle.Flex)
+                {
+                    label.style.display = DisplayStyle.Flex;
+                }
+
+                // 上半截滚进标尺带时夹住，别让数字从标尺上面冒出来。
+                float clampedTop = Mathf.Max(top, RulerHeight);
+                label.text = (row + 1).ToString();
+                label.style.top = clampedTop;
+                label.style.height = Mathf.Max(1f, bottom - clampedTop);
             }
         }
 
@@ -2042,9 +2359,31 @@ namespace ADOFAIEditorStudio
             FollowHeader(jumpLayer);
             LayoutHeaderReadouts();
 
+            // **行号条跟着视口走**：贴在视口左边，宽 30、高与视口一致。
+            // 每次 SetRect 都写（拖时间轴高度时 `y` 会变），不放进下面的
+            // 尺寸变化分支。它挂在窗口层，所以坐标是画布级绝对值。
+            if (rowGutterLayer != null)
+            {
+                rowGutterLayer.style.left = x - EditorTimelineView.RowGutterWidth;
+                rowGutterLayer.style.top = y;
+                rowGutterLayer.style.width = EditorTimelineView.RowGutterWidth;
+                rowGutterLayer.style.height = h;
+            }
+
             if (!sizeChanged)
             {
                 return;
+            }
+
+            // 高度变了，可见行数就变了。把行号缓存作废，让下一帧强制重算。
+            rowCacheHeight = -1f;
+            if (rowLineLayer != null)
+            {
+                rowLineLayer.MarkDirtyRepaint();
+            }
+            if (rowGutterLayer != null)
+            {
+                rowGutterLayer.MarkDirtyRepaint();
             }
             dirty = true;
             if (gridLayer != null)
@@ -2091,10 +2430,26 @@ namespace ADOFAIEditorStudio
             {
                 root.parent.Remove(root);
             }
+            // 行号条不在 root 下，得单独摘。
+            if (rowGutterLayer != null && rowGutterLayer.parent != null)
+            {
+                rowGutterLayer.parent.Remove(rowGutterLayer);
+            }
             root = null;
+            rowLineLayer = null;
+            rowGutterLayer = null;
+            rowLabels.Clear();
+            rowCacheScroll = float.NaN;
+            rowCacheStride = -1f;
+            rowCacheHeight = -1f;
             gridLayer = null;
             tickLayer = null;
             labelLayer = null;
+            blockTextLayer = null;
+            snapGuideLayer = null;
+            snapGuideVisible = false;
+            snapGuideOriginVisible = false;
+            playheadLayer = null;
             tickLabels.Clear();
             gridXs.Clear();
             tickXs.Clear();

@@ -54,6 +54,9 @@
     <Compile Include="..\..\Timeline\ChartActionText.cs" Link="ChartActionText.cs" />
     <!-- actions 写回（备份 + 临时文件替换）。**不依赖 Unity**，日志交给调用方打，所以能在这里做端到端测试。 -->
     <Compile Include="..\..\Timeline\ChartActionWriter.cs" Link="ChartActionWriter.cs" />
+    <!-- 事件块配色。**纯函数、不依赖 Unity**（HSV→RGB 与相对亮度是自己抄的一份）。它决定用户能不能一眼分清 RecolorTrack 和 MoveTrack，必须钉住。 -->
+    <Compile Include="..\..\Timeline\TimelineEventPalette.cs" Link="TimelineEventPalette.cs" />
+
   </ItemGroup>
 
   <ItemGroup>

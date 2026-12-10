@@ -1,0 +1,22 @@
+# Graphify 的排除规则。和 .gitignore 分开写，因为要排除的是
+# 「能解析但没价值」的目录（.gitignore 里的 /FrameCacheSpike/ 之类是另一回事）。
+
+# 反编译的游戏与依赖代码：1300 多个 .cs，会把图彻底淹没。
+.tmp-decomp/
+.tmp-analysis/
+.tmp-uitk/
+.tmp-user-backup/
+
+# 本地源码快照与构建产物
+Backups/
+bin/
+obj/
+dist/
+
+# 文档站的工具链缓存（vue/vitepress 的打包结果，不是本项目代码）
+site/docs/.vitepress/cache/
+
+# 工具自己的产物，回灌会导致图里有图
+.codegraph/
+.gitnexus/
+graphify-out/

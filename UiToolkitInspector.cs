@@ -49,6 +49,30 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private bool rebuildPending;
 
+        // ---- 拖动装饰物时的实时联动 ------------------------------------
+        //
+        // 状态源在 `EditorSceneInteraction`：它记录「现在拖的是哪个事件 /
+        // 滚轮正在改哪个键 / 改过几次」。这里只负责把这三样画出来：
+        //   · 面板临时跟到被拖的那个事件上（不切走时间轴选中）；
+        //   · 把被改的那一行滚到视口正中；
+        //   · 那一行的文字变绿；
+        //   · 每次值变化就重建一次，数字跟着滚轮走。
+        private static readonly Color ActiveAdjustGreen = new Color32(0x5B, 0xD9, 0x73, 0xFF);
+        private static readonly Color ActiveAdjustRowTint = new Color(0.36f, 0.85f, 0.45f, 0.10f);
+        /// <summary>当前标绿的行键。空 = 没有正在调的项。</summary>
+        private string highlightedKey;
+        /// <summary>建完行之后要滚到中间的那一行（布局算好才能滚，见 CenterPendingRow）。</summary>
+        private string pendingCenterKey;
+        /// <summary>上一次画进面板的调整次数。和它不相等就说明值变了。</summary>
+        private int shownAdjustRevision = -1;
+        /// <summary>面板此刻显示的是不是「正在拖的事件」，而不是时间轴选中。</summary>
+        private bool showingTransient;
+        /// <summary>实时刷新的时间下限（最多 20fps，拖动期间别整帧重建）。</summary>
+        private float nextTransientRefresh;
+        /// <summary>键 → 行根节点。滚到中间和标色都靠它。</summary>
+        private readonly Dictionary<string, VisualElement> rowVisuals =
+            new Dictionary<string, VisualElement>();
+
         private const float PollInterval = 0.12f;
 
         // 双输入框之间「Tab 复制」胶囊的配色。和标签胶囊同一个深灰（用户指定）。
@@ -352,6 +376,14 @@ namespace ADOFAIEditorStudio
             {
                 mainWheel();
             }
+            // **拖动装饰物期间参数栏归手势独占。**
+            //
+            // 放在 0.12 秒节流之前：这期间要跟着滚轮实时重画数字，
+            // 节流会把「实时」压成 8fps。设置页（钉死的那几份）不参与。
+            if (pinnedPage == LevelEventType.None && TickTransientAdjustment())
+            {
+                return;
+            }
             float now = Time.unscaledTime;
             if (now < nextPoll)
             {
@@ -414,6 +446,167 @@ namespace ADOFAIEditorStudio
             }
         }
 
+        /// <summary>
+        /// 拖动装饰物期间接管参数栏。返回 true = 这一帧别再走选中轮询。
+        ///
+        /// 三种变化各触发一次重建：
+        ///   · 拖的对象换了（新媒体落进画面 / 开始拖另一个装饰物）；
+        ///   · 修饰键换了（滚轮 → Alt+滚轮…），高亮行要跟着换；
+        ///   · 滚轮改过值（`AdjustRevision` 变了），数字要实时刷新。
+        /// 重建会把 text 元素都换新，所以颜色和居中在重建之后重新做。
+        /// </summary>
+        private bool TickTransientAdjustment()
+        {
+            LevelEvent transientEvent = EditorSceneInteraction.ActiveAdjustEvent;
+            if (transientEvent == null)
+            {
+                if (!showingTransient)
+                {
+                    return false;
+                }
+
+                // 手势结束（松手 / Esc 取消）：立刻回到正常选中。
+                // 不等到下一次 0.12 秒轮询，否则绿色那一行会多留一会儿、
+                // 显示的还是刚取消掉的那个事件。
+                showingTransient = false;
+                highlightedKey = null;
+                pendingCenterKey = null;
+                shownAdjustRevision = -1;
+                nextTransientRefresh = 0f;
+                nextPoll = 0f;
+                return false;
+            }
+
+            showingTransient = true;
+            // 上一轮因为「面板里有输入框在打字」被推迟的重建：焦点一旦离开，
+            // 这里要补上（拖动期间 TickPane 后面那段轮询分支不会跑到）。
+            if (rebuildPending && !IsFieldFocusedInside())
+            {
+                Rebuild();
+            }
+            string key = EditorSceneInteraction.ActiveAdjustKey;
+            int revision = EditorSceneInteraction.AdjustRevision;
+
+            bool targetChanged = !ReferenceEquals(transientEvent, target);
+            bool keyChanged = !string.Equals(key, highlightedKey, StringComparison.Ordinal);
+            bool valueChanged = revision != shownAdjustRevision;
+
+            if (targetChanged)
+            {
+                // **新拖进来的装饰物不会被原生选中**（`selectedDecorations`
+                // 还是上一个），所以不能等选中轮询 —— 面板要直接显示它，
+                // 否则滚轮调的是这张图，参数栏里却是上一个事件的数字。
+                target = transientEvent;
+                lastEditMode = overlay != null && overlay.IsEditMode;
+                // 批量模式会按「每个事件都有」的键集过滤行，拖进来的新装饰物
+                // 会被滤得只剩几项。临时显示它之前先退出批量。
+                panel.ExitBatch();
+                highlightedKey = key;
+                shownAdjustRevision = revision;
+                RebuildOrDefer();
+                MarkCenter(key);
+                return true;
+            }
+
+            if (keyChanged)
+            {
+                // 换了修饰键 = 换了一行：颜色和居中都要重新来。
+                highlightedKey = key;
+                shownAdjustRevision = revision;
+                RebuildOrDefer();
+                MarkCenter(key);
+                return true;
+            }
+
+            if (valueChanged && Time.unscaledTime >= nextTransientRefresh)
+            {
+                // 数字随滚轮在变。重建一次把新值画出来；最多 20fps ——
+                // 每格滚轮都整表重建会把拖动本身拖慢。
+                nextTransientRefresh = Time.unscaledTime + 0.05f;
+                shownAdjustRevision = revision;
+                RebuildOrDefer();
+                MarkCenter(key);
+            }
+
+            CenterPendingRow();
+            return true;
+        }
+
+        private void MarkCenter(string key)
+        {
+            if (!string.IsNullOrEmpty(key))
+            {
+                pendingCenterKey = key;
+            }
+        }
+
+        /// <summary>
+        /// 把待居中的那一行滚到视口正中（用户要求：正在改的参数显示在正中间）。
+        ///
+        /// 重建出来的新行，`layout` 要到下一次布局阶段才有值，所以不在这里硬算：
+        /// 每帧试一次，等高度量出来再滚。
+        /// </summary>
+        private void CenterPendingRow()
+        {
+            if (string.IsNullOrEmpty(pendingCenterKey) || rebuildPending
+                || scroll == null || scroll.contentViewport == null)
+            {
+                return;
+            }
+            VisualElement row;
+            if (!rowVisuals.TryGetValue(pendingCenterKey, out row) || row == null)
+            {
+                // 这个键在面板上没有对应的行（隐藏属性等）—— 没有可居中的目标。
+                pendingCenterKey = null;
+                return;
+            }
+            // **新建的行在布局算完之前是 NaN。**
+            //
+            // 实测（2026-12-09）：重建发生在同一帧时，`row.layout.height`
+            // 还是 NaN；而 `NaN < 1f` 是 false，旧判断放行，于是把 NaN
+            // 写进 `scrollOffset` —— 滚动条被夹回 0，表现就是「绿色闪一下
+            // 又弹回顶部」。这里必须显式挡 NaN/Infinity，并且**不清待办**：
+            // 等下一帧布局算好再居中。
+            float rowY = row.layout.y;
+            float rowHeight = row.layout.height;
+            float viewportHeight = scroll.contentViewport.layout.height;
+            if (float.IsNaN(rowY) || float.IsNaN(rowHeight) || float.IsNaN(viewportHeight)
+                || float.IsInfinity(rowY) || float.IsInfinity(rowHeight)
+                || float.IsInfinity(viewportHeight)
+                || rowHeight < 1f || viewportHeight < 1f)
+            {
+                return;
+            }
+            float wanted = rowY - (viewportHeight - rowHeight) * 0.5f;
+            scroll.scrollOffset = new Vector2(
+                scroll.scrollOffset.x, Mathf.Max(0f, wanted));
+            pendingCenterKey = null;
+        }
+
+        /// <summary>
+        /// 把正在调的那一行标绿。
+        ///
+        /// 只改颜色、不动布局；每次重建后都要重涂 —— 行是新建的，
+        /// 不重涂的话滚一格滚轮（值变 → 重建）绿色就消失了。
+        /// </summary>
+        private void ApplyAdjustHighlight()
+        {
+            if (string.IsNullOrEmpty(highlightedKey))
+            {
+                return;
+            }
+            VisualElement row;
+            if (!rowVisuals.TryGetValue(highlightedKey, out row) || row == null)
+            {
+                return;
+            }
+            row.style.backgroundColor = ActiveAdjustRowTint;
+            // 圆角：和参数栏里的小控件同一档（6），免得绿色底色是个生硬的直角块。
+            Round(row, UiRadius.Sm);
+            // 标签、输入框里的字、单位一起变 —— 用户说的是「控件文字等从白色改成绿色」。
+            row.Query<TextElement>().ForEach(element => element.style.color = ActiveAdjustGreen);
+        }
+
         /// <summary>强制重建（外部改了数据时用）。</summary>
         internal void RequestRebuildPane()
         {
@@ -441,6 +634,8 @@ namespace ADOFAIEditorStudio
                 colorPopup.Close();
             }
             rowHost.Clear();
+            // 行都销毁了，键→行的映射必须跟着清，否则定位/标色会摸到已销毁的元素。
+            rowVisuals.Clear();
             rowHost.Add(emptyLabel);
             header.Clear();
 
@@ -455,6 +650,8 @@ namespace ADOFAIEditorStudio
             BuildDecorationPreview();
             BuildHeaderContent();
             BuildRows();
+            // 拖动装饰物时，重建后要把「正在调的那一行」重新标绿。
+            ApplyAdjustHighlight();
         }
 
         /// <summary>
@@ -793,6 +990,12 @@ namespace ADOFAIEditorStudio
                 ? UiTheme.Current.TextMuted : UiTheme.Current.TextSecondary;
             label.pickingMode = PickingMode.Ignore;
             row.Add(label);
+
+            // 参数栏的实时联动要按属性键找到这一行（滚到中间 / 标绿）。
+            if (!string.IsNullOrEmpty(key))
+            {
+                rowVisuals[key] = row;
+            }
 
             // 值控件
             //

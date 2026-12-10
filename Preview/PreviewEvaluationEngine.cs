@@ -987,7 +987,19 @@ namespace ADOFAIEditorStudio.Preview
                 DomainEnabled[i] = false;
             }
 
-            EditorScaffolding.End();
+            // **重建时不要把编辑器辅助还原出来。**
+            //
+            // `End()` 是全量重建的第一步（下一帧 `TryBegin` 接管同一批对象），
+            // 而 `EditorScaffolding.End()` 会把格子连接线、粒子图标、
+            // 变换手柄全部 `SetActive(true)` —— 中间那一帧渲染出来就是
+            // 「画面上闪一下」。判据和 RecolorTrack / DecorationCore 同一套。
+            //
+            // 保持 `active = true` 让 `Tick` 在这段间隙继续压住它们；
+            // 真正关工作台时 `EndingForRebuild` 为假，照常还原。
+            if (!EndingForRebuild)
+            {
+                EditorScaffolding.End();
+            }
 
             active = false;
             context = null;

@@ -229,6 +229,22 @@ namespace ADOFAIEditorStudio.Preview.Domains
         /// </summary>
         private bool positionCacheStale = true;
 
+        /// <summary>
+        /// 下一帧 Evaluate **不许按视口裁剪**，每一格都要写一遍。
+        ///
+        /// **为什么必须有这一位：** 裁剪的正当性是「颜色是纯函数，屏幕外跳过
+        /// 不留状态，相机移过去那一帧会补上」。这个前提只在「格子上已经是
+        /// 我们写过的颜色」时成立。而重建会重新烘焙格（`ApplyEventsToFloors`
+        /// + `RemakePath`），把所有格的颜色打回原版默认值 —— 此时屏幕外那些
+        /// 格既没有我们的颜色、又被裁剪跳过，就会**一直停在默认色上**，
+        /// 直到镜头扫过去才补。用户报的「重建之后轨道丢色回到默认色」就是它。
+        ///
+        /// 全量写一帧的代价是 `floorsWithEvents` 那么多格（实测 ~1100），
+        /// 和 `viewCull == false` 时完全一样，一次性 ~1ms 量级。
+        /// 所以「新会话第一帧」和「播放头跳转后第一帧」都全写。
+        /// </summary>
+        private bool forceFullWrite = true;
+
         /// <summary>按格号缓存的格对象，给 EndSession 还原用（那边拿不到求值帧）。</summary>
         private scrFloor[] boundFloors = new scrFloor[0];
 
@@ -273,6 +289,10 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
 
             CaptureFloorBaselines(context);
+
+            // 新会话的第一帧必须全量写：上面那次烘焙可能已经把格子的颜色
+            // 打回默认值，而裁剪会把屏幕外的格跳过去（见 forceFullWrite）。
+            forceFullWrite = true;
 
             IList<PreviewEventSnapshot> source = context.GetEvents(LevelEventType.RecolorTrack);
             for (int i = 0; i < source.Count; i++)
@@ -590,6 +610,12 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 RefreshPositionSlice(frame);
             }
 
+            // **重建 / 跳转后的第一帧不裁剪**（见 forceFullWrite）：
+            // 那时格子已经被外部重置过，屏幕外的格也欠一次写入。
+            bool fullWriteThisFrame = forceFullWrite;
+            bool cullThisFrame = viewCull && !fullWriteThisFrame;
+            forceFullWrite = false;
+
             // 只管真正被某个事件覆盖的格。走遍全部 1133 个格，会让
             // 这一帧对绝大多数根本没有 recolor 事件的格调用 FindLastAffectingEvent，
             // 而每次调用都只是返回 null。
@@ -613,7 +639,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 // 缓存长度和格数对不上（理论上只会在换谱面那一瞬间发生）
                 // 就**不裁**：宁可多写几帧，也不能拿一个不存在的坐标把格
                 // 判到屏幕外，让它永远停在旧颜色上。
-                if (viewCull && floorIndex < cachedFloorPosition.Length)
+                if (cullThisFrame && floorIndex < cachedFloorPosition.Length)
                 {
                     Vector2 position = cachedFloorPosition[floorIndex];
                     float dx = position.x - viewCenter.x;
@@ -750,11 +776,32 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 // 加上交给游戏驱动、每帧都在变的 Volume，其余（Single、Stripes）
                 // 都只是返回事件里的常量色，时间一动值也不动，缓存是精确的。
                 bool cacheSafe = !styleChanged && !IsAnimatedColor(current.ColorType);
-                if (cacheSafe
+                // **缓存命中还必须确认格子上现在真的是我们写的颜色。**
+                //
+                // 只比自己的缓存是不够的：缓存只记「上次写下去的值」，
+                // 而格子上的颜色可能已经被别人改回去（烘焙 `ApplyEventsToFloors`
+                // / `RemakePath`、编辑器自己的选中/取消选中、`SetObject` 域……）。
+                // 一旦被改，缓存仍然命中，我们就每帧跳过重写 —— 于是那一格
+                // **永久停在别人的颜色上**，直到播放头跨过事件边界让缓存失效。
+                // 用户报的「重建后轨道掉色、有时掉有时不掉」就是这个：
+                // 实测 622 格里 135 格和缓存对不上，而且每 30 帧复检都一样。
+                //
+                // 多读一次 `floorRenderer.color` 很便宜（一个结构体取值），
+                // 换掉的是「永久错色」。这才是单一写入者该有的自愈方式。
+                bool cacheHit = cacheSafe
                     && floorIndex < appliedValid.Length
                     && appliedValid[floorIndex]
                     && appliedColor[floorIndex] == color
-                    && appliedGlow[floorIndex] == glow)
+                    && appliedGlow[floorIndex] == glow;
+
+                // 命中的前提是「格子上现在真的是我们写的那一色」。
+                if (cacheHit && floor.floorRenderer != null
+                    && !ApproximatelyColor(floor.floorRenderer.color, appliedColor[floorIndex]))
+                {
+                    cacheHit = false;
+                }
+
+                if (cacheHit)
                 {
                     probeHits++;
                     if (probe)
@@ -867,6 +914,19 @@ namespace ADOFAIEditorStudio.Preview.Domains
             PreviewDiagnostics.RecordFlag("Recolor.Rs", probeRestores);
             PreviewDiagnostics.RecordFlag("Recolor.Sk", probeStyles);
             PreviewDiagnostics.RecordFlag("Recolor.Cull", probeCulled);
+        }
+
+        /// <summary>
+        /// 两个颜色在**可见色相上**是否几乎相同（逐通道 0.002）。
+        ///
+        /// 只比 RGB、不比 alpha：`AnimateTrack` 那种淡入淡出会合法地改 alpha，
+        /// 拿 alpha 参与判等会让我们每帧重写、和它互相打架。
+        /// </summary>
+        private static bool ApproximatelyColor(Color left, Color right)
+        {
+            return Mathf.Abs(left.r - right.r) <= 0.002f
+                && Mathf.Abs(left.g - right.g) <= 0.002f
+                && Mathf.Abs(left.b - right.b) <= 0.002f;
         }
 
         /// <summary>
@@ -1091,6 +1151,9 @@ namespace ADOFAIEditorStudio.Preview.Domains
             }
             // 位置缓存也跟着作废（见 positionCacheStale）。
             positionCacheStale = true;
+            // **跳转后第一帧也不裁剪**：跳转可能伴随一次烘焙，屏幕外的格
+            // 同样需要重写一遍（理由见 forceFullWrite）。
+            forceFullWrite = true;
         }
 
         private void BuildFloorBuckets(int floorCount)

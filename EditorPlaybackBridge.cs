@@ -5947,7 +5947,7 @@ namespace ADOFAIEditorStudio
         /// 的反操作。游戏运行时不启动，所以没有倒计时，
         /// 也没有要藏的游戏 UI。
         /// </summary>
-        private static void BeginEvaluatorOwnedPreview(scnEditor editor)
+        private static void BeginEvaluatorOwnedPreview(scnEditor editor, bool prepareTrackColours)
         {
             if (editor != null)
             {
@@ -5979,7 +5979,19 @@ namespace ADOFAIEditorStudio
             Time.timeScale = 1f;
             AudioListener.pause = true;
 
-            PrepareFloorTrackColours();
+            // 只有「格上的颜色可能被谱面烘焙值覆盖」时才重放 PrepFloor。
+            // 重建时若签名闸判了「按签名跳过」，说明这一帧没有重新烘焙，
+            // ffxChangeTrack 上的配置和格上的颜色都还是上一步
+            // 颜色域写好的样子；这时再全量 PrepFloor 就是往回倒车：
+            // ColorFloor 对 Glow/Blink/Switch/Volume 会先
+            // SetColor(Color.white) 再写 color1，对带 colorAnimDuration
+            // 的类型还会造一条按动画时长走的 DOTween，于是整条轨道
+            // 在颜色域下一次写入之前露出烘焙底色——表现为
+            // 「松手后场景重载了一下」。
+            if (prepareTrackColours)
+            {
+                PrepareFloorTrackColours();
+            }
         }
 
         /// <summary>
@@ -6195,7 +6207,12 @@ namespace ADOFAIEditorStudio
             bool resumeRunning = previewClockRunning;
 
             long beginStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            BeginEvaluatorOwnedPreview(editor);
+            // 只有真的重新烘焙过（或首次建立）才需要把 ffxChangeTrack 的
+            // 配置重放回格上。签名闸判「按签名跳过」时这一帧没有烘焙，
+            // 格上留着的是颜色域上一次写的值，重放 PrepFloor 反而是
+            // 把它推回烘焙底色再等下一帧写回来（见 BeginEvaluatorOwnedPreview
+            // 里的说明）。
+            BeginEvaluatorOwnedPreview(editor, !skipBake);
             double beginMs = MsSince(beginStart);
             if (preserveTransport)
             {
@@ -6223,12 +6240,34 @@ namespace ADOFAIEditorStudio
 
             previewClockLastUnscaledTime = Time.unscaledTime;
             evaluatorOwnedActive = true;
+
+            // 会话一成立就在这一帧把画面写正。
+            //
+            // 慢通道重建（RequestEvaluatorRebuild 里需要烘焙那一条）会先
+            // evaluatorBackend.End()，把整帧交给一个没有写入者的空窗，
+            // 然后才在这里把会话拉起来；而重建帧的求值原本要等到
+            // TickEvaluatorOwnedPreview 走到末尾，那已经是同一个
+            // 帧里稍后的事，并且是在时钟推进之后。快通道
+            // （:6631 那一条）补过一次立即求值，慢通道没有，
+            // 于是重建对画面是可见的：一帧烘焙态。
+            //
+            // 重复求值无害：求值是 (谱面, t) 的纯函数，同一帧写两次
+            // 得到同一份结果。
+            long primeStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            string primeError;
+            if (!evaluatorBackend.TryEvaluate(previewClockTime, out primeError))
+            {
+                Main.Logger.Log("[EvaluatorOwned] prime evaluate failed: " + primeError);
+            }
+            double primeMs = MsSince(primeStart);
+
             Main.Logger.Log("[EvaluatorOwned] session started; domains="
                 + evaluatorBackend.ActiveDomainCount + "/" + evaluatorBackend.DomainCount + ".");
             Main.Logger.Log("[RebuildCost] 烘焙=" + rebakeMs.ToString("0.0")
                 + "ms(" + bakeDecision + ")"
                 + " 试开始=" + tryBeginMs.ToString("0.0")
                 + "ms 接管=" + beginMs.ToString("0.0")
+                + "ms 补帧=" + primeMs.ToString("0.0")
                 + "ms 音频=" + audioMs.ToString("0.0")
                 + "ms 合计=" + MsSince(rebuildStart).ToString("0.0") + "ms"
                 + (preserveTransport ? "（重建）" : "（首建）"));
@@ -6633,6 +6672,19 @@ namespace ADOFAIEditorStudio
             {
                 evaluatorRebuildPending = false;
                 floorBakeRequired = false;
+
+                // **重分析之后立刻按当前播放头求一次值。**
+                //
+                // `Analyze` 只重建各域的时间表，**不写画面**；真正把值推下去的是
+                // `Evaluate`。而这次编辑可能发生在当帧求值**之后**（拖动松手、
+                // 撤销这类由 uGUI 事件或 Tick 后半段触发的动作），于是本帧剩下的
+                // 时间没人写 —— 渲染出来就是「滤镜掉一帧 / 装饰物闪一下再回来」。
+                //
+                // 实测（China-混 101 格拖媒体图松手）：松手帧 `滤镜启用=0`，
+                // 第三帧才回到 2；屏幕上是宽屏/模糊滤镜消失一帧的整屏跳变。
+                // 补这一次求值就把那一帧填上了。
+                string immediateError;
+                Preview.PreviewEvaluationEngine.TryEvaluate(previewClockTime, out immediateError);
                 if (Main.Settings != null && Main.Settings.VerboseDiagnostics)
                 {
                     Main.Logger.Log("[EvaluatorOwned] reanalyzed in place by " + reason + ".");
@@ -6663,6 +6715,7 @@ namespace ADOFAIEditorStudio
             {
                 Preview.PreviewEvaluationEngine.EndingForRebuild = false;
             }
+
             Main.Logger.Log("[RebuildCost] 松手销毁域=" + MsSince(endStart).ToString("0.0") + "ms");
             evaluatorOwnedActive = false;
             evaluatorRebuildPending = true;

@@ -195,6 +195,19 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
         public void EndSession()
         {
+            // **重建不是收工。**
+            //
+            // 全量重建是「先 End()、下一帧再 TryBegin()」，中间那一帧会渲染。
+            // 而下面这段会把滤镜的字段值写回原值、把临时加上的组件删掉 ——
+            // 也就是**整屏滤镜效果消失一帧再回来**，对光敏用户就是一次闪烁。
+            // 重建时保持现状，下一帧 `Analyze` 自己会先调 `EndSession()`
+            // （那时 `EndingForRebuild` 已复位）再重建，还原和重建在同一帧里完成，
+            // 中间没有渲染帧。
+            if (PreviewEvaluationEngine.EndingForRebuild)
+            {
+                return;
+            }
+
             foreach (FilterTrack track in tracks.Values)
             {
                 for (int c = 0; c < track.Components.Count; c++)

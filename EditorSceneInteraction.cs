@@ -121,6 +121,62 @@ namespace ADOFAIEditorStudio
         // 「把它拖到我指着的地方」的含义。
         private static float mediaDropParallax;
 
+        // ---- 参数栏联动（拖动预览时） ----------------------------------
+        //
+        // 拖动装饰物（媒体拖放 / 拖动已有装饰物）期间，滚轮 + 修饰键会实时改
+        // 一个属性。参数栏要跟着：
+        //   · 显示**正在拖的这个事件**（不切走时间轴的选中）；
+        //   · 滚到被改的那一行并居中；
+        //   · 那一行文字变绿；
+        //   · 数字实时刷新。
+        //
+        // 这两项就是给它读的状态：正在改哪个键、值改过几次。
+        // `adjustRevision` 每改一次 +1 —— 参数栏靠它判断「值变了要重画」，
+        // 不能只靠 0.12 秒一次的选中轮询（那期间数字是旧的）。
+        private static string activeAdjustKey;
+        private static int adjustRevision;
+
+        /// <summary>
+        /// 这一帧的 Esc 是不是已经被「取消拖放」用掉了。
+        ///
+        /// **场景 Tick 和工作台 overlay 是两个 MonoBehaviour，执行顺序不保证。**
+        /// 两边各自看 `Input.GetKeyDown(Escape)`：谁先取消掉拖放，后一个就看到
+        /// 「没在拖」，于是把同一个 Esc 当成「退出工作台」—— 用户实测
+        /// 「拖动媒体过程中 Esc 是退出 AES」。所以取消时把帧号记下来，
+        /// 两边共用 `TryCancelDragWithEscape`，同一帧只消费一次。
+        /// </summary>
+        private static int dragEscapeConsumedFrame = -1;
+
+        /// <summary>
+        /// 此刻正在被拖动调整的事件；没在拖就返回 null。
+        ///
+        /// 媒体拖放读的是刚要落下的那个新装饰物，静态拖动读的是已有装饰物。
+        /// 参数栏的临时显示以它为准。
+        /// </summary>
+        internal static LevelEvent ActiveAdjustEvent
+        {
+            get
+            {
+                if (mediaDropActive)
+                {
+                    return mediaDropEvent;
+                }
+                return decorationMoveActive ? decorationMoveSource : null;
+            }
+        }
+
+        /// <summary>正在用滚轮调的那个属性键（`scale` / `rotation` / …）。</summary>
+        internal static string ActiveAdjustKey
+        {
+            get { return activeAdjustKey; }
+        }
+
+        /// <summary>滚轮调整次数。参数栏每次看到它变化就重画一次数字。</summary>
+        internal static int AdjustRevision
+        {
+            get { return adjustRevision; }
+        }
+
         // 每格用固定倍数，而不是速度斜坡：这样快拨和慢拨
         // 落在同一个值上，滚轮才适合精调。
         // Input.GetAxis("Mouse ScrollWheel") 每格大约报 0.1，所以下面的格数
@@ -370,6 +426,9 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
+            // Esc 取消这次拖放：在 `Tick` 里统一先判（见 `TryCancelDragWithEscape`），
+            // 这里不再重复处理。
+
             // 松开按键即提交或丢弃（判据见下面那段说明）。
             if (Input.GetMouseButtonUp(0))
             {
@@ -415,12 +474,17 @@ namespace ADOFAIEditorStudio
                 }
 
                 bool wasDropping = mediaDropActive;
+                // **重建要带上刚建的那个事件**（下面清引用之前先留一份）。
+                // 它决定这次重建走快通道还是全量重建，见下面那段说明。
+                LevelEvent droppedEvent = mediaDropEvent;
                 mediaDropArmed = false;
                 mediaDropActive = false;
                 mediaDropDecoration = null;
                 mediaDropEvent = null;
                 mediaDropFloor = -1;
                 mediaDropLockedFloor = null;
+                // 手势结束：参数栏回到正常选中，绿色高亮撤掉。
+                ClearAdjustTracking();
 
                 // 关卡的装饰物数量变了，求值器缓存的快照随之
                 // 失效。现在才重建 —— 而不是在装饰物
@@ -429,9 +493,17 @@ namespace ADOFAIEditorStudio
                 // 基线，于是拖动时用滚轮做的微调就成了
                 // 求值器驱动所用的值。在拖动中途做还会把播放头
                 // 弹回去，因为新会话会重置时钟。
+                //
+                // **必须把事件传进去（不能像以前那样传 null）。**
+                // `AddDecoration` 被 `IsFloorStateNeutral` 判为「不动格状态」，
+                // 于是 `RequestEvaluatorRebuild` 走「只重新分析、不销毁会话」的
+                // 快通道。传 null 会强制全量重建 —— 那要 `End()` 每个域：
+                // `DecorationCore.EndSession` 会把老遮罩管线还原，画面在那一帧
+                // 退回编辑器态（用户看到的就是「松手后一瞬遮罩没裁剪 /
+                // 大图闪一下」），播放头也会跳一下。
                 if (wasDropping || kept)
                 {
-                    EditorPlaybackBridge.RequestEvaluatorRebuild("media-drop");
+                    EditorPlaybackBridge.RequestEvaluatorRebuild("media-drop", droppedEvent);
                 }
                 return;
             }
@@ -520,12 +592,7 @@ namespace ADOFAIEditorStudio
             // 媒体拖放时用户正看着预览画面，而时间轴的刷新是 0.5 秒一轮的轮询，
             // 不催一下会以为"拖进来了但时间轴上没有"。
             // 只重读数据，**不滚动** —— 新块就近填空落下，抢视口反而添乱。
-            EditorStudioOverlay dropOverlay = Main.Overlay;
-            EditorTimelineView dropTimeline = dropOverlay == null ? null : dropOverlay.Timeline;
-            if (dropTimeline != null)
-            {
-                dropTimeline.RefreshDataNow();
-            }
+            RefreshTimelineAfterDrop();
 
             mediaDropEvent = decoration;
             mediaDropActive = true;
@@ -598,7 +665,7 @@ namespace ADOFAIEditorStudio
                 if (Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt))
                 {
                     mediaDropRotation += notches * DropRotatePerNotch;
-                    ReportAdjustment("旋转  " + mediaDropRotation.ToString("0.#") + "°");
+                    ReportAdjustment("rotation", "旋转  " + mediaDropRotation.ToString("0.#") + "°");
                 }
                 else if (shift && control)
                 {
@@ -606,24 +673,24 @@ namespace ADOFAIEditorStudio
                     // 否则下面那两个单修饰键分支会把它吞掉。
                     mediaDropParallax = Mathf.Clamp(
                         mediaDropParallax + notches * DropParallaxPerNotch, -200f, 200f);
-                    ReportAdjustment("平行  X/Y  " + mediaDropParallax.ToString("0"));
+                    ReportAdjustment("parallax", "平行  X/Y  " + mediaDropParallax.ToString("0"));
                 }
                 else if (control)
                 {
                     mediaDropOpacity = Mathf.Clamp(
                         mediaDropOpacity + notches * DropOpacityPerNotch, 0f, 100f);
-                    ReportAdjustment("透明度  " + mediaDropOpacity.ToString("0") + "%");
+                    ReportAdjustment("opacity", "透明度  " + mediaDropOpacity.ToString("0") + "%");
                 }
                 else if (shift)
                 {
                     mediaDropDepth += DepthSteps(notches) * DropDepthPerNotch;
-                    ReportAdjustment("深度  " + mediaDropDepth);
+                    ReportAdjustment("depth", "深度  " + mediaDropDepth);
                 }
                 else
                 {
                     mediaDropScale = Mathf.Clamp(
                         mediaDropScale * Mathf.Pow(DropScalePerNotch, notches), 1f, 20000f);
-                    ReportAdjustment("缩放  " + mediaDropScale.ToString("0") + "%");
+                    ReportAdjustment("scale", "缩放  " + mediaDropScale.ToString("0") + "%");
                 }
             }
 
@@ -635,15 +702,66 @@ namespace ADOFAIEditorStudio
         }
 
         /// <summary>
+        /// 把装饰物的旋转设成**作者写的那个绝对值**。
+        ///
+        /// **不能直接 `SetRotation(value)`。** 原生 `scrDecoration.Setup` 的语义是
+        ///
+        ///     startRot = 作者写的 rotation;   // 绝对基准
+        ///     SetRotation(0f);               // rotAngle 从 0 起步
+        ///
+        /// 而 `SetRotation(a)` 算的是 `startRot + a`（反编译 `scrDecoration.cs:283-286`）。
+        /// 于是 `SetRotation(75)` 得到的是「`startRot` + 75」：拖动时看着对，
+        /// 只是因为 `startRot` 还停在创建时的 0；一旦求值器重建（它按原生语义
+        /// 以 `Rotation = 0` 播种、再 `SetRotation(0)`），画面就回到 `startRot` ——
+        /// 用户看到的就是「松手后旋转被重置」。
+        ///
+        /// 2026-12-07 的探针日志证实了这一点：松手时事件 `rotation=75`、
+        /// 组件 `rot=75`；重建后事件仍是 75，组件 `rot=0`。
+        ///
+        /// 正确写法是把绝对值写进 `startRot`，再 `SetRotation(0f)` ——
+        /// 和原生 `Setup` 逐字一致，之后求值器叠上来的相对旋转也在同一基准上。
+        /// </summary>
+        private static void ApplyAuthorRotation(scrDecoration decoration, float authorRotation)
+        {
+            if (decoration == null)
+            {
+                return;
+            }
+            decoration.startRot = authorRotation;
+            decoration.SetRotation(0f);
+        }
+
+        /// <summary>
         /// 滚轮调整的实时读数。读的就是事件写入所用的那些值，
         /// 所以屏幕上的数字就是会被保存的数字。
+        ///
+        /// `key` 是参数栏里对应的属性键：参数栏要靠它滚到那一行、把那一行标绿。
+        /// `adjustRevision` 每次 +1，参数栏据此知道「值变了，该重画了」。
         /// </summary>
-        private static void ReportAdjustment(string value)
+        private static void ReportAdjustment(string key, string value)
         {
+            activeAdjustKey = key;
+            adjustRevision++;
             if (Main.Overlay != null)
             {
                 Main.Overlay.SetAdjustmentStatus(value);
             }
+        }
+
+        /// <summary>
+        /// 手势结束（松手 / Esc 取消）时清掉「正在调哪一项」。
+        ///
+        /// **也要让 revision 变一次**：参数栏读到变化才会重画，
+        /// 把绿色的那一行恢复成正常颜色。
+        /// </summary>
+        private static void ClearAdjustTracking()
+        {
+            if (activeAdjustKey == null)
+            {
+                return;
+            }
+            activeAdjustKey = null;
+            adjustRevision++;
         }
 
         private static void MoveMediaDropToPointer(RectTransform viewport)
@@ -750,7 +868,8 @@ namespace ADOFAIEditorStudio
             // 原样透传会把图片画成 100 倍，刚拖下来的装饰物
             // 填满整个屏幕就是这个原因。
             decoration.SetPosition(worldPosition, decoration.pivotOffsetVec);
-            decoration.SetRotation(mediaDropRotation);
+            // **旋转走 `startRot`，不能直接交给 SetRotation**（见 ApplyAuthorRotation）。
+            ApplyAuthorRotation(decoration, mediaDropRotation);
             decoration.SetScale(new Vector2(mediaDropScale / 100f, mediaDropScale / 100f));
             decoration.SetOpacity(Mathf.Clamp01(mediaDropOpacity / 100f));
 
@@ -818,6 +937,8 @@ namespace ADOFAIEditorStudio
             mediaDropDecoration = null;
             mediaDropFloor = -1;
             mediaDropLockedFloor = null;
+            // 手势没了，「正在调哪一项」也要清，否则参数栏会一直保持绿色的那一行。
+            ClearAdjustTracking();
 
             if (decoration == null)
             {
@@ -877,6 +998,66 @@ namespace ADOFAIEditorStudio
             RemoveMediaDrop();
         }
 
+        /// <summary>
+        /// 让时间轴立刻重读一遍谱面。
+        ///
+        /// 拖放会增删装饰物，而时间轴自己只是 0.5 秒轮询一次；不催的话
+        /// 用户会看到「图已经放下/取消了，时间轴上还挂着/还空着」。
+        /// 只重读数据，**不滚动** —— 抢视口反而添乱。
+        /// </summary>
+        private static void RefreshTimelineAfterDrop()
+        {
+            EditorStudioOverlay dropOverlay = Main.Overlay;
+            EditorTimelineView dropTimeline = dropOverlay == null ? null : dropOverlay.Timeline;
+            if (dropTimeline != null)
+            {
+                dropTimeline.RefreshDataNow();
+            }
+        }
+
+        /// <summary>
+        /// 这一帧的 Esc 如果是在拖放/拖动途中按的，就用来取消它，并返回 true。
+        ///
+        /// **调用方有两个**（场景 Tick、工作台 overlay 的逐层退出），顺序不定，
+        /// 所以这里用帧号记账：同一帧只消费一次，第二个调用方直接拿到 true，
+        /// 不会再把这次 Esc 当成「退出工作台」。
+        ///
+        /// - 媒体拖放：删掉新建的装饰物，**不留撤销记录**（记录只在松手时写）；
+        /// - 拖动已有装饰物：位置和滚轮微调五项全部还原，同样不写撤销记录。
+        /// </summary>
+        internal static bool TryCancelDragWithEscape()
+        {
+            if (dragEscapeConsumedFrame == Time.frameCount)
+            {
+                return true;
+            }
+            if (!Input.GetKeyDown(KeyCode.Escape))
+            {
+                return false;
+            }
+
+            if (mediaDropArmed || mediaDropActive)
+            {
+                bool hadDecoration = mediaDropActive;
+                CancelMediaDrop();
+                RefreshTimelineAfterDrop();
+                ReportSelection(hadDecoration
+                    ? "已取消拖放，装饰物已移除"
+                    : "已取消拖放");
+                dragEscapeConsumedFrame = Time.frameCount;
+                return true;
+            }
+
+            if (decorationMoveActive)
+            {
+                CancelDecorationMove();
+                dragEscapeConsumedFrame = Time.frameCount;
+                return true;
+            }
+
+            return false;
+        }
+
         internal static void ReportMediaRefresh()
         {
             ReportSelection("媒体列表已刷新");
@@ -899,6 +1080,8 @@ namespace ADOFAIEditorStudio
             decorationMoveSource = null;
             decorationMoveOriginalPosition = Vector2.zero;
             decorationMoveActive = false;
+            // 静态拖动结束也走这里：参数栏要撤掉绿色高亮并从临时事件上退回。
+            ClearAdjustTracking();
             CleanupTemporaryFloorColliders();
         }
 
@@ -947,6 +1130,16 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
+            // **拖放/拖动途中的 Esc 先用来取消它。**
+            //
+            // 放在模态弹窗判断之后、`TickMediaDrop` 之前：媒体拖放可能是
+            // 「已武装未建图」，也可能已经建了；两种都要在这里掐断。
+            // 这一帧的 Esc 记账后，工作台 overlay 那一层就不会再当成退出。
+            if (TryCancelDragWithEscape())
+            {
+                return;
+            }
+
             TickMediaDrop(viewport);
 
             // 媒体拖放活着时独占指针；否则下面那段场景拖动
@@ -955,6 +1148,9 @@ namespace ADOFAIEditorStudio
             {
                 return;
             }
+
+            // `TryCancelDragWithEscape`（本函数开头）已经处理了拖动已有装饰物的 Esc：
+            // 位置和滚轮微调五项全部还原，且不写撤销记录。
 
             bool pointerInside = RectTransformUtility.RectangleContainsScreenPoint(viewport, Input.mousePosition, null);
             if (Input.GetMouseButtonDown(0) && pointerInside)
@@ -1175,7 +1371,13 @@ namespace ADOFAIEditorStudio
 
             // 拖动一开始就在状态栏说明这一套修饰键 —— 不然用户根本不知道
             // 滚轮能改尺寸、Alt 能转。滚轮一动它就会被具体读数顶掉。
-            ReportAdjustment("拖动装饰物 · 滚轮缩放 / Alt 旋转 / Ctrl 透明度 / Shift 深度 / Shift+Ctrl 视差");
+            // 这只是一句提示，不是一次调整 —— 不能走 `ReportAdjustment`
+            // （那会把「正在调哪一项」写成 null，参数栏会误以为手势在切换）。
+            if (Main.Overlay != null)
+            {
+                Main.Overlay.SetAdjustmentStatus(
+                    "拖动装饰物 · 滚轮缩放 / Alt 旋转 / Ctrl 透明度 / Shift 深度 / Shift+Ctrl 视差");
+            }
             return true;
         }
 
@@ -1242,30 +1444,30 @@ namespace ADOFAIEditorStudio
                 if (Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt))
                 {
                     decorationMoveRotation += notches * DropRotatePerNotch;
-                    ReportAdjustment("旋转  " + decorationMoveRotation.ToString("0.#") + "°");
+                    ReportAdjustment("rotation", "旋转  " + decorationMoveRotation.ToString("0.#") + "°");
                 }
                 else if (shift && control)
                 {
                     decorationMoveParallax = Mathf.Clamp(
                         decorationMoveParallax + notches * DropParallaxPerNotch, -200f, 200f);
-                    ReportAdjustment("平行  X/Y  " + decorationMoveParallax.ToString("0"));
+                    ReportAdjustment("parallax", "平行  X/Y  " + decorationMoveParallax.ToString("0"));
                 }
                 else if (control)
                 {
                     decorationMoveOpacity = Mathf.Clamp(
                         decorationMoveOpacity + notches * DropOpacityPerNotch, 0f, 100f);
-                    ReportAdjustment("透明度  " + decorationMoveOpacity.ToString("0") + "%");
+                    ReportAdjustment("opacity", "透明度  " + decorationMoveOpacity.ToString("0") + "%");
                 }
                 else if (shift)
                 {
                     decorationMoveDepth += DepthSteps(notches) * DropDepthPerNotch;
-                    ReportAdjustment("深度  " + decorationMoveDepth);
+                    ReportAdjustment("depth", "深度  " + decorationMoveDepth);
                 }
                 else
                 {
                     decorationMoveScale = Mathf.Clamp(
                         decorationMoveScale * Mathf.Pow(DropScalePerNotch, notches), 1f, 20000f);
-                    ReportAdjustment("缩放  " + decorationMoveScale.ToString("0") + "%");
+                    ReportAdjustment("scale", "缩放  " + decorationMoveScale.ToString("0") + "%");
                 }
             }
 
@@ -1293,7 +1495,8 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
-            decoration.SetRotation(decorationMoveRotation);
+            // 同媒体拖放：绝对值写 `startRot`，否则 Alt+滚轮的旋转在重建后会弹回。
+            ApplyAuthorRotation(decoration, decorationMoveRotation);
             decoration.SetScale(new Vector2(decorationMoveScale / 100f, decorationMoveScale / 100f));
             decoration.SetOpacity(Mathf.Clamp01(decorationMoveOpacity / 100f));
             decoration.SetDepth(decorationMoveDepth);
@@ -1444,6 +1647,48 @@ namespace ADOFAIEditorStudio
 
             pendingDecoration.SetPosition(
                 decorationPositionAtDragStart + adjusted, decorationPivotOffsetAtDragStart);
+        }
+
+        /// <summary>
+        /// Esc 取消「拖动已有的装饰物」：位置和滚轮微调的五项全还原。
+        ///
+        /// **不走 `EndPointer`。** 那条路会把拖动期间的改动收成一条撤销记录，
+        /// 而取消的语义是「什么都没发生」—— 数据、画面都要回到按下之前，
+        /// 历史里也不能多一步。
+        /// </summary>
+        private static void CancelDecorationMove()
+        {
+            bool shouldResume = dragging && resumeAfterDrag;
+            LevelEvent source = decorationMoveSource;
+            if (source != null)
+            {
+                source["position"] = decorationMoveOriginalPosition;
+                source["scale"] = new Vector2(decorationMoveOriginalScale, decorationMoveOriginalScale);
+                source["rotation"] = decorationMoveOriginalRotation;
+                source["opacity"] = decorationMoveOriginalOpacity;
+                source["depth"] = decorationMoveOriginalDepth;
+                source["parallax"] = new Vector2(
+                    decorationMoveOriginalParallax, decorationMoveOriginalParallax);
+            }
+
+            scrDecoration decoration = pendingDecoration;
+            if (decoration != null)
+            {
+                decoration.SetPosition(decorationPositionAtDragStart, decorationPivotOffsetAtDragStart);
+                decorationMoveScale = decorationMoveOriginalScale;
+                decorationMoveRotation = decorationMoveOriginalRotation;
+                decorationMoveOpacity = decorationMoveOriginalOpacity;
+                decorationMoveDepth = decorationMoveOriginalDepth;
+                decorationMoveParallax = decorationMoveOriginalParallax;
+                ApplyDecorationMoveValues();
+            }
+
+            Reset();
+            if (shouldResume)
+            {
+                EditorPlaybackBridge.TrySetPaused(false, out _);
+            }
+            ReportSelection("已取消拖动，已还原到拖动前");
         }
 
         private static void EndPointer()

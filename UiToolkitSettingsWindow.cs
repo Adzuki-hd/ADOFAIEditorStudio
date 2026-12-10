@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using ADOFAIEditorStudio.Ai;
 using ADOFAIEditorStudio.Ui;
 using UnityEngine;
@@ -20,6 +21,14 @@ namespace ADOFAIEditorStudio
         private static VisualElement layer;
         private static VisualElement card;
         private static bool open;
+        /// <summary>
+        /// 打开这个窗口的工作台。
+        ///
+        /// **只为一件事存在：改完时间轴配色要立刻重算块颜色。**
+        /// 颜色是 `TimelineItem` 上的快照（不是每帧现算），设置改完必须
+        /// 让时间轴重建一遍 item 表，否则用户改完得等下一次数据变化才看见效果。
+        /// </summary>
+        private static EditorStudioOverlay hostOverlay;
 
         /// <summary>
         /// 页签标题。**AI 模块关掉时这一页整个不列出来**，页签也就没有入口。
@@ -30,9 +39,10 @@ namespace ADOFAIEditorStudio
         {
             get
             {
+                // 「事件配色」紧跟常规设置：一个是天天改的手感，一个是天天看的颜色。
                 return Main.AiModuleEnabled
-                    ? new[] { "常规设置", "偏好", "AI" }
-                    : new[] { "常规设置", "偏好" };
+                    ? new[] { "常规设置", "事件配色", "偏好", "AI" }
+                    : new[] { "常规设置", "事件配色", "偏好" };
             }
         }
         private static ScrollView scroll;
@@ -40,6 +50,7 @@ namespace ADOFAIEditorStudio
         private static Action scrollWheel;
         private static VisualElement page;
         private static VisualElement pageGeneral;
+        private static VisualElement pagePalette;
         private static VisualElement pagePrefs;
         private static VisualElement pageAi;
         private static Label pageTitle;
@@ -67,6 +78,7 @@ namespace ADOFAIEditorStudio
             {
                 return false;
             }
+            hostOverlay = overlay;
 
             try
             {
@@ -112,6 +124,14 @@ namespace ADOFAIEditorStudio
 
         internal static void Close()
         {
+            // 调色盘是挂在**共用的窗口层**上的独立浮层，不随设置窗口一起隐藏。
+            // 不先收掉它，用户关掉设置窗口后盘面还飘在那儿，而且它占着自己的
+            // 输入屏蔽 owner（"settings-palette"），会一直挡着 uGUI 射线。
+            if (palettePopup != null)
+            {
+                palettePopup.Close();
+            }
+
             if (layer != null)
             {
                 layer.style.display = DisplayStyle.None;
@@ -132,12 +152,23 @@ namespace ADOFAIEditorStudio
             card = null;
             page = null;
             pageGeneral = null;
+            pagePalette = null;
             pagePrefs = null;
             pageAi = null;
             pageTitle = null;
+            paletteRows = null;
+            paletteList = null;
+            paletteTypes = null;
+            // 盘面是独立浮层，宿主要拆了必须一起收（它还占着输入屏蔽）。
+            if (palettePopup != null)
+            {
+                palettePopup.Close();
+                palettePopup = null;
+            }
             scroll = null;
             scrollWheel = null;
             open = false;
+            hostOverlay = null;
         }
 
         private static void Build(VisualElement host)
@@ -295,12 +326,15 @@ namespace ADOFAIEditorStudio
             // 这样来回点不会丢焦点、不会重新拉数据。
             // **顺序必须和 PageTitles 一致**，见 Pages()。
             pageGeneral = new VisualElement();
+            pagePalette = new VisualElement();
             pagePrefs = new VisualElement();
             // 开发者页已关闭（2026-12-03）：内容不再建，页签也不列。
             page.Add(pageGeneral);
+            page.Add(pagePalette);
             page.Add(pagePrefs);
 
             BuildGeneralPage(pageGeneral);
+            BuildPalettePage(pagePalette);
             BuildPrefsPage(pagePrefs);
             if (Main.AiModuleEnabled)
             {
@@ -319,7 +353,11 @@ namespace ADOFAIEditorStudio
         /// <summary>「常规设置」页：三行会天天改的。</summary>
         private static void BuildGeneralPage(VisualElement page)
         {
-            // ── 三个设置项 ────────────────────────────────────────
+            // ── 常规设置 ──────────────────────────────────────────
+            // 时间轴配色的三项（类型上色 / 块透明度 / 覆盖颜色）2026-12-08 全搬走了：
+            // 逐类型挑颜色、块透明度都在「事件配色」页，
+            // 「类型上色」开关本身删掉（用户原话「没什么用，多此一举」）。
+            //
             // 「时间轴排版：固定 / 自由」已删除（2026-12-06）。
             //
             // 它唯一的作用是"切换后要不要重排"，而缩放触发的重排已经被删掉，
@@ -359,6 +397,457 @@ namespace ADOFAIEditorStudio
                 });
         }
 
+        /// <summary>
+        /// 时间轴配色改完立刻生效。
+        ///
+        /// 颜色存在 `TimelineItem` 上而不是每帧算，所以走的是"重建 item 表"
+        /// 那条路（`RefreshDataNow`）。窗口关着时 `hostOverlay` 可能是空的，
+        /// 那种情况下什么都不做 —— 下次打开谱面自然会用新配色。
+        /// </summary>
+        private static void RefreshTimelinePalette()
+        {
+            if (hostOverlay == null)
+            {
+                return;
+            }
+            EditorTimelineView timeline = hostOverlay.TimelineView;
+            if (timeline == null)
+            {
+                return;
+            }
+            timeline.RefreshDataNow();
+        }
+
+        // ------------------------------------------------------------ 事件配色页
+
+        /// <summary>配色页一行。</summary>
+        private sealed class PaletteRow
+        {
+            internal int Type;
+            internal int Lane;
+            internal string Key;
+            internal string Name;
+            internal VisualElement Root;
+            internal VisualElement Swatch;
+        }
+
+        private static VisualElement paletteList;
+        private static System.Collections.Generic.List<EditorTimelineView.TimelinePaletteTypeInfo> paletteTypes;
+        private static List<PaletteRow> paletteRows;
+        private static string paletteFilter = string.Empty;
+
+        /// <summary>
+        /// 「事件配色」页：逐类型挑颜色 + 块透明度。
+        ///
+        /// 列表口径来自 `EditorTimelineView.BuildPaletteTypeList()`（时间轴上
+        /// 真会出现的类型），顺序由那边写死的 `PaletteOrder` 决定 —— 常用的在上，
+        /// 翻到下面才见得到 FreeRoam 这种。这里不再按任何统计量重排。
+        /// </summary>
+        private static void BuildPalettePage(VisualElement page)
+        {
+            Label intro = new Label(
+                "点色块挑颜色，改完松手立刻生效。挑什么颜色，时间轴上的块就是什么颜色；"
+                + "想退回自动配色，点调色盘底部的「重置」。");
+            intro.style.fontSize = 13f;
+            intro.style.color = UiTheme.Current.TextMuted;
+            intro.style.whiteSpace = WhiteSpace.Normal;
+            intro.style.marginBottom = 14f;
+            page.Add(intro);
+
+            // ── 搜索框 ──────────────────────────────────────────
+            TextField search = new TextField();
+            search.style.marginBottom = 10f;
+            UiToolkitHost.StyleTextField(search);
+            try
+            {
+                search.textEdition.placeholder = "搜索事件名或类型号";
+                search.textEdition.hidePlaceholderOnFocus = true;
+            }
+            catch (Exception)
+            {
+                // 占位文字打不上不影响功能。
+            }
+            search.RegisterCallback<ChangeEvent<string>>(delegate (ChangeEvent<string> evt)
+            {
+                paletteFilter = evt.newValue == null ? string.Empty : evt.newValue.Trim();
+                ApplyPaletteFilter();
+            });
+            page.Add(search);
+
+            AddChoiceRow(page, "块透明度",
+                "事件块填充的不透明度。调低能看见块后面的竖线，调高颜色更实。"
+                + "（不活动的事件块另外压到 45%。）",
+                EditorStudioOverlay.TimelineOpacityLabels,
+                delegate
+                {
+                    float value = Main.Settings == null
+                        ? TimelineEventPalette.DefaultBlockAlpha
+                        : Main.Settings.TimelineBlockOpacity;
+                    float[] values = EditorStudioOverlay.TimelineOpacityValues;
+                    int best = 0;
+                    for (int i = 1; i < values.Length; i++)
+                    {
+                        if (Mathf.Abs(values[i] - value) < Mathf.Abs(values[best] - value))
+                        {
+                            best = i;
+                        }
+                    }
+                    return best;
+                },
+                delegate (int index)
+                {
+                    if (Main.Settings == null)
+                    {
+                        return;
+                    }
+                    float[] values = EditorStudioOverlay.TimelineOpacityValues;
+                    Main.Settings.TimelineBlockOpacity =
+                        values[Mathf.Clamp(index, 0, values.Length - 1)];
+                    Main.SaveSettings();
+                    RefreshTimelinePalette();
+                });
+
+            BuildPaletteList(page);
+
+            // ── 底部按钮 ────────────────────────────────────────
+            VisualElement footer = new VisualElement();
+            footer.style.flexDirection = FlexDirection.Row;
+            footer.style.marginTop = 16f;
+            footer.style.marginBottom = 8f;
+            page.Add(footer);
+
+            footer.Add(MakePaletteButton("恢复默认配色", delegate
+            {
+                if (Main.Settings == null)
+                {
+                    return;
+                }
+                Main.Settings.TimelineEventColorOverrides = string.Empty;
+                Main.SaveSettings();
+                ReloadPaletteOverrides();
+                RefreshAllSwatches();
+                RefreshTimelinePalette();
+            }));
+        }
+
+        /// <summary>
+        /// 建列表：一行一个类型。**行只在第一次建，之后重排 / 过滤只动顺序与可见性**
+        /// —— 每帧重建几百个 VisualElement 是没意义的开销。
+        /// </summary>
+        private static void BuildPaletteList(VisualElement page)
+        {
+            paletteList = new VisualElement();
+            page.Add(paletteList);
+
+            paletteTypes = EditorTimelineView.BuildPaletteTypeList();
+            paletteRows = new List<PaletteRow>();
+            ReloadPaletteOverrides();
+
+            // 挂的顺序就是 paletteTypes 的顺序（常用在前），之后不再动 ——
+            // 搜索只改可见性，不重排。
+            for (int i = 0; i < paletteTypes.Count; i++)
+            {
+                EditorTimelineView.TimelinePaletteTypeInfo info = paletteTypes[i];
+                PaletteRow row = BuildPaletteRow(info);
+                paletteRows.Add(row);
+                paletteList.Add(row.Root);
+            }
+        }
+
+        private static PaletteRow BuildPaletteRow(EditorTimelineView.TimelinePaletteTypeInfo info)
+        {
+            PaletteRow row = new PaletteRow();
+            row.Type = info.Type;
+            row.Lane = info.Lane;
+            row.Key = info.Key;
+            row.Name = info.Name;
+
+            VisualElement root = new VisualElement();
+            root.style.flexDirection = FlexDirection.Row;
+            root.style.alignItems = Align.Center;
+            root.style.paddingTop = 5f;
+            root.style.paddingBottom = 5f;
+            row.Root = root;
+
+            VisualElement swatch = new VisualElement();
+            swatch.style.width = 26f;
+            swatch.style.height = 18f;
+            swatch.style.flexShrink = 0f;
+            swatch.style.marginRight = 12f;
+            Round(swatch, 4f);
+            row.Swatch = swatch;
+            root.Add(swatch);
+
+            Label name = new Label(info.Name);
+            name.style.fontSize = 14f;
+            name.style.color = UiTheme.Current.TextPrimary;
+            name.style.minWidth = 150f;
+            name.style.flexShrink = 0f;
+            name.pickingMode = PickingMode.Ignore;
+            root.Add(name);
+
+            Label key = new Label("#" + info.Type + " · " + info.Key);
+            key.style.fontSize = 12f;
+            key.style.color = UiTheme.Current.TextMuted;
+            key.style.flexGrow = 1f;
+            key.pickingMode = PickingMode.Ignore;
+            root.Add(key);
+
+            swatch.RegisterCallback<MouseDownEvent>(delegate
+            {
+                OpenPalettePopup(row);
+            });
+
+            RefreshSwatch(row);
+            return row;
+        }
+
+        /// <summary>当前生效的覆盖表（改设置后要重新解析，别捧着旧对象）。</summary>
+        private static TimelinePaletteOverrides ReloadPaletteOverrides()
+        {
+            return TimelinePaletteOverrides.Parse(
+                Main.Settings == null ? null : Main.Settings.TimelineEventColorOverrides);
+        }
+
+        /// <summary>当前块不透明度（给色块预览用，和画布同一口径）。</summary>
+        private static float PaletteAlpha()
+        {
+            if (Main.Settings == null)
+            {
+                return TimelineEventPalette.DefaultBlockAlpha;
+            }
+            float value = Main.Settings.TimelineBlockOpacity;
+            if (float.IsNaN(value) || value < 0.25f)
+            {
+                return TimelineEventPalette.DefaultBlockAlpha;
+            }
+            return value > 1f ? 1f : value;
+        }
+
+        /// <summary>
+        /// 一行的真实块色。**必须和画布上那个色一模一样** —— 用户报过「设置页
+        /// 挑的颜色像没生效」，根因就是页面上给的是原始色、画布给的是压过亮度
+        /// 线的色。所以这里直接调画布同一个函数。
+        /// </summary>
+        private static Color PaletteRowColor(PaletteRow row)
+        {
+            TimelinePaletteOverrides overrides = ReloadPaletteOverrides();
+            TimelinePaletteColor tint = TimelineEventPalette.BlockColor(
+                row.Type, row.Lane, true, PaletteAlpha(), overrides);
+            return new Color(tint.R, tint.G, tint.B, 1f);
+        }
+
+        private static void RefreshSwatch(PaletteRow row)
+        {
+            if (row == null || row.Swatch == null)
+            {
+                return;
+            }
+            // 色块本身画不透明色：半透明的方块在设置页里读不出色相。
+            row.Swatch.style.backgroundColor = PaletteRowColor(row);
+        }
+
+        private static void RefreshAllSwatches()
+        {
+            if (paletteRows == null)
+            {
+                return;
+            }
+            for (int i = 0; i < paletteRows.Count; i++)
+            {
+                RefreshSwatch(paletteRows[i]);
+            }
+        }
+
+        /// <summary>搜索过滤：按显示名或类型名/号包含即显示。</summary>
+        private static void ApplyPaletteFilter()
+        {
+            if (paletteRows == null)
+            {
+                return;
+            }
+            string filter = paletteFilter == null ? string.Empty : paletteFilter;
+            for (int i = 0; i < paletteRows.Count; i++)
+            {
+                PaletteRow row = paletteRows[i];
+                bool match = filter.Length == 0
+                    || row.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0
+                    || row.Key.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0
+                    || row.Type.ToString().IndexOf(filter, StringComparison.Ordinal) >= 0;
+                row.Root.style.display = match ? DisplayStyle.Flex : DisplayStyle.None;
+            }
+        }
+
+        /// <summary>点色块：开调色盘，挑颜色。</summary>
+        private static void OpenPalettePopup(PaletteRow row)
+        {
+            if (row == null)
+            {
+                return;
+            }
+            VisualElement layer = UiToolkitHost.EnsureWindowLayer();
+            if (layer == null || row.Swatch == null)
+            {
+                return;
+            }
+
+            if (palettePopup == null)
+            {
+                palettePopup = new UiToolkitColorPopup();
+            }
+
+            Rect layerRect = layer.worldBound;
+            Rect anchorRect = row.Swatch.worldBound;
+            float left = Mathf.Clamp(anchorRect.xMin - layerRect.xMin, 0f,
+                Mathf.Max(0f, layerRect.width - UiToolkitColorPopup.BodyWidth));
+            float spaceBelow = layerRect.yMax - anchorRect.yMax - 4f;
+            float spaceAbove = anchorRect.yMin - layerRect.yMin - 4f;
+            float top = spaceBelow >= UiToolkitColorPopup.BodyHeight || spaceBelow >= spaceAbove
+                ? anchorRect.yMax - layerRect.yMin + 4f
+                : anchorRect.yMin - layerRect.yMin - 4f - UiToolkitColorPopup.BodyHeight;
+
+            /// 初值：以「加工后的真实色」开盘（Q8 拍板），不是原始色相。
+            Color initial = PaletteRowColor(row);
+
+            palettePopup.Open(layer, left, top, initial,
+                delegate (Color preview)
+                {
+                    // 拖动途中只改色块，不写盘、不重建时间轴。
+                    //
+                    // **预览显示的就是松手后落地的色**：提交端现在存整色
+                    // （色相+饱和+明度），不再有「灰阶被丢掉」「重新压回亮度线」
+                    // 这两道加工，所以这里直接照实画 —— 拖动时不回退、松手不弹跳。
+                    if (row.Swatch == null)
+                    {
+                        return;
+                    }
+
+                    row.Swatch.style.backgroundColor = preview;
+                },
+                delegate (Color picked)
+                {
+                    ApplyPaletteHue(row, picked);
+                },
+                delegate { },
+                PaletteInputOwner,
+                delegate
+                {
+                    ApplyPaletteReset(row);
+                });
+        }
+
+        /// <summary>调色盘的输入屏蔽 owner，和设置窗口的 "default" 分开记账。</summary>
+        private const string PaletteInputOwner = "settings-palette";
+
+        private static UiToolkitColorPopup palettePopup;
+
+        /// <summary>
+        /// 松手才走这里：**把整色写进覆盖表**（色相 + 饱和 + 明度）。
+        ///
+        /// 2026-12-08 改口径。旧实现只存色相、把 S/V 丢掉，理由是「所有块都得
+        /// 落在同一条亮度线上」。用户报「松手后有回弹，颜色改不了」——拖 SatVal
+        /// 方块本来就只改 S/V，丢掉之后落地值与原值完全一样，松手必然弹回；
+        /// 拖色条也会被重新解到 0.32 亮度线，看着几乎没变。
+        ///
+        /// 现在的口径：**作者挑什么色，块就是什么色。**亮度线只约束没有覆盖的
+        /// 类型（默认配色），以及旧的「只写色相」行 —— 那是向后兼容。
+        /// 灰阶也是合法选择（saturation 可以是 0），不再有任何静默丢弃。
+        /// </summary>
+        private static void ApplyPaletteHue(PaletteRow row, Color picked)
+        {
+            if (Main.Settings == null || row == null)
+            {
+                return;
+            }
+
+            float hue, saturation, value;
+            Color.RGBToHSV(picked, out hue, out saturation, out value);
+
+            TimelinePaletteOverrides overrides = ReloadPaletteOverrides();
+            if (overrides == null)
+            {
+                overrides = TimelinePaletteOverrides.Parse(string.Empty);
+            }
+
+            overrides.Set(row.Type, hue, saturation, value);
+
+            Main.Settings.TimelineEventColorOverrides = overrides.Serialize();
+            Main.SaveSettings();
+            RefreshSwatch(row);
+            RefreshTimelinePalette();
+        }
+
+        /// <summary>
+        /// 盘面上「恢复默认」：**只撤掉这一个类型的覆盖**。
+        ///
+        /// 设置页底部那个「恢复默认配色」是整表清空 —— 作者通常只嫌弃其中一个类型的
+        /// 颜色，把其它十几个调整一起删掉是不可接受的。所以这个按钮按类型号删一条。
+        /// </summary>
+        private static void ApplyPaletteReset(PaletteRow row)
+        {
+            if (Main.Settings == null || row == null)
+            {
+                return;
+            }
+
+            TimelinePaletteOverrides overrides = ReloadPaletteOverrides();
+            if (overrides == null)
+            {
+                return;
+            }
+
+            if (!overrides.Remove(row.Type))
+            {
+                // 本来就没覆盖，等于已经是默认色 —— 不用写盘，也不用重建时间轴。
+                RefreshSwatch(row);
+                return;
+            }
+
+            Main.Settings.TimelineEventColorOverrides = overrides.Serialize();
+            Main.SaveSettings();
+            RefreshSwatch(row);
+            RefreshTimelinePalette();
+        }
+
+        /// <summary>设置页里那种胶囊按钮（项目里没有现成辅助，各处都是手搭的）。</summary>
+        private static Label MakePaletteButton(string text, Action onClick)
+        {
+            Label button = new Label(text);
+            button.style.fontSize = 13f;
+            button.style.color = UiTheme.Current.TextPrimary;
+            button.style.backgroundColor = UiTheme.Current.PillFill;
+            button.style.paddingLeft = 16f;
+            button.style.paddingRight = 16f;
+            button.style.paddingTop = 7f;
+            button.style.paddingBottom = 7f;
+            button.style.unityTextAlign = TextAnchor.MiddleCenter;
+            Round(button, 6f);
+            button.RegisterCallback<MouseDownEvent>(delegate
+            {
+                button.style.backgroundColor = UiTheme.Current.PillFillSubtle;
+            });
+            button.RegisterCallback<MouseUpEvent>(delegate
+            {
+                button.style.backgroundColor = UiTheme.Current.PillFill;
+            });
+            button.RegisterCallback<MouseLeaveEvent>(delegate
+            {
+                button.style.backgroundColor = UiTheme.Current.PillFill;
+            });
+            button.RegisterCallback<ClickEvent>(delegate
+            {
+                onClick();
+            });
+            return button;
+        }
+
+        private static void Round(VisualElement element, float radius)
+        {
+            element.style.borderTopLeftRadius = radius;
+            element.style.borderTopRightRadius = radius;
+            element.style.borderBottomLeftRadius = radius;
+            element.style.borderBottomRightRadius = radius;
+        }
         /// <summary>「偏好」页。</summary>
         private static void BuildPrefsPage(VisualElement page)
         {
@@ -857,8 +1346,8 @@ namespace ADOFAIEditorStudio
                 pageTitle.text = PageTitles[index];
             }
             VisualElement[] pages = Main.AiModuleEnabled
-                ? new[] { pageGeneral, pagePrefs, pageAi }
-                : new[] { pageGeneral, pagePrefs };
+                ? new[] { pageGeneral, pagePalette, pagePrefs, pageAi }
+                : new[] { pageGeneral, pagePalette, pagePrefs };
             for (int i = 0; i < pages.Length; i++)
             {
                 if (pages[i] != null)

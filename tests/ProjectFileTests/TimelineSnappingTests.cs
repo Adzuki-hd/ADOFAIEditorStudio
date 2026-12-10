@@ -24,6 +24,11 @@ namespace ADOFAIEditorStudio.Tests
             TestQuarterCellClampsStep();
             TestQuarterCellWithTinySpan();
             TestMatchesLegacyExpressionsExactly();
+            TestNearestAnchorHitsNeighbour();
+            TestNearestAnchorHasNoRadiusGate();
+            TestNearestAnchorTieGoesToPrevious();
+            TestNearestAnchorEmptyAndClampedCount();
+            TestAnchorPreferred();
         }
 
         // ------------------------------------------------------------ 格边界
@@ -158,6 +163,120 @@ namespace ADOFAIEditorStudio.Tests
                     }
                 }
             }
+        }
+
+        // ------------------------------------------------------------ 块起止点锚点
+
+        /// <summary>
+        /// **只比左右两个邻居，且都能命中。**
+        ///
+        /// 有序表里离 `time` 最近的那个必定落在「第一个 ≥ time」和
+        /// 「最后一个 &lt; time」之间，所以二分之后只需要看这两个下标 ——
+        /// 这条测的就是「没漏看」和「取对了」。
+        /// </summary>
+        private static void TestNearestAnchorHitsNeighbour()
+        {
+            float[] anchors = new float[] { 0f, 5f, 12.5f, 20f, 33.25f };
+            float hit;
+
+            Program.Check(TimelineSnapping.TryNearestAnchor(13.4f, anchors, 5, out hit),
+                "锚点：13.4 应命中 12.5");
+            Program.CheckNear(12.5f, hit, 0.0001f, "锚点：13.4 → 12.5");
+
+            Program.Check(TimelineSnapping.TryNearestAnchor(18.6f, anchors, 5, out hit),
+                "锚点：18.6 应命中 20");
+            Program.CheckNear(20f, hit, 0.0001f, "锚点：18.6 → 20");
+
+            // 正好踩在锚点上：距离 0，必中。
+            Program.Check(TimelineSnapping.TryNearestAnchor(33.25f, anchors, 5, out hit),
+                "锚点：正好踩中应命中");
+            Program.CheckNear(33.25f, hit, 0.0001f, "锚点：踩中 → 原值");
+
+            // 比所有锚点都小 / 都大：二分落在两端，仍要能吸到最近的端点。
+            Program.Check(TimelineSnapping.TryNearestAnchor(-0.5f, anchors, 5, out hit),
+                "锚点：早于全部仍吸第一个");
+            Program.CheckNear(0f, hit, 0.0001f, "锚点：-0.5 → 0");
+            Program.Check(TimelineSnapping.TryNearestAnchor(40f, anchors, 5, out hit),
+                "锚点：晚于全部仍吸最后一个");
+            Program.CheckNear(33.25f, hit, 0.0001f, "锚点：40 → 33.25");
+        }
+
+        /// <summary>
+        /// **没有半径门限。** 离得再远也返回最近的那个，是否真的吸由调用方
+        /// 拿它和格线比距离决定 —— 这是「拖到别的块头上不用瞄准」的地基。
+        ///</summary>
+        private static void TestNearestAnchorHasNoRadiusGate()
+        {
+            float[] anchors = new float[] { 0f, 10f };
+            float hit;
+
+            // 远远超过任何像素窗口也照样命中（5 离 0 和 10 一样远，平局归前）。
+            Program.Check(TimelineSnapping.TryNearestAnchor(5f, anchors, 2, out hit),
+                "锚点：超远距离仍命中");
+            Program.CheckNear(0f, hit, 0.0001f, "锚点：5 平局取前一个 0");
+
+            // 空表不命中时 result 原样返回（= 输入），调用方可以无条件拿来兜底。
+            TimelineSnapping.TryNearestAnchor(5f, new float[0], 0, out hit);
+            Program.CheckNear(5f, hit, 0.0001f, "锚点：空表 result 原样");
+        }
+
+        // ------------------------------------------------------------ 锚点 vs 格线
+
+        /// <summary>
+        /// **锚点严格更近才吸锚点，平局归格线。**
+        ///
+        /// 这条决定了手感：拖到别人块头上时锚点明显更近 → 吸锚点；
+        /// 拖在格线上时格线更近（或等距）→ 吸格线，不会莫名被旁边的块勾走。
+        /// </summary>
+        private static void TestAnchorPreferred()
+        {
+            // raw 12.55：到锚点 0.05，到格线 0.45 —— 锚点更近。
+            Program.Check(TimelineSnapping.AnchorPreferred(12.55f, 12.5f, 13f),
+                "锚点更近 → 吸锚点");
+            // raw 12.9：到锚点 0.4，到格线 0.1 —— 格线更近。
+            Program.Check(!TimelineSnapping.AnchorPreferred(12.9f, 12.5f, 13f),
+                "格线更近 → 吸格线");
+            Program.Check(!TimelineSnapping.AnchorPreferred(12.75f, 12.5f, 13f),
+                "等距 → 归格线");
+            Program.Check(TimelineSnapping.AnchorPreferred(12.5f, 12.5f, 13f),
+                "正踩锚点 → 吸锚点");
+        }
+
+        /// <summary>
+        /// **完全等距取前一个**（和 `NearestBoundary` 的 `&lt;=` 同一条规矩）。
+        ///
+        /// 两个事件贴在同一点时，拖到正中间随手一抖就左右乱跳是多选题里
+        /// 最常见的"手感飘"。钉死一条：等距归前。
+        /// </summary>
+        private static void TestNearestAnchorTieGoesToPrevious()
+        {
+            float[] anchors = new float[] { 10f, 20f };
+            float hit;
+            Program.Check(TimelineSnapping.TryNearestAnchor(15f, anchors, 2, out hit),
+                "锚点：居中也算命中");
+            Program.CheckNear(10f, hit, 0.0001f, "锚点：正好居中取前一个");
+        }
+
+        /// <summary>
+        /// **空表 / count 越界都不能炸。**
+        ///
+        /// `count` 是外部传进来的有效长度（数组按需扩容，尾部是脏的），
+        /// 传大了要钳到数组长度，不能读出去。
+        /// </summary>
+        private static void TestNearestAnchorEmptyAndClampedCount()
+        {
+            float hit;
+            Program.Check(!TimelineSnapping.TryNearestAnchor(1f, null, 0, out hit),
+                "锚点：null 表不命中");
+            Program.Check(!TimelineSnapping.TryNearestAnchor(1f, new float[0], 0, out hit),
+                "锚点：空表不命中");
+            Program.Check(!TimelineSnapping.TryNearestAnchor(1f, new float[4], 0, out hit),
+                "锚点：count=0 不命中");
+
+            float[] anchors = new float[] { 1f, 2f };
+            Program.Check(TimelineSnapping.TryNearestAnchor(1.1f, anchors, 99, out hit),
+                "锚点：count 超过数组长度应被钳住");
+            Program.CheckNear(1f, hit, 0.0001f, "锚点：钳住后仍取 1");
         }
 
         /// <summary>

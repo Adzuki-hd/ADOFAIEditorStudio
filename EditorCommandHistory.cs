@@ -621,16 +621,27 @@ namespace ADOFAIEditorStudio
         /// <summary>
         /// 一个模块在某一刻的完整状态。撤销 / 重做就是整表换回去。
         ///
-        /// **为什么记整表快照而不是增量：** 模块之间会互相抢成员（后画的赢），
-        /// 所以一个模块变了，别的模块的成员表也可能跟着变。拆成增量记，
-        /// 迟早漏一条。模块数量本来就不多（一张谱顶天几十个），整表最省心。
+        /// **为什么记整表快照而不是增量：** 模块之间会互相抢成员，所以一个模块变了，
+        /// 别的模块的成员表也可能跟着变。拆成增量记，迟早漏一条。模块数量本来就
+        /// 不多（一张谱顶天几十个），整表最省心。
         /// </summary>
         internal sealed class ModuleSnapshot
         {
             internal string Name;
             internal bool Collapsed;
             internal List<Vector2> Points;
-            internal List<string> Members;
+
+            /// <summary>
+            /// 成员事件的**引用**。本会话内撤销 / 重做靠它精确认人 ——
+            /// 身份键会随拖动和改参数过期，引用不会。
+            /// </summary>
+            internal List<LevelEvent> Members;
+
+            /// <summary>
+            /// 与 `Members` **同序**的身份键。引用失效时（原生撤销整体换掉了
+            /// `LevelEvent`）靠它认回来；比较两份快照也用键，不受对象替换影响。
+            /// </summary>
+            internal List<string> MemberKeys;
         }
 
         /// <summary>
@@ -681,7 +692,7 @@ namespace ADOFAIEditorStudio
             }
         }
 
-        /// <summary>两份快照是不是一模一样（多边形按数值比，成员按顺序比）。</summary>
+        /// <summary>两份快照是不是一模一样（多边形按数值比，成员按键集合比）。</summary>
         private static bool SameModuleSnapshot(List<ModuleSnapshot> a, List<ModuleSnapshot> b)
         {
             if (a.Count != b.Count)
@@ -705,7 +716,19 @@ namespace ADOFAIEditorStudio
                 {
                     return false;
                 }
-                if (x.Points.Count != y.Points.Count || x.Members.Count != y.Members.Count)
+                if (!SameMemberKeys(x.MemberKeys, y.MemberKeys))
+                {
+                    return false;
+                }
+                if (x.Points == null || y.Points == null)
+                {
+                    if (!ReferenceEquals(x.Points, y.Points))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                if (x.Points.Count != y.Points.Count)
                 {
                     return false;
                 }
@@ -716,12 +739,37 @@ namespace ADOFAIEditorStudio
                         return false;
                     }
                 }
-                for (int m = 0; m < x.Members.Count; m++)
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 两份成员键是不是同一集合。**不按顺序比** —— 成员表是字典，遍历顺序
+        /// 不保证；按集合比才不会因为遍历顺序变化记出一条空撤销。
+        /// </summary>
+        private static bool SameMemberKeys(List<string> a, List<string> b)
+        {
+            if (a == null || b == null)
+            {
+                return ReferenceEquals(a, b);
+            }
+            if (a.Count != b.Count)
+            {
+                return false;
+            }
+            if (a.Count == 0)
+            {
+                return true;
+            }
+            List<string> left = new List<string>(a);
+            List<string> right = new List<string>(b);
+            left.Sort(StringComparer.Ordinal);
+            right.Sort(StringComparer.Ordinal);
+            for (int i = 0; i < left.Count; i++)
+            {
+                if (!string.Equals(left[i], right[i], StringComparison.Ordinal))
                 {
-                    if (!string.Equals(x.Members[m], y.Members[m], StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
+                    return false;
                 }
             }
             return true;

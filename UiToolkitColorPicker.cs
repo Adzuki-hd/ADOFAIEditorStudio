@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using ADOFAIEditorStudio.Ui;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -41,6 +41,7 @@ namespace ADOFAIEditorStudio
         private const float Gap = 6f;
         private const float ChannelLabelWidth = 16f;
         private const float ChannelBoxWidth = 36f;
+        private const float ResetButtonHeight = 22f;
 
         /// <summary>盘面宽高。调用方按这个摆弹层。</summary>
         internal const float BodyWidth = 180f;
@@ -50,11 +51,13 @@ namespace ADOFAIEditorStudio
         /// 但它只在建面板时读一次，等价于常量。
         /// </summary>
         internal static readonly float BodyHeight =
-            FieldHeight + Gap + SquareSize + Gap + BarHeight + Gap + BarHeight;
+            FieldHeight + Gap + SquareSize + Gap + BarHeight + Gap + BarHeight
+            + Gap + ResetButtonHeight;
 
         private const float SquareTop = FieldHeight + Gap;
         private const float HueTop = SquareTop + SquareSize + Gap;
         private const float AlphaTop = HueTop + BarHeight + Gap;
+        private const float ResetTop = AlphaTop + BarHeight + Gap;
         private const float ChannelLeft = SquareSize + 8f;
 
         /// <summary>透明度条和输入框的最小刷新间隔（秒）。见 <see cref="FlushSecondaryDisplays"/>。</summary>
@@ -74,6 +77,7 @@ namespace ADOFAIEditorStudio
         private VisualElement previewSwatch;
         private TextField hexField;
         private TextField[] channels;
+        private Label resetButton;
 
         // ── 贴图 ──────────────────────────────────────────────────
 
@@ -95,7 +99,14 @@ namespace ADOFAIEditorStudio
 
         private Action<Color> onPreview;
         private Action<Color> onCommit;
+        private Action onReset;
         private Action onClose;
+
+        /// <summary>
+        /// 输入屏蔽记账用的 owner。null = 走裸版（"default"），
+        /// 由调用方决定要不要独立记一笔。见 <see cref="Open(VisualElement,float,float,Color,Action{Color},Action{Color},Action,string)"/>。
+        /// </summary>
+        private string blockingOwner;
 
         /// <summary>回填控件时置位：免得「改控件 → 又触发一次回调」绕成环。</summary>
         private bool syncing;
@@ -120,7 +131,40 @@ namespace ADOFAIEditorStudio
         internal void Open(VisualElement host, float left, float top, Color initial,
             Action<Color> previewCallback, Action<Color> commitCallback, Action closeCallback)
         {
+            Open(host, left, top, initial, previewCallback, commitCallback, closeCallback, null, null);
+        }
+
+        /// <summary>
+        /// 带输入屏蔽 owner 的版本。
+        ///
+        /// **什么时候要传**：调用方自己也占着输入屏蔽的时候（设置窗口就是
+        /// 这样，它用 "default" 占着）。裸版会往 "default" 上再加一次，
+        /// 关盘时减掉一次 —— 两个浮层叠在一起时后关的那个把前一个还开着的
+        /// 射线一起恢复，点穿就回来了。给盘一个自己的 owner，两边各记各的账。
+        /// </summary>
+        internal void Open(VisualElement host, float left, float top, Color initial,
+            Action<Color> previewCallback, Action<Color> commitCallback, Action closeCallback,
+            string inputOwner)
+        {
+            Open(host, left, top, initial, previewCallback, commitCallback, closeCallback, inputOwner,
+                null);
+        }
+
+        /// <summary>
+        /// 完整版：多一个「恢复默认」回调。
+        ///
+        /// **为什么这个按钮必须长在盘面上**：覆盖表现在能存整色（色相+饱和+明度），
+        /// 一个类型被覆盖之后就没有任何界面入口能把它退回默认 —— 设置窗口那边的
+        /// 「恢复默认配色」是整表清空，为了一条覆盖把别人的调整一起删掉不合理。
+        /// resetCallback 为 null 时不画这个按钮（其它调用方不需要）。
+        /// </summary>
+        internal void Open(VisualElement host, float left, float top, Color initial,
+            Action<Color> previewCallback, Action<Color> commitCallback, Action closeCallback,
+            string inputOwner, Action resetCallback)
+        {
             Close();
+            onReset = resetCallback;
+            blockingOwner = string.IsNullOrEmpty(inputOwner) ? null : inputOwner;
 
             if (host == null)
             {
@@ -134,7 +178,15 @@ namespace ADOFAIEditorStudio
 
             // **先把 uGUI 的射线关掉。** 两套输入链互不知情，不关的话
             // 在盘面上拖动会同时点到底下的工作台按钮（技能里有这条）。
-            UiToolkitHost.SetBlocksNativeInput(true);
+            // 有独立 owner 就用自己的，没有才走裸版（"default"）。
+            if (blockingOwner == null)
+            {
+                UiToolkitHost.SetBlocksNativeInput(true);
+            }
+            else
+            {
+                UiToolkitHost.SetBlocksNativeInput(blockingOwner, true);
+            }
 
             // 遮罩：接住「点在盘面外面」这一下，用来收起。
             // 几乎全透明 —— 它只需要接住指针，不需要被看见。
@@ -190,6 +242,7 @@ namespace ADOFAIEditorStudio
             BuildBars();
             BuildMarkers();
             BuildFields();
+            BuildResetButton();
 
             // 节流刷新用一个 16 毫秒的定时器推：`Every` 会一直跑，
             // 元素销毁时自动停（定时器绑在元素上）。
@@ -231,10 +284,12 @@ namespace ADOFAIEditorStudio
             hueMarker = null;
             alphaMarker = null;
             previewSwatch = null;
+            resetButton = null;
             hexField = null;
             channels = null;
             onPreview = null;
             onCommit = null;
+            onReset = null;
             // **`onClose` 不在这里清。** `RequestClose` 先取出回调再调 Close，
             // 就是为了让它活到这一句之后；提前清掉会让收起变成静默的。
             onClose = null;
@@ -248,8 +303,16 @@ namespace ADOFAIEditorStudio
 
             if (wasOpen)
             {
-                UiToolkitHost.SetBlocksNativeInput(false);
+                if (blockingOwner == null)
+                {
+                    UiToolkitHost.SetBlocksNativeInput(false);
+                }
+                else
+                {
+                    UiToolkitHost.SetBlocksNativeInput(blockingOwner, false);
+                }
             }
+            blockingOwner = null;
         }
 
         /// <summary>外部塞一个颜色进来（数据被别处改了时）。</summary>
@@ -848,6 +911,72 @@ namespace ADOFAIEditorStudio
                 UnityEngine.Object.Destroy(sharedHueTexture);
                 sharedHueTexture = null;
             }
+        }
+
+        /// <summary>
+        /// 盘面底部的「恢复默认」按钮。
+        ///
+        /// **不做成默认 `Button`**：游戏里没有 UI Toolkit 主题样式表，默认 Button 会变成
+        /// 一块没字没底的透明矩形（uGUIToolkit 那套坑记在 adofai-uitoolkit 技能里）。所以这里
+        /// 跟设置窗口的胶囊按钮一样，自己拿 `Label` 搭一个：自己换底色、自己接 ClickEvent。
+        ///
+        /// 只有调用方传了 resetCallback 才建 —— 参数栏那几个复用点没有「恢复默认」这个概念。
+        /// </summary>
+        private void BuildResetButton()
+        {
+            if (onReset == null)
+            {
+                return;
+            }
+
+            Label button = new Label("恢复默认");
+            button.name = "Reset";
+            resetButton = button;
+            button.style.position = Position.Absolute;
+            button.style.left = 0f;
+            button.style.top = ResetTop;
+            button.style.width = BodyWidth;
+            button.style.height = ResetButtonHeight;
+            button.style.fontSize = 12f;
+            button.style.color = UiTheme.Current.TextPrimary;
+            button.style.backgroundColor = UiTheme.Current.PillFill;
+            button.style.unityTextAlign = TextAnchor.MiddleCenter;
+            button.style.paddingLeft = 0f;
+            button.style.paddingRight = 0f;
+            button.style.paddingTop = 0f;
+            button.style.paddingBottom = 0f;
+            Round(button, 6f);
+
+            // 底色三态：按下 / 抬起 / 指针离开都回到常态色。不做 hover 高亮 ——
+            // 这套主题没有专门给胶囊按钮留 hover 色，硬编一个会和别处不一致。
+            button.RegisterCallback<MouseDownEvent>(delegate (MouseDownEvent evt)
+            {
+                evt.StopPropagation();
+                button.style.backgroundColor = UiTheme.Current.PillFillSubtle;
+            });
+            button.RegisterCallback<MouseUpEvent>(delegate (MouseUpEvent evt)
+            {
+                evt.StopPropagation();
+                button.style.backgroundColor = UiTheme.Current.PillFill;
+            });
+            button.RegisterCallback<MouseLeaveEvent>(delegate
+            {
+                button.style.backgroundColor = UiTheme.Current.PillFill;
+            });
+            button.RegisterCallback<ClickEvent>(delegate (ClickEvent evt)
+            {
+                evt.StopPropagation();
+                Action callback = onReset;
+                if (callback != null)
+                {
+                    callback();
+                }
+                // **点完就收起。** 恢复默认之后盘面显示的是「默认色」，继续留着它只会让人
+                // 以为还能在旧的覆盖值上接着改。
+                RequestClose();
+            });
+
+            body.Add(button);
         }
 
         private void Round(VisualElement element, float radius)

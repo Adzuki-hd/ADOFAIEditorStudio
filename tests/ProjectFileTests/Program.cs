@@ -14,10 +14,10 @@ namespace ADOFAIEditorStudio.Tests
     ///
     ///   1. 路径推导（工程目录 / 找文件）
     ///   2. 空工程 / 没有文件 / 坏文件的兜底
-    ///   3. 完整往返：行号表 + 模块（名字 / 顶点 / 折叠状态）
+    ///   3. 完整往返：行号表 + 模块（名字 / 顶点 / 折叠状态 / 成员键）
     ///   4. 浮点保真（模块顶点是坐标，掉精度就是框变形）
     ///   5. 中文名、特殊字符
-    ///   6. 旧格式兼容（没有 Modules 字段的工程）
+    ///   6. 旧格式兼容（没有 Modules 字段的工程；版本 2 的 Members 不读）
     ///
     /// 跑法：`dotnet run --project tests/ProjectFileTests`
     /// 退出码 0 = 全过，1 = 有失败。
@@ -51,6 +51,7 @@ namespace ADOFAIEditorStudio.Tests
                 TestRoundTripBasic(root);
                 TestRoundTripFloatPrecision(root);
                 TestRoundTripChineseAndSpecialChars(root);
+                TestModuleMemberKeys(root);
                 TestLegacyFileWithoutModules(root);
                 TestMalformedModulesAreDropped(root);
                 TestEmptyProject(root);
@@ -69,6 +70,7 @@ namespace ADOFAIEditorStudio.Tests
                 FloorTrackStateTests.Run();
                 AnimateTrackTranslatorTests.Run();
                 PreviewDeterminismTests.Run();
+                TimelineEventPaletteTests.Run();
             }
             finally
             {
@@ -204,6 +206,8 @@ namespace ADOFAIEditorStudio.Tests
             module.PointsY.Add(6.5f);
             module.PointsX.Add(1.5f);
             module.PointsY.Add(6.5f);
+            module.MemberKeys.Add("24:6:4.3820:angleOffset=0");
+            module.MemberKeys.Add("7:12:1.5000:");
             project.Modules.Add(module);
 
             string error = EditorProjectFile.Save(path, project);
@@ -238,6 +242,11 @@ namespace ADOFAIEditorStudio.Tests
                 CheckNear(1.5f, back.PointsX[0], 0f, "顶点 X[0] 精确");
                 CheckNear(4.25f, back.PointsX[1], 0f, "顶点 X[1] 精确");
                 CheckNear(6.5f, back.PointsY[3], 0f, "顶点 Y[3] 精确");
+                CheckEqual(2, back.MemberKeys.Count, "成员键数保真");
+                CheckEqual("24:6:4.3820:angleOffset=0", back.MemberKeys[0],
+                    "成员键[0] 保真（含参数哈希）");
+                CheckEqual("7:12:1.5000:", back.MemberKeys[1],
+                    "成员键[1] 保真（空参数哈希）");
             }
         }
 
@@ -312,6 +321,60 @@ namespace ADOFAIEditorStudio.Tests
             }
             Check(!(head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF),
                 "写出来的文件不带 UTF-8 BOM");
+        }
+
+        /// <summary>
+        /// 版本 3 的模块成员：`MemberKeys` 真正读写，旧的 `Members` 字段不再读。
+        ///
+        /// 成员是显式引用集合，键是唯一能跨会话传递的身份 —— 存丢一个，
+        /// 用户重开谱面时那个块就从组里掉了。
+        /// </summary>
+        private static void TestModuleMemberKeys(string root)
+        {
+            // 1) 存盘：写出 MemberKeys，不再写 Members。
+            string path = Path.Combine(root, "members", "p.aesprj");
+            var project = new EditorProjectFile.Project();
+            var module = new EditorProjectFile.ProjectModule { Name = "组" };
+            module.PointsX.AddRange(new[] { 0f, 1f, 1f });
+            module.PointsY.AddRange(new[] { 0f, 0f, 1f });
+            module.MemberKeys.Add("3:5:1.2500:");
+            project.Modules.Add(module);
+
+            CheckEqual("", EditorProjectFile.Save(path, project), "成员用例保存成功");
+            string text = File.ReadAllText(path, Encoding.UTF8);
+            Check(text.Contains("\"MemberKeys\""), "版本 3 写出 MemberKeys");
+            Check(!text.Contains("\"Members\""), "版本 3 不再写旧 Members 字段");
+
+            EditorProjectFile.Project loaded;
+            Check(EditorProjectFile.TryLoad(path, out loaded), "成员用例读回成功");
+            if (loaded == null || loaded.Modules.Count != 1)
+            {
+                Check(false, "成员用例：模块没读回来");
+                return;
+            }
+            CheckEqual(EditorProjectFile.CurrentFormatVersion, loaded.Version,
+                "成员用例版本号");
+            CheckEqual(1, loaded.Modules[0].MemberKeys.Count, "成员键条数保真");
+            CheckEqual("3:5:1.2500:", loaded.Modules[0].MemberKeys[0], "成员键内容保真");
+
+            // 2) 老文件：Version 2 + Members。成员读不出来（加载后按几何重建），
+            //    但版本号必须原样保留，调用方靠它决定走迁移。
+            string legacy = Path.Combine(root, "members-legacy", "p.aesprj");
+            Directory.CreateDirectory(Path.GetDirectoryName(legacy));
+            File.WriteAllText(legacy,
+                "{\n  \"Version\": 2,\n  \"Rows\": {},\n"
+                + "  \"Modules\": [ { \"Name\": \"老\", \"PointsX\": [0,1,1],"
+                + " \"PointsY\": [0,0,1], \"Members\": [\"1:2:3.0000:\"] } ]\n}",
+                new UTF8Encoding(false));
+            Check(EditorProjectFile.TryLoad(legacy, out loaded), "版本 2 文件读得进来");
+            if (loaded == null || loaded.Modules.Count != 1)
+            {
+                Check(false, "版本 2 用例：模块没读回来");
+                return;
+            }
+            CheckEqual(2, loaded.Version, "老文件版本号原样保留");
+            CheckEqual(0, loaded.Modules[0].MemberKeys.Count,
+                "老 Members 不被读进 MemberKeys");
         }
 
         // ------------------------------------------------------------ 兼容 / 容错

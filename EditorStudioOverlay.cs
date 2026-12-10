@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -2134,6 +2134,17 @@ namespace ADOFAIEditorStudio
 
             if (visible && Input.GetKeyDown(KeyCode.Escape))
             {
+                // **拖放/拖动中的 Esc 最优先。**
+                //
+                // 它和下面这套「逐层退出」共用同一个按键，而场景 Tick 与
+                // 本组件是两个 MonoBehaviour，谁先跑不确定。取消拖放的那一帧
+                // 会记账（`TryCancelDragWithEscape`），这里同一帧拿到 true 就
+                // 不再往下走 —— 否则用户一按 Esc，图取消了、工作台也一起没了
+                // （用户实测：「拖动媒体过程中 ESC 是退出 AES」）。
+                if (EditorSceneInteraction.TryCancelDragWithEscape())
+                {
+                    // 这一下 Esc 已经用在取消拖放/拖动上，到此为止。
+                }
                 // 有窗口开着时 Esc **先关它**：否则开着一层窗口按 Esc，整个
                 // 工作台一起消失，正看着的东西也没了 —— 那是两件事，退出得逐层来。
                 //
@@ -2143,7 +2154,7 @@ namespace ADOFAIEditorStudio
                 // **铅笔排第一**：正在画分组时 Esc 的语义是"取消这一圈"，
                 // 而它比其他几层都更接近鼠标焦点。排在后面的话按下去
                 // 直接把工作台关了，画到一半的东西全没了。
-                if (Timeline != null && Timeline.CancelModulePencilIfActive())
+                else if (Timeline != null && Timeline.CancelModulePencilIfActive())
                 {
                     // 退出铅笔模式了，这一下 Esc 到此为止。
                 }
@@ -3823,6 +3834,17 @@ namespace ADOFAIEditorStudio
             { "0.5×", "0.75×", "1×", "1.5×", "2×", "3×" };
         internal static readonly float[] DecorationSensitivityValues =
             { 0.5f, 0.75f, 1f, 1.5f, 2f, 3f };
+
+        /// <summary>
+        /// 时间轴事件块的透明度档位。
+        ///
+        /// 给档位而不是滑条：作者调这个是为了「能看见后面的格线 / 又能一眼读出块」，
+        /// 0.6 和 0.65 的差别没有意义。默认 70%。
+        /// </summary>
+        internal static readonly string[] TimelineOpacityLabels =
+            { "60%", "70%", "80%", "90%", "不透明" };
+        internal static readonly float[] TimelineOpacityValues =
+            { 0.60f, 0.70f, 0.80f, 0.90f, 1f };
         private static readonly string[] SettingsPageHints =
         {
             // 常规页有自己的控件（时间轴排版），这一行留空，不再写占位说明。
@@ -4001,11 +4023,72 @@ namespace ADOFAIEditorStudio
                     Main.SaveSettings();
                 });
 
+            // ── 时间轴事件块配色 ──────────────────────────────────────
+            //
+            // 按事件类型上色：同一泳道的 RecolorTrack 和 MoveTrack 要一眼分得开。
+            // 关掉就退回「只按泳道分色」。
+            AddSettingsSwitch(settingsGeneralPage, "类型上色", 82f, "开", "关",
+                delegate
+                {
+                    return Main.Settings == null || Main.Settings.TimelineColourByType;
+                },
+                delegate (bool value)
+                {
+                    if (Main.Settings == null)
+                    {
+                        return;
+                    }
+                    Main.Settings.TimelineColourByType = value;
+                    Main.SaveSettings();
+                    ApplyTimelinePaletteChange(true);
+                });
+
+            AddSettingsDropdown(settingsGeneralPage, "块透明度", 116f,
+                TimelineOpacityLabels,
+                delegate
+                {
+                    float value = Main.Settings == null
+                        ? TimelineEventPalette.DefaultBlockAlpha
+                        : Main.Settings.TimelineBlockOpacity;
+                    int best = 0;
+                    for (int i = 1; i < TimelineOpacityValues.Length; i++)
+                    {
+                        if (Mathf.Abs(TimelineOpacityValues[i] - value)
+                            < Mathf.Abs(TimelineOpacityValues[best] - value))
+                        {
+                            best = i;
+                        }
+                    }
+                    return best;
+                },
+                delegate (int index)
+                {
+                    if (Main.Settings == null)
+                    {
+                        return;
+                    }
+                    Main.Settings.TimelineBlockOpacity =
+                        TimelineOpacityValues[Mathf.Clamp(index, 0,
+                            TimelineOpacityValues.Length - 1)];
+                    Main.SaveSettings();
+                    ApplyTimelinePaletteChange(true);
+                });
+
+            // 覆盖色相：作者觉得某个类型和别的撞色了，把「类型号=色相」写进来。
+            // 不给颜色选择器 —— 这是一个专家入口，写数字比拖色轮准。
+            CreateText("TimelinePaletteOverrideLabel", settingsGeneralPage,
+                0f, 154f, 96f, 34f, "覆盖色相", UiType.Body, TextSecondary,
+                TextAlignmentOptions.MidlineLeft, false);
+            AddSettingsOverrideField(settingsGeneralPage, 100f, 154f, 400f);
+
             TextMeshProUGUI hint = CreateText("LayoutHint", settingsGeneralPage,
-                0f, 90f, width - 8f, 110f,
-                "固定：按事件类型自动分层，自由：行号完全由你拖。\n"
-                + "滚轮灵敏度：拖动装饰物时滚轮每一格的步子，1× 是原手感。\n"
-                + "排查用的开关（装饰物探针 / 简化遮罩 / 旧版遮罩）在「开发者」页。",
+                0f, 226f, width - 8f, 74f,
+                "滚轮灵敏度：拖动装饰物时滚轮每一格的步子，1× 是原手感。\n"
+                + "类型上色：同泳道的不同类型用不同色相，一眼分得开；关掉只按泳道分色。\n"
+                + "块透明度：事件块填充有多透，越低越能看清块后面的格线。\n"
+                + "覆盖色：每行一条「类型号=色相」或「类型号=色相,饱和,明度」，\n"
+                + "  色相 0 红、0.33 绿、0.67 蓝；只写色相沿用默认亮度，写全三段就是原色。\n"
+                + "  调色盘点色块可以直接挑色，不用手写。留空用默认表。",
                 UiType.Body, TextMuted, TextAlignmentOptions.TopLeft, false);
             hint.overflowMode = TextOverflowModes.Overflow;
 
@@ -4279,6 +4362,136 @@ namespace ADOFAIEditorStudio
 
             settingsDropdowns.Add(row);
         }
+
+        /// <summary>
+        /// 「覆盖色相」那个多行输入框。
+        ///
+        /// 用多行而不是单行：一条覆盖写「类型号=色相」，作者常常要写好几条，
+        /// 单行框里塞不下就看不清自己写了什么。这里没有回车提交 —— 每次改动
+        /// 直接写进设置并保存，因为那串文本本身就是持久化格式。
+        ///
+        /// TMP_InputField 的 OnEnable 会去读 textComponent / textViewport，
+        /// 所以先 AddComponent 之前要把它们接好（先 SetActive(false) 再开）。
+        /// </summary>
+        private TMP_InputField AddSettingsOverrideField(RectTransform page, float x, float y, float width)
+        {
+            RectTransform rect = CreateTopLeftRect("PaletteOverrideField", page, x, y, width, 64f);
+            rect.gameObject.SetActive(false);
+
+            Image background = rect.gameObject.AddComponent<Image>();
+            background.color = new Color(1f, 1f, 1f, 0.04f);
+            background.raycastTarget = true;
+
+            RectTransform textRect = CreateTopLeftRect("Text", rect, 6f, 4f, width - 12f, 56f);
+            TextMeshProUGUI text = textRect.gameObject.AddComponent<TextMeshProUGUI>();
+            if (uiFont != null)
+            {
+                text.font = uiFont;
+            }
+            text.text = string.Empty;
+            text.fontSize = 11f;
+            text.color = TextSecondary;
+            text.alignment = TextAlignmentOptions.TopLeft;
+            text.raycastTarget = false;
+
+            RectTransform placeRect = CreateTopLeftRect("Placeholder", rect, 6f, 4f, width - 12f, 56f);
+            TextMeshProUGUI placeholder = placeRect.gameObject.AddComponent<TextMeshProUGUI>();
+            if (uiFont != null)
+            {
+                placeholder.font = uiFont;
+            }
+            placeholder.text = "17=0.25\n18=0.55";
+            placeholder.fontSize = 11f;
+            placeholder.color = TextMuted;
+            placeholder.alignment = TextAlignmentOptions.TopLeft;
+            placeholder.raycastTarget = false;
+
+            TMP_InputField field = rect.gameObject.AddComponent<TMP_InputField>();
+            field.targetGraphic = background;
+            field.lineType = TMP_InputField.LineType.MultiLineNewline;
+            field.navigation = new Navigation { mode = Navigation.Mode.None };
+            field.richText = false;
+            field.customCaretColor = true;
+            field.caretColor = new Color(0.960f, 0.960f, 0.960f, 1f);
+            field.caretWidth = 2;
+            field.caretBlinkRate = 0.85f;
+            field.textViewport = rect;
+            field.textComponent = text;
+            field.placeholder = placeholder;
+            field.text = Main.Settings == null
+                ? string.Empty : Main.Settings.TimelineEventColorOverrides;
+            // **按键就生效，但落盘只在结束编辑时。**
+            //
+            // 分两件事：内存里的值每一键都更新（时间轴立刻变色，作者才知道
+            // 自己写的这一行对不对），写盘则等失焦 / 回车 —— 每键一次
+            // `ModSettings.Save` 是几百毫秒的 IO，敲一行能把编辑器卡住。
+            field.onValueChanged.AddListener(delegate (string value)
+            {
+                if (Main.Settings == null)
+                {
+                    return;
+                }
+
+                // **只认用户在框里亲手敲出来的改动。**
+                //
+                // TMP_InputField 在 `text` 被程序性重设（SetActive 重开、
+                // 外部刷新、Rebuild）时也会发 onValueChanged，而那时传进来
+                // 的可能是空串 —— 直接写回设置就等于把用户的覆盖表清空。
+                // 备份链里见过这一下：Settings.xml 里 12=0.570833 在某个
+                // 保存点之后变成空元素。焦点守卫把这条路封死。
+                if (!field.isFocused)
+                {
+                    return;
+                }
+
+                Main.Settings.TimelineEventColorOverrides = value ?? string.Empty;
+                // 输入到一半的文本常常是坏的（"17="），解析器会跳过坏行，
+                // 所以不必等写完才刷新 —— 能解析的部分立刻生效。
+                ApplyTimelinePaletteChange(false);
+            });
+            field.onEndEdit.AddListener(delegate
+            {
+                Main.SaveSettings();
+                // 收尾强制补一次：节流可能把最后一个字符上的刷新吃掉了，
+                // 而那一下正是作者最想看到结果的。
+                ApplyTimelinePaletteChange(true);
+            });
+
+            rect.gameObject.SetActive(true);
+            return field;
+        }
+
+        /// <summary>
+        /// 配色设置改完之后让时间轴重算一遍。
+        ///
+        /// 颜色是存在 `TimelineItem` 上的快照（不是每帧现算），只改设置不会
+        /// 触发重建 —— 谱面指纹没变，轮询会直接跳过。所以必须显式点名重建。
+        ///
+        /// **带节流**：覆盖色相那个是多行输入框，敲一个字就调一次，
+        /// 而一次重建要把全谱的事件重新装箱排序（几千事件是十几毫秒）。
+        /// 150ms 内只做最后一次，结束时（`onEndEdit`）强制再补一次，
+        /// 保证最后那一下一定落到屏幕上。
+        /// </summary>
+        private void ApplyTimelinePaletteChange(bool force)
+        {
+            if (timelineView == null)
+            {
+                return;
+            }
+
+            float now = Time.unscaledTime;
+            if (!force && now - lastPaletteApplyTime < PaletteApplyInterval)
+            {
+                return;
+            }
+
+            lastPaletteApplyTime = now;
+            timelineView.RefreshDataNow();
+        }
+
+        /// <summary>配色改动 → 时间轴重建的最小间隔（秒）。见 `ApplyTimelinePaletteChange`。</summary>
+        private const float PaletteApplyInterval = 0.15f;
+        private float lastPaletteApplyTime = float.NegativeInfinity;
 
         /// <summary>点开设置页的下拉：列出所有选项，选中就写回并关掉。</summary>
         private void OpenSettingsDropdown(RectTransform anchor, SettingsDropdown row)
@@ -7185,6 +7398,7 @@ namespace ADOFAIEditorStudio
             // 加载页盖着的这段时间正好用来算完，等它收掉时曲线就是现成的。
             EditorTimelineView.PrecomputeEaseCurves();
 
+
             List<EditorProjectMediaItem> items = VisibleMedia;
             mediaPreloadTotal = items == null ? 0 : items.Count;
             mediaPreloadStartedAt = Time.unscaledTime;
@@ -8057,6 +8271,16 @@ namespace ADOFAIEditorStudio
                 height / Screen.height
             );
             SyncBackgroundCameraRects(camera.rect);
+
+            // **屏幕空间覆盖层必须在 rect 定下来之后按新取景重算一次。**
+            //
+            // 求值跑在 Update，那时 `camera.rect`（以及由它算出的 `aspect`）
+            // 还是上一帧的值；而闪光面片是按 `2 * ortho * aspect` 缩放的。
+            // 重建那类「当帧才把 rect 设好」的时刻，面片会按旧 aspect 缩放，
+            // 一帧里铺出两三倍宽（实测 88.1×26.4，正常 36.7×20.6）——
+            // 一层 6% 白盖住整个画面，看起来就是「轨道闪一下、颜色发白」。
+            // 放在这里重算，渲染前一定是对的。
+            Preview.Domains.FlashPreviewDomain.RescalePlanesToCameraNow();
 
             LogViewportState("applied", camera, left, bottom, width, height);
         }
