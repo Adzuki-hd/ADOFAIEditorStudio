@@ -100,11 +100,15 @@ namespace ADOFAIEditorStudio
             rect.Left = viewport.TimeToX(time);
             rect.Top = viewport.ContentTop + row * viewport.RowStride;
 
-            float width = duration * viewport.PixelsPerSecond - Gap;
-            rect.Width = width > MinimumWidth ? width : MinimumWidth;
+            float zoom = viewport.CameraZoom;
+            float gap = Gap * zoom;
+            float minimumWidth = MinimumWidth * zoom;
+            float minimumHeight = MinimumHeight * zoom;
+            float width = duration * viewport.PixelsPerSecond - gap;
+            rect.Width = width > minimumWidth ? width : minimumWidth;
 
-            float height = viewport.RowStride - Gap;
-            rect.Height = height > MinimumHeight ? height : MinimumHeight;
+            float height = viewport.RowStride - gap;
+            rect.Height = height > minimumHeight ? height : minimumHeight;
 
             return rect;
         }

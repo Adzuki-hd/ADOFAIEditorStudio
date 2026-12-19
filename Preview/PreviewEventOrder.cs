@@ -30,9 +30,13 @@ namespace ADOFAIEditorStudio.Preview
     /// </summary>
     internal static class PreviewEventOrder
     {
+        // 原生 PrepVfx 用 OrderBy 直接比较 double 时间，只有数值真正相等
+        // 才轮到格号。微秒容差会把实际不同刻的事件反排，比较器也会失去传递性。
+
         /// <summary>
         /// 升序比较：返回负数表示 <paramref name="startA"/> 那条先触发。
-        /// 按 (起始时刻, 格号, 数组下标) 逐级比较。
+        /// 按原生 `PrepVfx` 的 (起始时刻, 格号, 格内创建顺序) 逐级比较；
+        /// 起始时刻严格按 double 大小，不设近似同刻容差，保证结果传递且可复现。
         /// </summary>
         internal static int Compare(
             double startA, int floorA, int orderA,

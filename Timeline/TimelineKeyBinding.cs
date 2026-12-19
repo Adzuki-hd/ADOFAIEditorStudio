@@ -25,15 +25,16 @@ namespace ADOFAIEditorStudio
         SaveLayoutOnly,
 
         // ---- 视图：只归时间轴 ----
+        RowHeightUp,
+        RowHeightDown,
         ZoomReset,
         ZoomIn,
         ZoomOut,
-        RowHeightUp,
-        RowHeightDown,
         MoveSelectionLeft,
         MoveSelectionRight,
         MoveSelectionUp,
         MoveSelectionDown,
+        ReturnToOrigin,
 
         // ---- 其余：只归播放桥 ----
         ToggleFixedLayout,
@@ -88,6 +89,7 @@ namespace ADOFAIEditorStudio
         public bool RightArrow;
         public bool UpArrow;
         public bool DownArrow;
+        public bool End;
 
         // ---- 上下文 ----
         /// <summary>铅笔模式正开着。</summary>
@@ -202,18 +204,26 @@ namespace ADOFAIEditorStudio
                 }
 
 
-                // 互斥的一族，只产生一个。
-                if (keys.Control && keys.Zero)
+                // 互斥的一族，只产生一个。缩放快捷键和滚轮、右键拖动共用同一个镜头倍率入口。
+                if (keys.Control && !keys.Alt && !keys.Shift
+                    && (keys.Zero || keys.Plus || keys.Minus))
                 {
-                    output.Add(TimelineKeyAction.ZoomReset);
+                    if (keys.Zero)
+                    {
+                        output.Add(TimelineKeyAction.ZoomReset);
+                    }
+                    else if (keys.Plus)
+                    {
+                        output.Add(TimelineKeyAction.ZoomIn);
+                    }
+                    else
+                    {
+                        output.Add(TimelineKeyAction.ZoomOut);
+                    }
                 }
-                else if (keys.Control && keys.Plus)
+                else if (keys.Control && !keys.Alt && !keys.Shift && keys.End)
                 {
-                    output.Add(TimelineKeyAction.ZoomIn);
-                }
-                else if (keys.Control && keys.Minus)
-                {
-                    output.Add(TimelineKeyAction.ZoomOut);
+                    output.Add(TimelineKeyAction.ReturnToOrigin);
                 }
                 else if (keys.Alt && keys.Plus)
                 {
@@ -325,15 +335,16 @@ namespace ADOFAIEditorStudio
                 case TimelineKeyAction.PencilUndoPoint:
                 case TimelineKeyAction.DeleteModule:
                 case TimelineKeyAction.SaveLayoutOnly:
+                case TimelineKeyAction.RowHeightUp:
+                case TimelineKeyAction.RowHeightDown:
                 case TimelineKeyAction.ZoomReset:
                 case TimelineKeyAction.ZoomIn:
                 case TimelineKeyAction.ZoomOut:
-                case TimelineKeyAction.RowHeightUp:
-                case TimelineKeyAction.RowHeightDown:
                 case TimelineKeyAction.MoveSelectionLeft:
                 case TimelineKeyAction.MoveSelectionRight:
                 case TimelineKeyAction.MoveSelectionUp:
                 case TimelineKeyAction.MoveSelectionDown:
+                case TimelineKeyAction.ReturnToOrigin:
                     return true;
                 default:
                     return false;

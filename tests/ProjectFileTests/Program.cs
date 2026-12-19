@@ -57,8 +57,11 @@ namespace ADOFAIEditorStudio.Tests
                 TestEmptyProject(root);
                 TestSaveCreatesDirectory(root);
                 ChannelTimelineTests.Run();
+                FrameHoldBoundaryTests.Run();
+                FilterTriggerTimingTests.Run();
                 TimelineViewportTests.Run();
                 TimelineBlockGeometryTests.Run();
+                TimelineBlockRenderPolicyTests.Run();
                 TimelineRowLayoutTests.Run();
                 TimelineEventTimeTests.Run();
                 TimelineSnappingTests.Run();

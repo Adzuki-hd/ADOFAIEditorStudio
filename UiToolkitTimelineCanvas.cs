@@ -135,6 +135,7 @@ namespace ADOFAIEditorStudio
         private float rowCacheScroll = float.NaN;
         private float rowCacheStride = -1f;
         private float rowCacheHeight = -1f;
+        private float rowCacheRulerHeight = -1f;
         /// <summary>行线颜色。和格线同一档 —— 两套参考线不该一深一浅。</summary>
         private static Color RowLineColor { get { return new Color(1f, 1f, 1f, 0.06f); } }
         /// <summary>
@@ -157,6 +158,14 @@ namespace ADOFAIEditorStudio
         private static readonly Color SnapGuideColor = new Color(0.45f, 0.95f, 0.80f, 0.85f);
         private static readonly Color OriginGuideColor = new Color(0.62f, 0.78f, 0.95f, 0.70f);
         private VisualElement playheadLayer; // 播放头（最上）
+        private VisualElement originLayer;
+        private Label originLabel;
+        private float originMarkerX;
+        private float originMarkerY;
+        private bool originMarkerVisible;
+        private TimelineOriginMarkerGeometry originMarkerGeometry;
+        private bool originMarkerGeometryInitialized;
+        private static readonly Color OriginMarkerColor = new Color(1f, 0.79f, 0.32f, 0.95f);
 
         /// <summary>
         /// 一块事件块要画的样子。**位置由 `EditorTimelineView` 算好送进来**，
@@ -195,6 +204,7 @@ namespace ADOFAIEditorStudio
         private float playheadX;
         private bool playheadVisible;
         private float playheadHeight;
+        private bool playheadFixedToViewport;
 
         // ── 粒子拖尾 ────────────────────────────────────────────
         //
@@ -225,16 +235,20 @@ namespace ADOFAIEditorStudio
         private readonly List<float> tickXs = new List<float>();
         private readonly List<string> tickTexts = new List<string>();
 
+        private float cameraZoom = TimelineViewport.DefaultCameraZoom;
+        private float rulerHeight = TimelineViewport.DefaultRulerHeight;
+        private float rowGutterWidth = EditorTimelineView.RowGutterWidth;
         private float bodyWidth;
         private float bodyHeight;
+        private float headerBarLeft;
+        private float headerBarWidth;
         private bool dirty = true;
         private bool visible = true;
 
         // ── 版式常量：照抄 uGUI 版 ──────────────────────────────
-        private const float RulerHeight = 28f;
-        /// <summary>刻度齿标：从标尺下沿往上 9 像素处开始，8 像素高。</summary>
-        private const float TickTopInset = 9f;
-        private const float TickHeight = 8f;
+        /// <summary>刻度齿标：从标尺下沿往上 9 像素处开始，8 像素高（乘镜头倍率）。</summary>
+        private const float BaseTickTopInset = 9f;
+        private const float BaseTickHeight = 8f;
         /// <summary>
         /// 格线 / 齿标的颜色。
         ///
@@ -365,6 +379,24 @@ namespace ADOFAIEditorStudio
                 labelLayer = MakeLayer("TickLabels", root);
                 // **播放头最后建 = 最上层**，和 uGUI 版同一条意图（那个版本靠 markerLayer.SetAsLastSibling() 兜，marker 层已随 uGUI 后端删掉）。
                 playheadLayer = MakeLayer("Playhead", root);
+                // 内容原点标记压在播放头上：固定播放头回原点时两者同心，标记仍须可辨认。
+                originLayer = MakeLayer("TimelineOrigin", root);
+                originLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
+                {
+                    DrawOriginMarker(mgc.painter2D);
+                };
+                originMarkerGeometry = TimelineViewportNavigation.OriginMarkerGeometry(cameraZoom);
+                originMarkerGeometryInitialized = true;
+                originLabel = new Label("原点 0s");
+                originLabel.style.position = Position.Absolute;
+                originLabel.style.width = originMarkerGeometry.LabelWidth;
+                originLabel.style.height = originMarkerGeometry.LabelHeight;
+                originLabel.style.fontSize = originMarkerGeometry.FontSize;
+                originLabel.style.color = OriginMarkerColor;
+                originLabel.style.whiteSpace = WhiteSpace.NoWrap;
+                originLabel.style.display = DisplayStyle.None;
+                originLabel.pickingMode = PickingMode.Ignore;
+                originLayer.Add(originLabel);
 
                 // **行号条挂在窗口层**（不是 root）：它位于视口左侧，
                 // 而 root 从视口左上角开始、并开了 `overflow: hidden`，
@@ -414,56 +446,62 @@ namespace ADOFAIEditorStudio
 
                 gridLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
                 {
-                    DrawVerticalLines(mgc.painter2D, gridXs, RulerHeight, bodyHeight - RulerHeight, GridColor);
+                    DrawVerticalLines(mgc.painter2D, gridXs, rulerHeight, bodyHeight - rulerHeight, GridColor);
                 };
 
                 rowGutterLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
                 {
                     // 顶部和标尺同色的一条，让标尺带在行号条上连续；
-                    // 右缘一条 1px 分隔线，和视口分开。
+                    // 右缘一条分隔线，和视口分开。
                     Painter2D painter = mgc.painter2D;
                     painter.fillColor = EditorTimelineView.RulerStrip;
                     painter.BeginPath();
                     painter.MoveTo(new Vector2(0f, 0f));
-                    painter.LineTo(new Vector2(EditorTimelineView.RowGutterWidth, 0f));
-                    painter.LineTo(new Vector2(EditorTimelineView.RowGutterWidth, RulerHeight));
-                    painter.LineTo(new Vector2(0f, RulerHeight));
+                    painter.LineTo(new Vector2(rowGutterWidth, 0f));
+                    painter.LineTo(new Vector2(rowGutterWidth, rulerHeight));
+                    painter.LineTo(new Vector2(0f, rulerHeight));
                     painter.ClosePath();
                     painter.Fill();
 
+                    float separatorWidth = Mathf.Max(0.1f, cameraZoom);
                     painter.strokeColor = new Color(1f, 1f, 1f, 0.08f);
-                    painter.lineWidth = 1f;
+                    painter.lineWidth = separatorWidth;
                     painter.BeginPath();
-                    painter.MoveTo(new Vector2(EditorTimelineView.RowGutterWidth - 0.5f, 0f));
-                    painter.LineTo(new Vector2(EditorTimelineView.RowGutterWidth - 0.5f, bodyHeight));
+                    float separatorX = rowGutterWidth - separatorWidth * 0.5f;
+                    painter.MoveTo(new Vector2(separatorX, 0f));
+                    painter.LineTo(new Vector2(separatorX, bodyHeight));
                     painter.Stroke();
                 };
 
                 rulerLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
                 {
-                    // 标尺带 + 底部那条 1 像素分隔线，和 uGUI 版 `RulerBottomBorder`
+                    // 标尺带 + 底部分隔线，和 uGUI 版 `RulerBottomBorder`
                     // 同一个位置、同一个透明度。
                     Painter2D painter = mgc.painter2D;
                     painter.fillColor = EditorTimelineView.RulerStrip;
                     painter.BeginPath();
                     painter.MoveTo(new Vector2(0f, 0f));
                     painter.LineTo(new Vector2(bodyWidth, 0f));
-                    painter.LineTo(new Vector2(bodyWidth, RulerHeight));
-                    painter.LineTo(new Vector2(0f, RulerHeight));
+                    painter.LineTo(new Vector2(bodyWidth, rulerHeight));
+                    painter.LineTo(new Vector2(0f, rulerHeight));
                     painter.ClosePath();
                     painter.Fill();
 
+                    float borderWidth = Mathf.Max(0.1f, cameraZoom);
                     painter.strokeColor = new Color(1f, 1f, 1f, 0.08f);
-                    painter.lineWidth = 1f;
+                    painter.lineWidth = borderWidth;
                     painter.BeginPath();
-                    painter.MoveTo(new Vector2(0f, RulerHeight - 0.5f));
-                    painter.LineTo(new Vector2(bodyWidth, RulerHeight - 0.5f));
+                    float borderY = rulerHeight - borderWidth * 0.5f;
+                    painter.MoveTo(new Vector2(0f, borderY));
+                    painter.LineTo(new Vector2(bodyWidth, borderY));
                     painter.Stroke();
                 };
 
                 tickLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
                 {
-                    DrawVerticalLines(mgc.painter2D, tickXs, RulerHeight - TickTopInset, TickHeight, TickColor);
+                    DrawVerticalLines(mgc.painter2D, tickXs,
+                        rulerHeight - BaseTickTopInset * cameraZoom,
+                        BaseTickHeight * cameraZoom, TickColor);
                 };
 
                 moduleLayer.generateVisualContent += delegate (MeshGenerationContext mgc)
@@ -483,6 +521,8 @@ namespace ADOFAIEditorStudio
 
                 bodyWidth = w;
                 bodyHeight = h;
+                headerBarLeft = x;
+                headerBarWidth = w;
                 dirty = true;
 
                 UiToolkitHost.Log("时间轴画布（UI Toolkit）已建，rect="
@@ -578,21 +618,22 @@ namespace ADOFAIEditorStudio
         /// 都在付“按对象个数收的税”。`Painter2D` 本来就允许一个元素
         /// 画任意几何，两百根线就是两百个 `LineTo`。
         /// </summary>
-        private static void DrawVerticalLines(Painter2D painter,
+        private void DrawVerticalLines(Painter2D painter,
             List<float> xs, float top, float height, Color color)
         {
             if (xs == null || xs.Count == 0 || height <= 0f)
             {
                 return;
             }
+            float width = Mathf.Max(0.1f, cameraZoom);
             painter.strokeColor = color;
-            painter.lineWidth = 1f;
+            painter.lineWidth = width;
             painter.lineCap = LineCap.Butt;
             painter.BeginPath();
             for (int i = 0; i < xs.Count; i++)
             {
-                // 1 像素宽：x 取 0.5 的对齐位置，否则会被抗锯齿糊成两像素。
-                float px = Mathf.Floor(xs[i]) + 0.5f;
+                // 线中心对齐到整像素格，宽线才不会糊成多一像素。
+                float px = Mathf.Floor(xs[i]) + width * 0.5f;
                 painter.MoveTo(new Vector2(px, top));
                 painter.LineTo(new Vector2(px, top + height));
             }
@@ -632,7 +673,7 @@ namespace ADOFAIEditorStudio
             }
             shape.Fill = fill;
             shape.Stroke = stroke;
-            shape.StrokeWidth = Mathf.Max(1f, strokeWidth);
+            shape.StrokeWidth = Mathf.Max(0.01f, strokeWidth);
         }
 
         /// <summary>提交这一批。内容没变就不重画（和 uGUI 版 `SameAsSubmitted` 一个意思）。</summary>
@@ -835,6 +876,7 @@ namespace ADOFAIEditorStudio
             // 不拆开就只能猜。这里只量回调这一半，另一半用总数相减。
             // 诊断关着时 RecordPart 第一行就返回，只剩两次取时间戳。
             long __drawWatch = System.Diagnostics.Stopwatch.GetTimestamp();
+            TimelineBlockDetailDensity detailDensity = TimelineBlockRenderPolicy.ResolveDensity(blocks.Count);
             for (int i = 0; i < blocks.Count; i++)
             {
                 BlockDraw block = blocks[i];
@@ -844,32 +886,55 @@ namespace ADOFAIEditorStudio
                 }
 
                 // **半径走项目统一的分档**（`UiRadius.ForSize`），不要自己拍系数。
-                //
-                // 第一版我写了 `min(4, 短边*0.28)`，最大只有 4 —— 而 uGUI 版
-                // 是 `UiRadius.ForSize(短边)`，块高 24~48 时给的是 6~8。
-                // 差这两三像素，看起来就是「圆角不够圆」。
-                float radius = UiRadius.ForSize(Mathf.Min(block.Width, block.Height));
+                // 分档看未缩放的短边，结果再乘镜头倍率，缩放时形状才是等比的。
+                float zoom = Mathf.Max(0.001f, cameraZoom);
+                float baseSide = Mathf.Min(block.Width, block.Height) / zoom;
+                float radius = UiRadius.ForSize(baseSide) * zoom;
                 float alpha = block.Active ? 1f : 0.45f;
                 Color fill = block.Fill;
                 fill.a *= alpha;
 
                 painter.fillColor = fill;
-                RoundRect(painter, block.Left, block.Top, block.Width, block.Height, radius);
+                bool rounded = !detailDensity.SimplifyGeometry
+                    && TimelineBlockRenderPolicy.UsesRoundedRect(radius);
+                if (rounded)
+                {
+                    RoundRect(painter, block.Left, block.Top, block.Width, block.Height, radius);
+                }
+                else
+                {
+                    RectPath(painter, block.Left, block.Top, block.Width, block.Height);
+                }
                 painter.Fill();
 
                 // 描边：颜色由调用方给 —— 选中是白，拖动中叠上了是红。
                 // 「不提亮底色」这条规则没变：选中只加边，不改填充。
                 if (block.Outline.a > 0f)
                 {
+                    float outlineWidth = 1.5f * zoom;
+                    float outlineInset = outlineWidth * 0.5f;
                     painter.strokeColor = block.Outline;
-                    painter.lineWidth = 1.5f;
-                    RoundRect(painter, block.Left + 0.75f, block.Top + 0.75f,
-                        Mathf.Max(0f, block.Width - 1.5f), Mathf.Max(0f, block.Height - 1.5f), radius);
+                    painter.lineWidth = outlineWidth;
+                    float outlineX = block.Left + outlineInset;
+                    float outlineY = block.Top + outlineInset;
+                    float outlineW = Mathf.Max(0f, block.Width - outlineWidth);
+                    float outlineH = Mathf.Max(0f, block.Height - outlineWidth);
+                    if (rounded)
+                    {
+                        RoundRect(painter, outlineX, outlineY, outlineW, outlineH, radius);
+                    }
+                    else
+                    {
+                        RectPath(painter, outlineX, outlineY, outlineW, outlineH);
+                    }
                     painter.Stroke();
                 }
 
                 // 缓速曲线：贴块底、左右各留 4 —— 和 uGUI 版同一个内缩。
-                DrawBlockCurve(painter, block);
+                if (detailDensity.AllowCurves)
+                {
+                    DrawBlockCurve(painter, block);
+                }
             }
             PreviewDiagnostics.RecordPart("Canvas.DrawBlocks",
                 (System.Diagnostics.Stopwatch.GetTimestamp() - __drawWatch)
@@ -882,24 +947,25 @@ namespace ADOFAIEditorStudio
         /// 阈值和 uGUI 版一致：块宽 < 44 或块高 < 26 时不画（再扁只剩一条贴中线的
         /// 细线，既读不出形状又和块名抢像素）。
         /// </summary>
-        private static void DrawBlockCurve(Painter2D painter, BlockDraw block)
+        private void DrawBlockCurve(Painter2D painter, BlockDraw block)
         {
-            if (block.Curve == null || block.Curve.Length < 2
-                || block.Width < 44f || block.Height < 26f)
+            float zoom = Mathf.Max(0.001f, cameraZoom);
+            int curveCount = block.Curve == null ? 0 : block.Curve.Length;
+            if (!TimelineBlockRenderPolicy.ShowsCurve(curveCount, block.Width, block.Height, zoom))
             {
                 return;
             }
-            float inset = 4f;
+            float inset = 4f * zoom;
             float width = block.Width - inset * 2f;
             float height = block.Height - inset * 2f;
-            if (width <= 2f || height <= 2f)
+            if (width <= 2f * zoom || height <= 2f * zoom)
             {
                 return;
             }
 
             // 曲线颜色比文字浅一档，免得和块名糊在一起（uGUI 版同一条）。
             painter.strokeColor = new Color(0.12f, 0.12f, 0.12f, 0.95f);
-            painter.lineWidth = 1f;
+            painter.lineWidth = Mathf.Max(0.1f, zoom);
             painter.lineJoin = LineJoin.Round;
             painter.lineCap = LineCap.Round;
             painter.BeginPath();
@@ -946,10 +1012,12 @@ namespace ADOFAIEditorStudio
             internal Sprite Icon;
             internal float TintAlpha;
             internal bool Valid;
+            internal bool Visible;
         }
 
         private readonly List<DecorCache> labelCache = new List<DecorCache>();
         private readonly List<DecorCache> iconCache = new List<DecorCache>();
+        private float decorationZoom = -1f;
 
         /// <summary>
         /// 块的文字与图标 —— 真实元素，按块的位置摆。
@@ -967,11 +1035,16 @@ namespace ADOFAIEditorStudio
             // 这些写操作会置脏布局，真正的代价落在后面 `UIElementsRepaintPanels` 里。
             // 单独记一笔，才能分清「我们写的贵」还是「Painter2D 填充的贵」。
             long __syncWatch = System.Diagnostics.Stopwatch.GetTimestamp();
+            // 新补进池的标签也要以当前倍率出生：只等 decorationZoom 变化再刷，
+            // 最小缩放之后才需要的块会先以 1× 字号挤在一起，直到下次缩放才恢复。
+            float zoom = Mathf.Max(0.001f, cameraZoom);
+            TimelineBlockDetailDensity detailDensity = TimelineBlockRenderPolicy.ResolveDensity(blocks.Count);
             while (blockLabels.Count < blocks.Count)
             {
                 Label label = new Label(string.Empty);
                 label.style.position = Position.Absolute;
-                label.style.fontSize = 11f;
+                label.style.fontSize = 11f * zoom;
+                label.style.display = DisplayStyle.None;
                 label.style.unityTextAlign = TextAnchor.MiddleLeft;
                 label.style.whiteSpace = WhiteSpace.NoWrap;
                 label.style.overflow = Overflow.Hidden;
@@ -1023,8 +1096,8 @@ namespace ADOFAIEditorStudio
 
                 VisualElement icon = new VisualElement();
                 icon.style.position = Position.Absolute;
-                icon.style.width = 16f;
-                icon.style.height = 16f;
+                icon.style.width = 16f * zoom;
+                icon.style.height = 16f * zoom;
                 icon.style.left = 0f;
                 icon.style.top = 0f;
                 // 同 Label：位置变化只更新变换表，不重建网格。
@@ -1037,35 +1110,65 @@ namespace ADOFAIEditorStudio
                 // `Background.FromSprite` 本身不带 tint，UITK 里对应的口子
                 // 就是这个 unity 前缀的样式属性（反编译 `IStyle` 确认存在）。
                 icon.style.unityBackgroundImageTintColor = Color.black;
+                icon.style.display = DisplayStyle.None;
                 blockTextLayer.Add(icon);
                 blockIcons.Add(icon);
                 iconCache.Add(new DecorCache());
+            }
+
+            if (!Mathf.Approximately(decorationZoom, zoom))
+            {
+                decorationZoom = zoom;
+                float blockFontSize = 11f * zoom;
+                float iconSize = 16f * zoom;
+                for (int i = 0; i < blockLabels.Count; i++)
+                {
+                    blockLabels[i].style.fontSize = blockFontSize;
+                }
+                for (int i = 0; i < blockIcons.Count; i++)
+                {
+                    blockIcons[i].style.width = iconSize;
+                    blockIcons[i].style.height = iconSize;
+                }
             }
 
             for (int i = 0; i < blockLabels.Count; i++)
             {
                 Label label = blockLabels[i];
                 VisualElement icon = blockIcons[i];
-                if (i >= blocks.Count)
+                DecorCache lc = labelCache[i];
+                DecorCache ic = iconCache[i];
+                bool wantLabel = false;
+                bool wantIcon = false;
+                BlockDraw block = default(BlockDraw);
+                TimelineBlockDetailLayout detail = default(TimelineBlockDetailLayout);
+                if (i < blocks.Count)
                 {
-                    if (label.style.display != DisplayStyle.None)
-                    {
-                        label.style.display = DisplayStyle.None;
-                        icon.style.display = DisplayStyle.None;
-                    }
-                    continue;
-                }
-                BlockDraw block = blocks[i];
-                if (label.style.display != DisplayStyle.Flex)
-                {
-                    label.style.display = DisplayStyle.Flex;
-                    icon.style.display = DisplayStyle.Flex;
+                    block = blocks[i];
+                    detail = TimelineBlockRenderPolicy.ResolveDetail(
+                        block.Left, block.Top, block.Width, block.Height, zoom,
+                        block.Icon != null, detailDensity.AllowIcons);
+                    wantLabel = detailDensity.AllowLabels && detail.ShowsLabel;
+                    wantIcon = detailDensity.AllowIcons && detailDensity.AllowLabels && detail.ShowsIcon;
                 }
 
-                bool hasIcon = block.Icon != null;
-                float textLeft = block.Left + (hasIcon ? 22f : 6f);
-                float textWidth = Mathf.Max(0f, block.Width - (textLeft - block.Left) - 4f);
-                float iconTop = block.Top + Mathf.Max(0f, (block.Height - 16f) * 0.5f);
+                // 小于可读尺寸的细节直接退出渲染树；不占 UITK 的文字排版、图标纹理和变换表。
+                if (lc.Visible != wantLabel)
+                {
+                    label.style.display = wantLabel ? DisplayStyle.Flex : DisplayStyle.None;
+                    lc.Visible = wantLabel;
+                }
+                if (ic.Visible != wantIcon)
+                {
+                    icon.style.display = wantIcon ? DisplayStyle.Flex : DisplayStyle.None;
+                    ic.Visible = wantIcon;
+                }
+                if (!wantLabel)
+                {
+                    labelCache[i] = lc;
+                    iconCache[i] = ic;
+                    continue;
+                }
 
                 Color labelColor = block.LabelColor;
                 labelColor.a *= block.Active ? 1f : 0.45f;
@@ -1073,19 +1176,22 @@ namespace ADOFAIEditorStudio
 
                 // 逐项比对再写。`float.Equals` 对 NaN 也安全（NaN.Equals(NaN) 为真），
                 // 而 `==` 对 NaN 恒假 —— 这里用 Equals 正是为了不把 NaN 当成"变了"。
-                DecorCache lc = labelCache[i];
-                if (!lc.Valid || !lc.X.Equals(textLeft) || !lc.Y.Equals(block.Top))
+                float textLeft = detail.LabelLeft;
+                float textTop = detail.LabelTop;
+                float textWidth = detail.LabelWidth;
+                float textHeight = detail.LabelHeight;
+                if (!lc.Valid || !lc.X.Equals(textLeft) || !lc.Y.Equals(textTop))
                 {
-                    label.style.translate = new Translate(textLeft, block.Top);
+                    label.style.translate = new Translate(textLeft, textTop);
                     lc.X = textLeft;
-                    lc.Y = block.Top;
+                    lc.Y = textTop;
                 }
-                if (!lc.Valid || !lc.W.Equals(textWidth) || !lc.H.Equals(block.Height))
+                if (!lc.Valid || !lc.W.Equals(textWidth) || !lc.H.Equals(textHeight))
                 {
                     label.style.width = textWidth;
-                    label.style.height = block.Height;
+                    label.style.height = textHeight;
                     lc.W = textWidth;
-                    lc.H = block.Height;
+                    lc.H = textHeight;
                 }
                 string blockText = block.Text ?? string.Empty;
                 if (!lc.Valid || !string.Equals(lc.Text, blockText, StringComparison.Ordinal))
@@ -1100,25 +1206,23 @@ namespace ADOFAIEditorStudio
                 }
                 lc.Valid = true;
                 labelCache[i] = lc;
-
-                DecorCache ic = iconCache[i];
-                if (!ic.Valid || !ic.X.Equals(block.Left + 4f) || !ic.Y.Equals(iconTop))
+                if (!wantIcon)
                 {
-                    icon.style.translate = new Translate(block.Left + 4f, iconTop);
-                    ic.X = block.Left + 4f;
+                    iconCache[i] = ic;
+                    continue;
+                }
+
+                float iconLeft = detail.IconLeft;
+                float iconTop = detail.IconTop;
+                if (!ic.Valid || !ic.X.Equals(iconLeft) || !ic.Y.Equals(iconTop))
+                {
+                    icon.style.translate = new Translate(iconLeft, iconTop);
+                    ic.X = iconLeft;
                     ic.Y = iconTop;
                 }
                 if (!ic.Valid || !ReferenceEquals(ic.Icon, block.Icon))
                 {
-                    // C# 7.3 的三元运算符不支持这种「两个不同类型」——分开写。
-                    if (hasIcon)
-                    {
-                        icon.style.backgroundImage = Background.FromSprite(block.Icon);
-                    }
-                    else
-                    {
-                        icon.style.backgroundImage = StyleKeyword.None;
-                    }
+                    icon.style.backgroundImage = Background.FromSprite(block.Icon);
                     ic.Icon = block.Icon;
                 }
                 if (!ic.Valid || !ic.TintAlpha.Equals(tintAlpha))
@@ -1220,19 +1324,20 @@ namespace ADOFAIEditorStudio
 
         private void FillGuideLine(Painter2D painter, float x, Color color)
         {
-            float left = Mathf.Floor(x) + 0.5f;
+            float width = Mathf.Max(0.1f, cameraZoom);
+            float left = Mathf.Floor(x) + 1f - width * 0.5f;
             painter.fillColor = color;
             painter.BeginPath();
             painter.MoveTo(new Vector2(left, snapGuideTop));
-            painter.LineTo(new Vector2(left + 1f, snapGuideTop));
-            painter.LineTo(new Vector2(left + 1f, snapGuideTop + snapGuideHeight));
+            painter.LineTo(new Vector2(left + width, snapGuideTop));
+            painter.LineTo(new Vector2(left + width, snapGuideTop + snapGuideHeight));
             painter.LineTo(new Vector2(left, snapGuideTop + snapGuideHeight));
             painter.ClosePath();
             painter.Fill();
         }
 
         internal void SetPlayhead(float x, float viewShiftPixels, bool resetTrail,
-            bool visible, float height)
+            bool visible, float height, bool fixedToViewport)
         {
             if (playheadLayer == null)
             {
@@ -1240,10 +1345,12 @@ namespace ADOFAIEditorStudio
             }
 
             // 粒子拖尾已移除（用户 2026-11-19："可以删除辉光和粒子了"）。
-            // 参数保留在签名里：调用方不用改，将来想加别的视觉也能用上。
+            // 参数保留在签名里：将来想加别的视觉还能用上。模式变化也必须重画，
+            // 即使占位 x 恰好相同，两种模式的芯线、手柄和缩放规则也不同。
             bool changed = !Mathf.Approximately(playheadX, x)
                 || playheadVisible != visible
-                || !Mathf.Approximately(playheadHeight, height);
+                || !Mathf.Approximately(playheadHeight, height)
+                || playheadFixedToViewport != fixedToViewport;
             if (!changed)
             {
                 return;
@@ -1251,7 +1358,79 @@ namespace ADOFAIEditorStudio
             playheadX = x;
             playheadVisible = visible;
             playheadHeight = height;
+            playheadFixedToViewport = fixedToViewport;
             playheadLayer.MarkDirtyRepaint();
+        }
+
+        internal void SetOriginMarker(float x, float y, bool visible)
+        {
+            if (originLayer == null)
+            {
+                return;
+            }
+            TimelineOriginMarkerGeometry geometry =
+                TimelineViewportNavigation.OriginMarkerGeometry(cameraZoom);
+            bool geometryChanged = !originMarkerGeometryInitialized
+                || !Mathf.Approximately(originMarkerGeometry.FontSize, geometry.FontSize);
+            bool changed = !Mathf.Approximately(originMarkerX, x)
+                || !Mathf.Approximately(originMarkerY, y)
+                || originMarkerVisible != visible
+                || geometryChanged;
+            if (!changed)
+            {
+                return;
+            }
+            originMarkerX = x;
+            originMarkerY = y;
+            originMarkerVisible = visible;
+            originMarkerGeometry = geometry;
+            originMarkerGeometryInitialized = true;
+            originLabel.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
+            // 标签与十字标记使用同一份镜头倍率派生的几何，缩放时不会一方先变大另一方滞后。
+            originLabel.style.width = geometry.LabelWidth;
+            originLabel.style.height = geometry.LabelHeight;
+            originLabel.style.fontSize = geometry.FontSize;
+            originLabel.style.left = x + geometry.LabelOffsetX;
+            originLabel.style.top = y + geometry.LabelOffsetY;
+            originLayer.MarkDirtyRepaint();
+        }
+
+        private void DrawOriginMarker(Painter2D painter)
+        {
+            if (!originMarkerVisible)
+            {
+                return;
+            }
+            float x = originMarkerX;
+            float y = originMarkerY;
+            TimelineOriginMarkerGeometry geometry = originMarkerGeometry;
+            float arm = geometry.ArmHalfLength;
+            float halfThickness = geometry.StrokeHalfThickness;
+            float radius = geometry.DiamondRadius;
+            painter.fillColor = OriginMarkerColor;
+            painter.BeginPath();
+            painter.MoveTo(new Vector2(x - arm, y - halfThickness));
+            painter.LineTo(new Vector2(x + arm, y - halfThickness));
+            painter.LineTo(new Vector2(x + arm, y + halfThickness));
+            painter.LineTo(new Vector2(x - arm, y + halfThickness));
+            painter.ClosePath();
+            painter.Fill();
+
+            painter.BeginPath();
+            painter.MoveTo(new Vector2(x - halfThickness, y - arm));
+            painter.LineTo(new Vector2(x + halfThickness, y - arm));
+            painter.LineTo(new Vector2(x + halfThickness, y + arm));
+            painter.LineTo(new Vector2(x - halfThickness, y + arm));
+            painter.ClosePath();
+            painter.Fill();
+
+            painter.BeginPath();
+            painter.MoveTo(new Vector2(x, y - radius));
+            painter.LineTo(new Vector2(x + radius, y));
+            painter.LineTo(new Vector2(x, y + radius));
+            painter.LineTo(new Vector2(x - radius, y));
+            painter.ClosePath();
+            painter.Fill();
         }
 
         /// <summary>
@@ -1275,25 +1454,40 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
-            float coreLeft = Mathf.Floor(playheadX) + 0.5f;
+            // 固定模式直接取视口中心的静态像素几何，时间与 cameraZoom 都不参与；
+            // 自由模式仍按镜头倍率缩放。不要在绘制层再乘一次缩放，否则倍率变化会
+            // 每帧重画粗细/圆角，手柄与芯线也会朝不同方向偏移，看起来就是抖动。
+            TimelinePlayheadGeometry geometry = TimelineViewportNavigation.ResolvePlayheadGeometry(
+                playheadFixedToViewport, playheadX, bodyWidth, cameraZoom);
 
             // ── 芯线 ────────────────────────────────────────
             painter.fillColor = PlayheadCoreColor;
             painter.BeginPath();
-            painter.MoveTo(new Vector2(coreLeft, 0f));
-            painter.LineTo(new Vector2(coreLeft + PlayheadCoreWidth, 0f));
-            painter.LineTo(new Vector2(coreLeft + PlayheadCoreWidth, playheadHeight));
-            painter.LineTo(new Vector2(coreLeft, playheadHeight));
+            painter.MoveTo(new Vector2(geometry.CoreLeft, 0f));
+            painter.LineTo(new Vector2(geometry.CoreLeft + geometry.CoreWidth, 0f));
+            painter.LineTo(new Vector2(geometry.CoreLeft + geometry.CoreWidth, playheadHeight));
+            painter.LineTo(new Vector2(geometry.CoreLeft, playheadHeight));
             painter.ClosePath();
             painter.Fill();
 
             // ── 顶部手柄 ────────────────────────────────────
-            float handleLeft = Mathf.Floor(playheadX) - (PlayheadHandleWidth - PlayheadCoreWidth) * 0.5f;
             painter.fillColor = PlayheadHandleColor;
-            RoundRect(painter, handleLeft, 0f, PlayheadHandleWidth, PlayheadHandleHeight, 2.5f);
+            RoundRect(painter, geometry.HandleLeft, 0f, geometry.HandleWidth,
+                geometry.HandleHeight, geometry.CornerRadius);
             painter.Fill();
         }
         /// <summary>圆角矩形路径（只建路径，不 Fill —— 调用方决定描边还是填充）。</summary>
+        /// <summary>小到看不出圆角的块只画四条直边，避免为不可见的弧线细分路径。</summary>
+        private static void RectPath(Painter2D painter, float x, float y, float width, float height)
+        {
+            painter.BeginPath();
+            painter.MoveTo(new Vector2(x, y));
+            painter.LineTo(new Vector2(x + width, y));
+            painter.LineTo(new Vector2(x + width, y + height));
+            painter.LineTo(new Vector2(x, y + height));
+            painter.ClosePath();
+        }
+
         private static void RoundRect(Painter2D painter, float x, float y,
             float width, float height, float radius)
         {
@@ -1524,6 +1718,10 @@ namespace ADOFAIEditorStudio
                 tickLabels.Add(label);
             }
 
+            float zoom = Mathf.Max(0.001f, cameraZoom);
+            float labelWidth = 56f * zoom;
+            float labelHeight = 16f * zoom;
+            float fontSize = 10f * zoom;
             for (int i = 0; i < tickLabels.Count; i++)
             {
                 Label label = tickLabels[i];
@@ -1539,10 +1737,13 @@ namespace ADOFAIEditorStudio
                 {
                     label.style.display = DisplayStyle.Flex;
                 }
+                label.style.width = labelWidth;
+                label.style.height = labelHeight;
+                label.style.fontSize = fontSize;
                 label.text = tickTexts[i];
-                // 标签贴在齿标右边 3 像素、顶到标尺上沿下 1 像素 —— 和 uGUI 版同一个数。
-                label.style.left = tickXs[i] + 3f;
-                label.style.top = 1f;
+                // 标签贴在齿标右边 3 像素、顶到标尺上沿下 1 像素（随镜头缩放）。
+                label.style.left = tickXs[i] + 3f * zoom;
+                label.style.top = 1f * zoom;
             }
         }
 
@@ -1566,7 +1767,8 @@ namespace ADOFAIEditorStudio
             if (!float.IsNaN(rowCacheScroll)
                 && Mathf.Approximately(coord.VerticalScrollOffset, rowCacheScroll)
                 && Mathf.Approximately(stride, rowCacheStride)
-                && Mathf.Approximately(bodyHeight, rowCacheHeight))
+                && Mathf.Approximately(bodyHeight, rowCacheHeight)
+                && Mathf.Approximately(rulerHeight, rowCacheRulerHeight))
             {
                 return;
             }
@@ -1574,6 +1776,7 @@ namespace ADOFAIEditorStudio
             rowCacheScroll = coord.VerticalScrollOffset;
             rowCacheStride = stride;
             rowCacheHeight = bodyHeight;
+            rowCacheRulerHeight = rulerHeight;
 
             rowLineLayer.MarkDirtyRepaint();
             SyncRowLabels(coord, stride);
@@ -1582,23 +1785,30 @@ namespace ADOFAIEditorStudio
         /// <summary>每行底边一条横线，从视口左缘铺到右缘。</summary>
         private void DrawRowLines(Painter2D painter)
         {
-            if (rowCacheStride < 0f || bodyHeight <= RulerHeight)
+            if (rowCacheStride < 0f || bodyHeight <= rulerHeight)
             {
                 return;
             }
 
             float stride = rowCacheStride;
-            int first = Mathf.Max(0, Mathf.FloorToInt(rowCacheScroll / stride) - 1);
+            TimelineRowRange rows =
+                TimelineViewportNavigation.VisibleRowRange(rowCacheScroll, rulerHeight, bodyHeight, stride);
+            if (rows.IsEmpty)
+            {
+                return;
+            }
 
+            float lineWidth = Mathf.Max(0.1f, cameraZoom);
             painter.strokeColor = RowLineColor;
-            painter.lineWidth = 1f;
+            painter.lineWidth = lineWidth;
             painter.lineCap = LineCap.Butt;
             painter.BeginPath();
             bool any = false;
-            for (int row = first; ; row++)
+            for (int i = 0; i < rows.Count; i++)
             {
-                float y = RulerHeight + (row + 1) * stride - rowCacheScroll;
-                if (y <= RulerHeight)
+                int row = rows.FirstRow + i;
+                float y = rulerHeight + (row + 1f) * stride - rowCacheScroll;
+                if (y <= rulerHeight)
                 {
                     continue;
                 }
@@ -1606,9 +1816,8 @@ namespace ADOFAIEditorStudio
                 {
                     break;
                 }
-                // 半像素对齐，1px 线才不糊成两像素。
-                painter.MoveTo(new Vector2(0f, y - 0.5f));
-                painter.LineTo(new Vector2(bodyWidth, y - 0.5f));
+                painter.MoveTo(new Vector2(0f, y - lineWidth * 0.5f));
+                painter.LineTo(new Vector2(bodyWidth, y - lineWidth * 0.5f));
                 any = true;
             }
 
@@ -1620,7 +1829,7 @@ namespace ADOFAIEditorStudio
 
         /// <summary>
         /// 行号条上的数字。**池化**：滚动时每帧都换文字，删了重建会让主线程卡。
-        /// 数字从 1 起（人读的行号），内部行号仍是 0 起。
+        /// 原点上方行号为负，下方为正；上下都不钳边界。内部行号从 0 起，显示时加 1。
         /// </summary>
         private void SyncRowLabels(TimelineViewport coord, float stride)
         {
@@ -1629,20 +1838,20 @@ namespace ADOFAIEditorStudio
                 return;
             }
 
-            int first = Mathf.Max(0, Mathf.FloorToInt(coord.VerticalScrollOffset / stride));
-            int last = Mathf.Max(first, Mathf.FloorToInt(
-                (coord.VerticalScrollOffset + bodyHeight - RulerHeight) / stride));
-            int count = last - first + 1;
+            TimelineRowRange rows =
+                TimelineViewportNavigation.VisibleRowRange(coord.VerticalScrollOffset, rulerHeight, bodyHeight, stride);
+            int first = rows.FirstRow;
+            int count = rows.Count;
+            float zoom = Mathf.Max(0.001f, cameraZoom);
 
             while (rowLabels.Count < count)
             {
                 Label label = new Label(string.Empty);
                 label.name = "RowLabel" + rowLabels.Count;
                 label.style.position = Position.Absolute;
-                // 左边留 4、右边留 8（行号条宽 30，所以宽度 = 30 − 12）。
-                label.style.left = 4f;
-                label.style.width = EditorTimelineView.RowGutterWidth - 12f;
-                label.style.fontSize = 10f;
+                label.style.left = 4f * zoom;
+                label.style.width = rowGutterWidth - 12f * zoom;
+                label.style.fontSize = 10f * zoom;
                 label.style.color = UiTheme.Current.TextMuted;
                 label.style.unityTextAlign = TextAnchor.MiddleRight;
                 label.style.whiteSpace = WhiteSpace.NoWrap;
@@ -1664,10 +1873,13 @@ namespace ADOFAIEditorStudio
                     continue;
                 }
 
+                label.style.left = 4f * zoom;
+                label.style.width = rowGutterWidth - 12f * zoom;
+                label.style.fontSize = 10f * zoom;
                 int row = first + i;
-                float top = RulerHeight + row * stride - coord.VerticalScrollOffset;
+                float top = rulerHeight + row * stride - coord.VerticalScrollOffset;
                 float bottom = top + stride;
-                if (bottom <= RulerHeight + 0.5f)
+                if (bottom <= rulerHeight + 0.5f * zoom)
                 {
                     if (label.style.display != DisplayStyle.None)
                     {
@@ -1682,10 +1894,10 @@ namespace ADOFAIEditorStudio
                 }
 
                 // 上半截滚进标尺带时夹住，别让数字从标尺上面冒出来。
-                float clampedTop = Mathf.Max(top, RulerHeight);
+                float clampedTop = Mathf.Max(top, rulerHeight);
                 label.text = (row + 1).ToString();
                 label.style.top = clampedTop;
-                label.style.height = Mathf.Max(1f, bottom - clampedTop);
+                label.style.height = Mathf.Max(1f * zoom, bottom - clampedTop);
             }
         }
 
@@ -2288,7 +2500,7 @@ namespace ADOFAIEditorStudio
             int laneCount = EditorTimelineView.LaneCount;
             float lanesWidth = laneCount * laneSize + (laneCount - 1) * laneGap;
 
-            float width = bodyWidth;
+            float width = headerBarWidth;
             float zoomInX = width - 16f - stepSize;
             float zoomOutX = zoomInX - 4f - stepSize;
             float rewindX = zoomOutX - 16f - 32f;
@@ -2314,7 +2526,8 @@ namespace ADOFAIEditorStudio
         /// **必须由 EditorTimelineView 在重排时调** —— 拖时间轴高度会改视口尺寸，
         /// 不主动改就永远停在建它那一刻的大小（参数栏踩过同一个坑）。
         /// </summary>
-        internal void SetRect(float x, float y, float w, float h, float header)
+        internal void SetRect(float x, float y, float w, float h, float header, float zoom,
+            float headerBarLeft, float headerBarWidth)
         {
             if (root == null)
             {
@@ -2335,12 +2548,34 @@ namespace ADOFAIEditorStudio
                 headerHeight = header;
             }
 
+            zoom = TimelineViewportNavigation.ClampCameraZoom(zoom);
+            bool zoomChanged = !Mathf.Approximately(cameraZoom, zoom);
+            if (zoomChanged)
+            {
+                cameraZoom = zoom;
+                rulerHeight = TimelineViewport.DefaultRulerHeight * zoom;
+                rowGutterWidth = EditorTimelineView.RowGutterWidth * zoom;
+                rowCacheHeight = -1f;
+                rowCacheStride = -1f;
+                rowCacheRulerHeight = -1f;
+                dirty = true;
+                // 块文字/图标挂在独立 Label 层：它们按当前镜头字号和边距排版。
+                // 倍率变化当帧就重排，避免等下一次块重绑才追上。
+                SyncBlockDecorations();
+                if (blockLayer != null)
+                {
+                    blockLayer.MarkDirtyRepaint();
+                }
+            }
+
             bool sizeChanged = !Mathf.Approximately(bodyWidth, w)
                 || !Mathf.Approximately(bodyHeight, h);
             bodyWidth = w;
             bodyHeight = h;
             bodyLeft = x;
             bodyTop = y;
+            this.headerBarLeft = headerBarLeft;
+            this.headerBarWidth = Mathf.Max(0f, headerBarWidth);
 
             root.style.left = x;
             root.style.top = y;
@@ -2359,23 +2594,23 @@ namespace ADOFAIEditorStudio
             FollowHeader(jumpLayer);
             LayoutHeaderReadouts();
 
-            // **行号条跟着视口走**：贴在视口左边，宽 30、高与视口一致。
+            // **行号条跟着视口走**：贴在视口左边，宽度随镜头倍率，高与视口一致。
             // 每次 SetRect 都写（拖时间轴高度时 `y` 会变），不放进下面的
             // 尺寸变化分支。它挂在窗口层，所以坐标是画布级绝对值。
             if (rowGutterLayer != null)
             {
-                rowGutterLayer.style.left = x - EditorTimelineView.RowGutterWidth;
+                rowGutterLayer.style.left = x - rowGutterWidth;
                 rowGutterLayer.style.top = y;
-                rowGutterLayer.style.width = EditorTimelineView.RowGutterWidth;
+                rowGutterLayer.style.width = rowGutterWidth;
                 rowGutterLayer.style.height = h;
             }
 
-            if (!sizeChanged)
+            if (!sizeChanged && !zoomChanged)
             {
                 return;
             }
 
-            // 高度变了，可见行数就变了。把行号缓存作废，让下一帧强制重算。
+            // 高度或镜头倍率变了，可见行数和尺寸就变了。把行号缓存作废，让下一帧强制重算。
             rowCacheHeight = -1f;
             if (rowLineLayer != null)
             {
@@ -2399,6 +2634,19 @@ namespace ADOFAIEditorStudio
             {
                 rulerLayer.MarkDirtyRepaint();
             }
+            if (zoomChanged)
+            {
+                if (snapGuideLayer != null)
+                {
+                    snapGuideLayer.MarkDirtyRepaint();
+                }
+                // 固定模式的手柄/芯线尺寸是屏幕像素，不随倍率变化，镜头缩放触发的重画
+                // 对它没有意义；让它在倍率动画期间保持完全不动。
+                if (playheadLayer != null && !playheadFixedToViewport)
+                {
+                    playheadLayer.MarkDirtyRepaint();
+                }
+            }
         }
         /// <summary>
         /// 把标题行那一条带子挪到视口正上方。四个层共用同一套坐标，别分开写。
@@ -2409,9 +2657,9 @@ namespace ADOFAIEditorStudio
             {
                 return;
             }
-            element.style.left = bodyLeft;
+            element.style.left = headerBarLeft;
             element.style.top = bodyTop - headerHeight;
-            element.style.width = bodyWidth;
+            element.style.width = headerBarWidth;
             element.style.height = headerHeight;
         }
 
@@ -2442,6 +2690,7 @@ namespace ADOFAIEditorStudio
             rowCacheScroll = float.NaN;
             rowCacheStride = -1f;
             rowCacheHeight = -1f;
+            rowCacheRulerHeight = -1f;
             gridLayer = null;
             tickLayer = null;
             labelLayer = null;

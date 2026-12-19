@@ -67,6 +67,7 @@ namespace ADOFAIEditorStudio
             keys.RightArrow = Input.GetKeyDown(KeyCode.RightArrow);
             keys.UpArrow = Input.GetKeyDown(KeyCode.UpArrow);
             keys.DownArrow = Input.GetKeyDown(KeyCode.DownArrow);
+            keys.End = Input.GetKeyDown(KeyCode.End);
 
             keys.PencilActive = timeline != null && timeline.IsPencilModeActive;
             keys.ModuleSelected = timeline != null && timeline.HasSelectedModule;

@@ -725,12 +725,12 @@ namespace ADOFAIEditorStudio.Preview
                 PreviewEventSnapshot snapshot = new PreviewEventSnapshot(levelEvent, currentSequence);
                 snapshot.StartTime = CalculateEventStartTime(snapshot);
                 snapshot.Duration = CalculateEventDuration(snapshot);
-                // `MoveDecorations` 的可见性/不透明度是「最后一条已开始事件
-                // 说了算」，对起始时间的几十毫秒偏差最敏感 —— 优先用原版
-                // `ffxPlusBase.startTime` 的烘焙值（见字段说明）。
+                // 所有效果共用原版 `ffxPlusBase.startTime`。同一时刻的相机切到
+                // 远端、装饰物恢复可见等动作必须落在同一个双精度时间上；一边
+                // 用烘焙值、一边用浮点公式，差出的微秒足以让定格帧取到透明态。
+                // 例如 1045 格的相机切换与装饰物透明度就是同一个时间点。
                 double bakedStart;
-                if (levelEvent.eventType == LevelEventType.MoveDecorations
-                    && TryTakeBakedStartTime(levelEvent, out bakedStart))
+                if (TryTakeBakedStartTime(levelEvent, out bakedStart))
                 {
                     snapshot.StartTime = bakedStart;
                 }
@@ -820,10 +820,10 @@ namespace ADOFAIEditorStudio.Preview
                     expanded.StartTime = Mathf.Max(0f, Convert.ToSingle(targetEntryTime)
                         + degrees / 180f * 60f / GetFloorBpm(floors[targetFloor]));
                     // 展开副本的顺序与 `plusEffects` 里同一事件的连续效果对齐，
-                    // 所以游标取到的就是这条副本原版烤出来的时间。
+                    // 所以游标取到的就是这条副本原版烤出来的时间。每个副本都
+                    // 独立消费，相机切换和装饰物恢复不能串用另一条副本的时间。
                     double expandedBaked;
-                    if (levelEvent.eventType == LevelEventType.MoveDecorations
-                        && TryTakeBakedStartTime(levelEvent, out expandedBaked))
+                    if (TryTakeBakedStartTime(levelEvent, out expandedBaked))
                     {
                         expanded.StartTime = expandedBaked;
                     }

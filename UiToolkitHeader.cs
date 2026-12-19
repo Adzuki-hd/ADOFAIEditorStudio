@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using ADOFAIEditorStudio.Ui;
 using UnityEngine;
@@ -583,6 +583,7 @@ namespace ADOFAIEditorStudio
             float x = MenuButtonInset;
             x = AddMenuButton(band, "文件", x, true);
             x = AddMenuButton(band, "工程", x, true);
+            x = AddMenuButton(band, "视图", x, true);
             AddMenuButton(band, "设置", x, false);
         }
 
@@ -711,7 +712,9 @@ namespace ADOFAIEditorStudio
             // 条目内容**每次打开都重算**（可用性、勾选状态只读模式一变就变）。
             // 只有几条，重建比「逐条改标记」更不容易漏。
             List<MenuEntry> entries = string.Equals(name, "文件", StringComparison.Ordinal)
-                ? FileMenuEntries() : ProjectMenuEntries();
+                ? FileMenuEntries()
+                : (string.Equals(name, "视图", StringComparison.Ordinal)
+                    ? ViewMenuEntries() : ProjectMenuEntries());
             RebuildDropdown(dropdown, entries);
 
             dropdownLayer.style.display = DisplayStyle.Flex;
@@ -951,9 +954,48 @@ namespace ADOFAIEditorStudio
                     Action = delegate { overlay.MenuResetTimelineLayout(); } },
                 new MenuEntry { Label = "保存工程", SeparatorBefore = true, EnabledWhen = edit,
                     Action = delegate { overlay.MenuSaveProject(); } },
-                new MenuEntry { Label = "写回 actions 顺序", EnabledWhen = edit,
-                    Action = delegate { overlay.MenuWriteActionOrder(); } },
                 new MenuEntry { Label = "另存工程（开发中）", Placeholder = true },
+            };
+        }
+
+        private List<MenuEntry> ViewMenuEntries()
+        {
+            Func<bool> available = delegate { return overlay != null && overlay.TimelineView != null; };
+            return new List<MenuEntry>
+            {
+                new MenuEntry
+                {
+                    Label = "放大",
+                    EnabledWhen = available,
+                    Action = delegate { overlay.MenuZoomTimeline(1.25f); },
+                },
+                new MenuEntry
+                {
+                    Label = "缩小",
+                    EnabledWhen = available,
+                    Action = delegate { overlay.MenuZoomTimeline(0.8f); },
+                },
+                new MenuEntry
+                {
+                    Label = "缩放复位（100%）",
+                    EnabledWhen = available,
+                    Action = delegate { overlay.MenuResetTimelineZoom(); },
+                },
+                new MenuEntry
+                {
+                    Label = "定位到播放头",
+                    Shortcut = "Ctrl+K",
+                    SeparatorBefore = true,
+                    EnabledWhen = available,
+                    Action = delegate { overlay.MenuLocateTimelinePlayhead(); },
+                },
+                new MenuEntry
+                {
+                    Label = "回原点",
+                    Shortcut = "Ctrl+End",
+                    EnabledWhen = available,
+                    Action = delegate { overlay.MenuReturnToOrigin(); },
+                },
             };
         }
 

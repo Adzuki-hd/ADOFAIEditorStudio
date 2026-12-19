@@ -177,6 +177,15 @@ namespace ADOFAIEditorStudio.Preview.Timeline
             return true;
         }
 
+        /// <summary>
+        /// 动画格每帧都要重写：原生效果会在求值之后覆盖变换，缓存值相等
+        /// 并不能证明场景里现在还是那一份姿态。
+        /// </summary>
+        internal static bool MustWritePose(bool hasAnyEvent, bool hasLastPose, bool sameAsLastPose)
+        {
+            return hasAnyEvent || !hasLastPose || !sameAsLastPose;
+        }
+
         /// <summary>所有通道排序。加完事件后调一次。</summary>
         internal void Sort()
         {

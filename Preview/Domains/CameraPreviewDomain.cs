@@ -57,6 +57,14 @@ namespace ADOFAIEditorStudio.Preview.Domains
             internal float Zoom;
             internal int Floor;
 
+            /// <summary>
+            /// 这条事件在谱面事件数组里的序号（同刻排序的第三级）。
+            /// 原生 `scrVfxPlus` 走 `PrepVfx` 按格号铺出来的 `effects`，
+            /// 同格内才是 `plusEffects` 的创建顺序 —— 所以同刻时格号、
+            /// 再同格时书写顺序决定谁最后生效。见 `PreviewEventOrder`。
+            /// </summary>
+            internal int Order;
+
             public double Start
             {
                 get { return StartTime; }
@@ -215,6 +223,18 @@ namespace ADOFAIEditorStudio.Preview.Domains
             tileSize = context.TileSize;
 
             // 新会话从没有平移的状态开始，所以视图打开时就在谱面说的位置。
+            //
+            // **视图锁必须在这里自己读设置。** 以前 `PositionLocked` 只由 uGUI
+            // 时间轴建界面时推过来（`EditorTimelineView` 里那句
+            // `ApplyPreviewPositionLock`）。换成 UI Toolkit 时间轴之后那条路
+            // 不再跑，于是设置里显示「已锁」、`positionLocked` 却一直是 false。
+            // 后果不是「多了一点平移」：`ApplyCamera` 会把**任何别的写入者**
+            // 造成的 transform 变化累加进 `userPan`（原生 `ffxCameraPlus`
+            // 的 Tile 分支会调 `cam.SetToFreeMode()`，把 localPosition 清零），
+            // 然后每帧把它叠在 `world` 上 —— 相机的绝对位置被抵消掉，
+            // 只剩每帧的差量在动，表现就是「位置被固定住、不再跟随」。
+            // 锁的语义是「用户不许拖视图」，不该依赖某个界面实现顺手同步。
+            PositionLocked = Main.Settings != null && Main.Settings.LockPreviewPosition;
             userPan = Vector2.zero;
             lastWrittenLocalValid = false;
 
@@ -275,11 +295,22 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     Rotation = context.GetValue(levelEvent, "rotation", 0f),
                     HasZoom = context.IsPropertyEnabled(levelEvent, "zoom"),
                     Zoom = context.GetValue(levelEvent, "zoom", defaultZoom * 100f) / 100f,
-                    Floor = levelEvent.Floor
+                    Floor = levelEvent.Floor,
+                    Order = levelEvent.Sequence
                 });
 
             }
-            PreviewStableSort.Sort(keyframes, (left, right) => left.StartTime.CompareTo(right.StartTime));
+            // **同刻的先后必须走原生口径。** 以前这里只按 `StartTime` 排，
+            // 两条数学上同一瞬间的事件会被浮点噪声（1e-13）决定先后，
+            // 于是「谁最后生效」在两次会话里都可能不一样。实例（本谱
+            // 576/577 格）：576 是 90° 短格，它上面那条 `relativeTo: Tile`
+            // 的 `angleOffset: 90` 正好等于 577 格入场那一刻；原生同一帧里
+            // 按格号先跑 Tile、再跑 Player，AES 却可能反过来 —— 反过来的话
+            // 相机被 Tile 钉在 576 格，整段「位置不跟随」，只有旋转照常。
+            // 作者把 90 改成 89.9 就好，正是这条时间相等被判反的症状。
+            PreviewStableSort.Sort(keyframes, (left, right) => PreviewEventOrder.Compare(
+                left.StartTime, left.Floor, left.Order,
+                right.StartTime, right.Floor, right.Order));
 
             // **跟随递推和逐帧求值必须用同一个式子，一格都不许差。**
             //
@@ -609,28 +640,23 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 return time;
             }
 
-            // 定格到**哪一张**：最近一条"位置不是远端"的关键帧的起始时刻。
-            //
-            // 这里不能用"上一次采样到的正常帧"。预览一帧要 25–30ms，比这段
-            // 谱面的正常窗口（5° = 17.5ms）还长，靠采样会整轮漏掉 —— 漏一轮就
-            // 卡一下，这正是「稳定掉帧一会突然卡一会」的来源。改成按关键帧
-            // 自己排的时间来定，跟帧率无关，每一轮的时长都是恒定的。
-            float anchor = FindHoldAnchorTime(time);
-            if (float.IsNaN(anchor) || time - anchor > HoldWindowSeconds)
+            // 定格到远端事件开始前最后一个 float。正常窗口里的关键帧和动画
+            // 已经演到窗口末端；返回到正常窗口起点会让时间倒退，画面像回弹。
+            float boundary = FindHoldBoundaryTime(time);
+            if (float.IsNaN(boundary) || time - boundary > HoldWindowSeconds)
             {
                 return time;
             }
 
-            return anchor;
+            return boundary;
         }
 
         /// <summary>
-        /// 找出 `time` 之前最近一条**位置不是远端**的相机关键帧的时刻。
-        ///
-        /// 判据只看关键帧自己写的 `position`（逐轴、容忍 NaN 分量），不看解算后的
-        /// 世界位置 —— 这一步每帧都要跑，不能对每个候选再做一次全量通道求值。
+        /// 找出当前远端状态开始前的边界：最近一条正常位置关键帧之后、
+        /// 第一条明确把相机甩到远端的已开始关键帧。返回严格早于它起点的 float，
+        /// 这样起点处的远端/透明事件不会进入定格帧，而正常窗口的末值已经在求值。
         /// </summary>
-        private float FindHoldAnchorTime(float time)
+        private float FindHoldBoundaryTime(float time)
         {
             int index = -1;
             for (int i = 0; i < keyframes.Count; i++)
@@ -646,6 +672,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 return float.NaN;
             }
 
+            int lastNormal = -1;
             for (int i = index; i >= 0 && index - i <= 40; i--)
             {
                 CameraKeyframe keyframe = keyframes[i];
@@ -654,30 +681,48 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     break;
                 }
 
-                // 只看**这一条真的写了的轴**。`position: [null, null]` 那种
-                // （只改旋转 / 缩放的事件）一个轴都没写，它的相机位置是继承来的，
-                // 拿它当锚点会把锚定在远端状态上 —— 结果还是黑。
-                Vector2 probe = keyframe.Position;
-                bool wroteAxis = false;
-                bool farAxis = false;
-                if (!float.IsNaN(probe.x))
+                // 只看真的启用了位置且至少写了一个有限轴的事件。
+                // 纯旋转/缩放事件的 Position 是零点，不能拿它当正常锚点。
+                if (WritesFinitePositionAxis(keyframe) && !WritesFarPosition(keyframe))
                 {
-                    wroteAxis = true;
-                    farAxis |= Mathf.Abs(probe.x) > HoldDistance;
+                    lastNormal = i;
+                    break;
                 }
-                if (!float.IsNaN(probe.y))
+            }
+            if (lastNormal < 0)
+            {
+                return float.NaN;
+            }
+
+            for (int i = lastNormal + 1; i <= index; i++)
+            {
+                CameraKeyframe keyframe = keyframes[i];
+                if (!WritesFinitePositionAxis(keyframe) || !WritesFarPosition(keyframe))
                 {
-                    wroteAxis = true;
-                    farAxis |= Mathf.Abs(probe.y) > HoldDistance;
+                    continue;
                 }
 
-                if (wroteAxis && !farAxis)
+                float boundary = FrameHoldBoundary.TimeBefore(keyframe.StartTime);
+                if (!float.IsNaN(boundary) && time - boundary <= HoldWindowSeconds)
                 {
-                    return (float)keyframe.StartTime;
+                    return boundary;
                 }
             }
 
             return float.NaN;
+        }
+
+        private static bool WritesFinitePositionAxis(CameraKeyframe keyframe)
+        {
+            return keyframe.HasPosition
+                && (!float.IsNaN(keyframe.Position.x) || !float.IsNaN(keyframe.Position.y));
+        }
+
+        private static bool WritesFarPosition(CameraKeyframe keyframe)
+        {
+            Vector2 probe = keyframe.Position;
+            return (!float.IsNaN(probe.x) && Mathf.Abs(probe.x) > HoldDistance)
+                || (!float.IsNaN(probe.y) && Mathf.Abs(probe.y) > HoldDistance);
         }
 
         /// <summary>

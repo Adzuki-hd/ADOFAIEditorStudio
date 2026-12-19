@@ -40,7 +40,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
         private struct DisableTrigger
         {
-            internal float Time;
+            internal double Time;
             internal Filter Filter;
         }
 
@@ -129,7 +129,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
                     {
                         disableTriggers.Add(new DisableTrigger
                         {
-                            Time = (float)pair.Value[i].Start,
+                            Time = pair.Value[i].Start,
                             Filter = pair.Key
                         });
                     }
@@ -144,31 +144,26 @@ namespace ADOFAIEditorStudio.Preview.Domains
         }
 
         /// <summary>
-        /// 当某个 disableOthers 事件把这个滤镜关掉、之后
-        /// 又没有任何东西把它打开时，为 true。
-        ///
-        /// 原生是在触发那一刻命令式地做这件事（它会禁用其他每一个
-        /// 组件），所以从绝对时间重建它，就等于问：在这个滤镜
-        /// 自己最后一个事件之后，有没有发生过这样的触发——
-        /// 它自己更晚的事件会把它重新打开，谱面就是靠这个把滤镜再开的。
+        /// 当某个 disableOthers 事件把这个滤镜关掉、之后又没有任何东西把它打开时，
+        /// 为 true。触发时间是原生 double：压成 float 会向下舍入，可能在真正开始前
+        /// 就关闭其他滤镜；同刻事件也必须按精确起点比较。
         /// </summary>
-        private bool IsSuppressedByAnother(Filter filter, float time, float ownLastEventTime)
+        private bool IsSuppressedByAnother(Filter filter, double time, double ownLastEventTime)
         {
             for (int i = disableTriggers.Count - 1; i >= 0; i--)
             {
                 DisableTrigger trigger = disableTriggers[i];
-                if (trigger.Time > time)
-                {
-                    continue;
-                }
                 if (trigger.Filter == filter)
                 {
                     continue;
                 }
 
-                // 触发是按时间排好的，所以这是可能生效的最近一次。
-                // 是否胜出，取决于对这个滤镜来说哪个更靠后。
-                return trigger.Time > ownLastEventTime;
+                // 触发按原生时间排序：这是尚未越过当前帧的最近一次。
+                if (trigger.Time <= time)
+                {
+                    return Preview.FilterTriggerTiming.Suppresses(
+                        trigger.Time, ownLastEventTime, time);
+                }
             }
 
             return false;
@@ -218,7 +213,7 @@ namespace ADOFAIEditorStudio.Preview.Domains
 
                 // 谱面别处的某个 disableOthers 事件会把这个滤镜关掉，
                 // 直到有东西再次指向它为止。
-                if (IsSuppressedByAnother(pair.Key, frame.Time, (float)current.Start))
+                if (IsSuppressedByAnother(pair.Key, frame.Time, current.Start))
                 {
                     component.enabled = false;
                     continue;

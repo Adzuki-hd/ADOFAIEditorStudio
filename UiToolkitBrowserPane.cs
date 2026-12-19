@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
 using ADOFAI;
@@ -2012,6 +2012,33 @@ namespace ADOFAIEditorStudio
         /// 现在缩略图元素常驻、只切 `display` 和 `backgroundImage`，
         /// 这段每 0.12 秒跑一次，几十上百张也只是比一下引用。
         /// </summary>
+        /// <summary>
+        /// 这些卡片是常驻的真实元素，<see cref="MediaCardView.Applied"/> 持有贴图直到整批重建。
+        /// 缓存淘汰前必须问这里；只看旧的 uGUI 池会误以为 981 张图都没人用，销毁后补图又再次淘汰。
+        /// </summary>
+        private bool IsMediaPageVisible()
+        {
+            return root != null && overlay != null && overlay.IsVisible
+                && overlay.CurrentBrowserTabIndex() == 1;
+        }
+
+        internal bool IsMediaThumbnailKeyBound(string key)
+        {
+            if (!IsMediaPageVisible() || string.IsNullOrWhiteSpace(key))
+            {
+                return false;
+            }
+            for (int i = 0; i < mediaCards.Count; i++)
+            {
+                if (string.Equals(EditorStudioOverlay.GetMediaThumbnailKey(mediaCards[i].Item), key,
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private void SyncMediaThumbnails()
         {
             if (overlay == null || mediaCards.Count == 0)
@@ -2200,11 +2227,15 @@ namespace ADOFAIEditorStudio
 
 
             SyncDecorations();
-            SyncMedia();
-            // **缩略图要在 SyncMedia 之后单独补。**
-            // `SyncMedia` 只在"内容指纹变了"时重建卡片，而缩略图是解出来
-            // 之后才有的，指纹不会因为这件事变 —— 不单独补就永远不显示。
-            SyncMediaThumbnails();
+            if (IsMediaPageVisible())
+            {
+                SyncMedia();
+                // **缩略图要在 SyncMedia 之后单独补。**
+                // `SyncMedia` 只在"内容指纹变了"时重建卡片，而缩略图是解出来
+                // 之后才有的，指纹不会因为这件事变 —— 不单独补就永远不显示。
+                // 页签切回媒体时下一次轮询立即补齐，隐藏时 Queue 与解码都由别处停掉。
+                SyncMediaThumbnails();
+            }
             TickMediaDrag();
         }
 

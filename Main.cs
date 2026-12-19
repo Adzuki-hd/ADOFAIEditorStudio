@@ -408,23 +408,14 @@ namespace ADOFAIEditorStudio
         public bool SnapTimelineDrag = true;
 
         /// <summary>
-        /// **自动按同格行号重排 `actions` 顺序**（默认开启）。
+        /// **已废弃：时间轴布局不再改写谱面 actions 顺序。**
         ///
-        /// 开启时：时间轴上改了行号（拖块上下 / 键盘移行 / 模块推挤）之后，
-        /// 立刻把内存里的 `levelData.levelEvents` 按「同格内行号升序」重排一次。
-        /// 这样保存谱面时文件里的顺序就等于时间轴看到的上下顺序 ——
-        /// 不用再手动点「写回 actions 顺序」。
-        ///
-        /// **只重排同格内**：跨格顺序对游戏无影响（`ApplyEventsToFloors` 按 floor
-        /// 分桶），而且游戏存盘时 `LevelData.Encode` 的 `OrderBy(floor)` 会把它抹掉。
-        ///
-        /// 关掉 = 内存顺序保持文件原样，改行号只影响排版、不影响谱面。
-        ///
-        /// ⚠ 已知牵扯：**自动装箱 / 缩放重排也会改行号**，所以开启时打开谱面、
-        /// 缩放时间轴都可能让顺序跟着变。这两处属于「排版」范畴，
-        /// 等排版重置功能对齐之后再收细（见 `时间轴重构进度.md`）。
+        /// 同格内 actions 的先后是作曲语义（同 tag 的后写事件会覆盖前写事件），
+        /// 行号只负责排版。旧版本默认开启自动重排，曾把自动装箱、缩放、撤销和
+        /// 重置排版后的谱面内存顺序改掉；旧 Settings.xml 里的 true 现在也不再读取。
+        /// 保留这个序列化字段只为兼容旧设置文件。
         /// </summary>
-        public bool AutoActionOrder = true;
+        public bool AutoActionOrder = false;
 
         public float TimelineHeight = 292f;
         public float TimelineRowHeight = 30f;

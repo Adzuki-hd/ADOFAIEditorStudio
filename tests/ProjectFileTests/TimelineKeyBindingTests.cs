@@ -179,13 +179,11 @@ namespace ADOFAIEditorStudio.Tests
 
         private static void TestViewKeysNeedPointerInside()
         {
+            // Ctrl+0 / Ctrl+= / Ctrl+- 与滚轮、拖动共用同一个镜头倍率。
             TimelineKeySnapshot keys = Snapshot();
             keys.Control = true;
             keys.Zero = true;
-            List<TimelineKeyAction> actions = Resolve(keys);
-            Expect(actions, TimelineKeyAction.ZoomReset, "Ctrl+0 = 缩放复位");
-            Program.Check(TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.ZoomReset),
-                "缩放复位归时间轴");
+            Expect(Resolve(keys), TimelineKeyAction.ZoomReset, "Ctrl+0 = 缩放复位");
 
             keys = Snapshot();
             keys.Control = true;
@@ -214,6 +212,29 @@ namespace ADOFAIEditorStudio.Tests
 
             keys = Snapshot();
             keys.Control = true;
+            keys.End = true;
+            List<TimelineKeyAction> origin = Resolve(keys);
+            Program.Check(origin.Count == 1 && origin[0] == TimelineKeyAction.ReturnToOrigin,
+                "Ctrl+End = 回原点，且只产生这一个动作");
+
+            keys = Snapshot();
+            keys.End = true;
+            ExpectEmpty(Resolve(keys), "单独按 End 不触发回原点");
+
+            keys = Snapshot();
+            keys.Control = true;
+            keys.End = true;
+            keys.PointerInsideTimeline = false;
+            ExpectEmpty(Resolve(keys), "指针不在时间轴上时 Ctrl+End 不触发回原点");
+
+            keys = Snapshot();
+            keys.Control = true;
+            keys.End = true;
+            keys.TextInputFocused = true;
+            ExpectEmpty(Resolve(keys), "输入框占用键盘时 Ctrl+End 不触发回原点");
+
+            keys = Snapshot();
+            keys.Control = true;
             keys.RightArrow = true;
             Expect(Resolve(keys), TimelineKeyAction.MoveSelectionRight, "Ctrl+右 = 挪后一格");
 
@@ -232,7 +253,7 @@ namespace ADOFAIEditorStudio.Tests
             keys.PointerInsideTimeline = false;
             keys.Control = true;
             keys.Zero = true;
-            ExpectEmpty(Resolve(keys), "指针不在时间轴上时 Ctrl+0 不产生动作");
+            ExpectEmpty(Resolve(keys), "指针不在时间轴上时 Ctrl+0 不触发缩放复位");
 
             keys = Snapshot();
             keys.PointerInsideTimeline = false;
@@ -245,21 +266,37 @@ namespace ADOFAIEditorStudio.Tests
         {
             // 视图那一族是 else-if 链：一次按键只能落一个分支。
             TimelineKeySnapshot keys = Snapshot();
-            keys.Control = true;
-            keys.Zero = true;
+            keys.Alt = true;
             keys.Plus = true;
             keys.Minus = true;
             List<TimelineKeyAction> actions = Resolve(keys);
             Program.Check(actions.Count == 1, "互斥的视图键只产生一个动作");
-            Expect(actions, TimelineKeyAction.ZoomReset, "Ctrl+0 排在最前，优先于放大");
+            Expect(actions, TimelineKeyAction.RowHeightUp, "Alt+加号排在 Alt+减号前面");
 
             keys = Snapshot();
             keys.Control = true;
+            keys.Zero = true;
             keys.Plus = true;
             keys.Minus = true;
             actions = Resolve(keys);
-            Program.Check(actions.Count == 1, "放大与缩小同按只产生一个");
-            Expect(actions, TimelineKeyAction.ZoomIn, "放大排在缩小前面");
+            Program.Check(actions.Count == 1 && actions[0] == TimelineKeyAction.ZoomReset,
+                "缩放键同按只产生复位，优先级 0 → 加 → 减");
+            keys.Zero = false;
+            actions = Resolve(keys);
+            Program.Check(actions.Count == 1 && actions[0] == TimelineKeyAction.ZoomIn,
+                "加号与减号同按时放大优先");
+            keys.Plus = false;
+            actions = Resolve(keys);
+            Program.Check(actions.Count == 1 && actions[0] == TimelineKeyAction.ZoomOut,
+                "只按 Ctrl+- 时缩小");
+
+            keys = Snapshot();
+            keys.Control = true;
+            keys.LeftArrow = true;
+            keys.RightArrow = true;
+            actions = Resolve(keys);
+            Program.Check(actions.Count == 1, "左移与右移同按只产生一个");
+            Expect(actions, TimelineKeyAction.MoveSelectionLeft, "左移排在右移前面");
         }
 
         // ------------------------------------------------------------ 播放桥那一族
@@ -367,6 +404,14 @@ namespace ADOFAIEditorStudio.Tests
                 "只存排版归时间轴执行");
             Program.Check(TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.RowHeightUp),
                 "行高归时间轴执行");
+            Program.Check(TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.ZoomReset),
+                "缩放复位归时间轴执行");
+            Program.Check(TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.ZoomIn),
+                "放大归时间轴执行");
+            Program.Check(TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.ZoomOut),
+                "缩小归时间轴执行");
+            Program.Check(TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.ReturnToOrigin),
+                "回原点归时间轴执行，播放桥不重复处理");
             Program.Check(!TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.SaveProject),
                 "存谱面归播放桥执行");
             Program.Check(!TimelineKeyBinding.OwnedByTimeline(TimelineKeyAction.Undo),

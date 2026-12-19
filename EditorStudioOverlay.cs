@@ -892,7 +892,7 @@ namespace ADOFAIEditorStudio
         /// </summary>
         internal bool IsLoadingScreenShowing
         {
-            get { return mediaPreloading && loadingScreen != null && loadingScreen.IsShowing; }
+            get { return loadingScreen != null && loadingScreen.IsShowing; }
         }
 
         /// <summary>
@@ -1426,6 +1426,39 @@ namespace ADOFAIEditorStudio
         /// **这是破坏性的**（玩家摆好的位置会没），所以做之前重新载一次工程表
         /// 是反的 —— 这里直接清空表再强制重排。
         /// </summary>
+        internal void MenuReturnToOrigin()
+        {
+            if (timelineView != null)
+            {
+                timelineView.ReturnToOrigin();
+            }
+        }
+
+        internal void MenuZoomTimeline(float factor)
+        {
+            if (timelineView != null)
+            {
+                timelineView.ZoomAtCenter(factor);
+            }
+        }
+
+        internal void MenuResetTimelineZoom()
+        {
+            if (timelineView != null)
+            {
+                timelineView.ResetCameraZoom();
+                SetTransientStatus("时间轴缩放已复位到 100%", 2f);
+            }
+        }
+
+        internal void MenuLocateTimelinePlayhead()
+        {
+            if (timelineView != null)
+            {
+                timelineView.LocateToPlayhead();
+            }
+        }
+
         internal void MenuResetTimelineLayout()
         {
             if (Timeline != null)
@@ -1435,26 +1468,6 @@ namespace ADOFAIEditorStudio
             SetTransientStatus("时间轴排版已重置为自动排列");
         }
 
-        /// <summary>
-        /// 「写回 actions 顺序」：把时间轴同格内的行号顺序写进谱面文件。
-        ///
-        /// **这会改 `.adofai` 本身**，和「保存工程」（只写 `.aesprj`）不是一回事。
-        /// 写之前由 `ChartActionWriter` 自动备份到同目录的 `.bak-<时间戳>`。
-        /// </summary>
-        internal void MenuWriteActionOrder()
-        {
-            if (Timeline == null)
-            {
-                SetTransientStatus("时间轴还没就绪");
-                return;
-            }
-            string error = Timeline.WriteActionOrderInteractive();
-            SetTransientStatus(string.IsNullOrEmpty(error)
-                ? "已按时间轴行号重排谱面 actions（原文件已备份）"
-                : "写回没做成：" + error);
-        }
-
-        /// <summary>「保存工程」：按约定路径写 `.aesprj`。</summary>
         /// <summary>
         /// 关游戏（或卸载 mod）前自动存一份布局。**没有未保存改动时什么都不做。**
         ///
@@ -2064,9 +2077,6 @@ namespace ADOFAIEditorStudio
             // 「布局还没存」那扇窗同理 —— 答复决定要不要真的关掉/切模式。
             UpdateConfirmSave();
 
-            // 加载页：画预载进度，铺完自己收掉。
-            UpdateMediaPreload();
-
             // 打开工作台时"落到原生选中格"的待办，落地一次就撤。
             if (layoutRefreshPending > 0)
             {
@@ -2491,6 +2501,7 @@ namespace ADOFAIEditorStudio
             float x = 18f;
             x = AddMenuButton(parent, "文件", x, y, FileMenuEntries());
             x = AddMenuButton(parent, "工程", x, y, ProjectMenuEntries());
+            x = AddMenuButton(parent, "视图", x, y, ViewMenuEntries());
             // 「偏好」已经并进设置窗口的左侧列表，这里的菜单按钮不再保留。
             // 「设置」不再是下拉：点一下直接开窗口（用户 2026-10-26 的要求）。
             AddMenuButton(parent, "设置", x, y, OpenSettingsWindow);
@@ -2801,9 +2812,26 @@ namespace ADOFAIEditorStudio
                     Action = delegate { MenuResetTimelineLayout(); } },
                 new MenuEntry { Label = "保存工程", SeparatorBefore = true, EnabledWhen = edit,
                     Action = delegate { MenuSaveProject(); } },
-                new MenuEntry { Label = "写回 actions 顺序", EnabledWhen = edit,
-                    Action = delegate { MenuWriteActionOrder(); } },
                 new MenuEntry { Label = "另存工程（开发中）", Placeholder = true },
+            };
+        }
+
+        private System.Collections.Generic.List<MenuEntry> ViewMenuEntries()
+        {
+            System.Func<bool> available = delegate { return timelineView != null; };
+            return new System.Collections.Generic.List<MenuEntry>
+            {
+                new MenuEntry { Label = "放大", EnabledWhen = available,
+                    Action = delegate { MenuZoomTimeline(1.25f); } },
+                new MenuEntry { Label = "缩小", EnabledWhen = available,
+                    Action = delegate { MenuZoomTimeline(0.8f); } },
+                new MenuEntry { Label = "缩放复位（100%）", EnabledWhen = available,
+                    Action = delegate { MenuResetTimelineZoom(); } },
+                new MenuEntry { Label = "定位到播放头", Shortcut = "Ctrl+K",
+                    SeparatorBefore = true, EnabledWhen = available,
+                    Action = delegate { MenuLocateTimelinePlayhead(); } },
+                new MenuEntry { Label = "回原点", Shortcut = "Ctrl+End", EnabledWhen = available,
+                    Action = delegate { MenuReturnToOrigin(); } },
             };
         }
 
@@ -3560,9 +3588,10 @@ namespace ADOFAIEditorStudio
             "",
             "<color=#4A525F>────────────────────────────────────────────────────────</color>",
             "",
-            "<b># 已知问题</b>",
-            "<nobr>· <color=#8B98A8>固定播放头模式下无法点击上方标尺</color>，请用 Shift + 滚轮，</nobr>",
-            "<nobr>  或切到自由播放头模式。</nobr>",
+            "<b># 固定播放头</b>",
+            "<nobr>· 固定播放头：播放、显式跳转或 Shift+横向滚轮推进时间时，播放头始终钉在视口正中；鼠标拖动播放头、标尺或按住右键横拖都不改播放位置。缩放时它是屏幕像素固定的标识，位置、粗细、手柄和圆角都不随倍率变化。</nobr>",
+            "<nobr>· 右键拖动在两种模式下都是抓画布平移；固定模式只滚内容行并保持播放头居中；自由模式可平移视图，并用鼠标拖标尺定位。</nobr>",
+            "<nobr>· 普通滚轮等比平滑缩放，首格 3×，连续快速同向滚动加速至 6×，停顿或反向回到 3×，逐帧追到目标后即停、不靠速度惯性滑行；Ctrl + 右键上下拖动固定 3×、中键上下拖动可缩放，前两者拖中可松开 Ctrl 切换平移；左键空白拖动只框选。</nobr>",
             "",
         });
         /// <summary>群号。ImGui 那扇说明窗口的标题也要用，所以是 internal。</summary>
@@ -3708,6 +3737,7 @@ namespace ADOFAIEditorStudio
             "<b>## 通用</b>",
             "<nobr><color=#8B98A8>按键                 说明</color></nobr>",
             "<nobr><color=#39404B>────────────────────  ──────────────────────────────</color></nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + End</color>           视图回原点（0 秒、第 0 行落在标尺下方；顶栏「视图 → 回原点」同效）</nobr>",
             "<nobr><color=#7CC4FF>Space</color>                播放 / 暂停</nobr>",
             "<nobr><color=#7CC4FF>Esc</color>                  逐层退出：弹窗 → 设置 → 工作台</nobr>",
             "<nobr><color=#7CC4FF>Ctrl + Z</color>             撤销</nobr>",
@@ -3724,18 +3754,23 @@ namespace ADOFAIEditorStudio
             "<nobr><color=#7CC4FF>Delete</color>               删除选中事件（退格不删块）</nobr>",
             "<nobr><color=#7CC4FF>Shift + C</color>            清除全部选中</nobr>",
             "<nobr><color=#7CC4FF>Ctrl + ← / →</color>         选中事件按格左移 / 右移</nobr>",
-            "<nobr><color=#7CC4FF>Ctrl + 左键</color>          点选加选</nobr>",
-            "<nobr><color=#7CC4FF>空白处拖动</color>           框选</nobr>",
+            "<nobr><color=#7CC4FF>Shift + 点模块</color>     加选相邻模块（只对模块生效）</nobr>",
+            "<nobr><color=#7CC4FF>左键拖动空白处</color>    框选事件块（从块上起拖仍是移动 / 改时长）</nobr>",
             "",
             "<b>## 时间轴</b>",
             "<nobr><color=#8B98A8>按键                 说明</color></nobr>",
             "<nobr><color=#39404B>────────────────────  ──────────────────────────────</color></nobr>",
-            "<nobr><color=#7CC4FF>滚轮</color>                 上下滚动；无纵向可滚时左右滚</nobr>",
-            "<nobr><color=#7CC4FF>Shift + 滚轮</color>         左右滚动</nobr>",
-            "<nobr><color=#7CC4FF>Ctrl + 滚轮</color>          缩放（Ctrl + = / - 亦可，Ctrl + 0 复位）</nobr>",
-            "<nobr><color=#7CC4FF>Alt + 滚轮</color>           调整行高（Alt + = / - 亦可）</nobr>",
-            "<nobr><color=#7CC4FF>中键拖动</color>            平移画布</nobr>",
-            "<nobr><color=#7CC4FF>拖动标尺 / 播放头</color>    定位</nobr>",
+            "<nobr><color=#7CC4FF>滚轮</color>                 逐格平滑等比缩放（上大下小；首格 3×，连续同向加速至 6×，停顿或反向重置，追到目标即停、不靠速度滑行）</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + = / - / 0</color>      时间轴放大 / 缩小 / 复位 100%（保持视口中心）</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + 滚轮</color>          不缩放</nobr>",
+            "<nobr><color=#7CC4FF>Ctrl + 右键上下拖动</color>  直接缩放（无惯性，上大下小，灵敏度 3×；系统固定鼠标在按下点，上下移动鼠标即可缩放；拖中松开 Ctrl 切回平移/定位）</nobr>",
+            "<nobr><color=#7CC4FF>中键上下拖动</color>        等比缩放画布（系统固定鼠标在按下点，上下移动鼠标放大/缩小；锚点为按下点）</nobr>",
+            "<nobr><color=#7CC4FF>Shift + 滚轮</color>         横向浏览（带惯性；固定模式推进播放位置、播放头居中；自由模式只平移视图，不改播放位置）</nobr>",
+            "<nobr><color=#7CC4FF>Alt + 滚轮</color>           调整基础行高（指针下内容行不动）</nobr>",
+            "<nobr><color=#7CC4FF>右键按住拖动</color>        两种模式都按指针局部坐标抓画布平移（不改播放位置、松手不改选中）</nobr>",
+            "<nobr><color=#7CC4FF>左键拖动空白处</color>      框选事件块（不起平移动画，也不影响从事件块上起拖）</nobr>",
+            "<nobr><color=#7CC4FF>拖动标尺</color>            自由模式可定位时间；固定模式不可拖动播放头或标尺，鼠标拖动不改播放位置</nobr>",
+            "<nobr><color=#7CC4FF>顶栏 视图</color>           快速放大 / 缩小 / 缩放复位 100% / 定位到播放头 / 回原点</nobr>",
             "",
             "<b>## 工作台</b>",
             "<nobr><color=#8B98A8>按键                 说明</color></nobr>",
@@ -5981,7 +6016,7 @@ namespace ADOFAIEditorStudio
             // **预载期间是例外**：那时队列里压着全部媒体，而用户可能停在
             // 「装饰物」页 —— 按原来的判据队列就永远不消费，加载页卡在 0/N
             // 不动，看起来像死机。探针实测就是这么卡住的。
-            if (browserPane != BrowserPane.Media && !mediaPreloading)
+            if (browserPane != BrowserPane.Media)
             {
                 return;
             }
@@ -6348,7 +6383,7 @@ namespace ADOFAIEditorStudio
             QueueMediaThumbnail(item, key);
         }
 
-        private static string GetMediaThumbnailKey(EditorProjectMediaItem item)
+        internal static string GetMediaThumbnailKey(EditorProjectMediaItem item)
         {
             if (item == null)
             {
@@ -6394,23 +6429,13 @@ namespace ADOFAIEditorStudio
             //
             // **预载期间换一套宽预算**（见那两个常量的说明）：那几帧加载页盖着
             // 屏幕，掉帧看不见，把等待从十几秒压到一秒上下才是要紧的。
-            float budgetSeconds = mediaPreloading
-                ? MediaThumbnailPreloadBudgetSeconds
-                : MediaThumbnailBudgetSeconds;
-            int decodeBudget = mediaPreloading
-                ? MediaThumbnailPreloadMaxPerFrame
-                : MediaThumbnailMaxPerFrame;
+            float budgetSeconds = MediaThumbnailBudgetSeconds;
+            int decodeBudget = MediaThumbnailMaxPerFrame;
             float budgetEnd = Time.realtimeSinceStartup + budgetSeconds;
             while (mediaThumbnailQueue.Count > 0 && decodeBudget-- > 0)
             {
                 MediaThumbnailRequest request = mediaThumbnailQueue.Dequeue();
                 mediaThumbnailQueued.Remove(request.Key);
-                if (mediaPreloading)
-                {
-                    // 预载的进度就是"出队了多少条"，和解码成功与否、和缓存有没有
-                    // 被削都无关（见 mediaPreloadDrained 的说明）。
-                    mediaPreloadDrained++;
-                }
                 MediaThumbnailCacheEntry existing;
                 if (mediaThumbnailCache.TryGetValue(request.Key, out existing))
                 {
@@ -6713,6 +6738,10 @@ namespace ADOFAIEditorStudio
 
         private bool IsMediaThumbnailBound(string key)
         {
+            if (browserPaneToolkit != null && browserPaneToolkit.IsMediaThumbnailKeyBound(key))
+            {
+                return true;
+            }
             for (int i = 0; i < mediaCards.Count; i++)
             {
                 MediaCard card = mediaCards[i];
@@ -7786,9 +7815,6 @@ namespace ADOFAIEditorStudio
                     // 换到一张有上百个媒体的谱，加载页却按上一张的数量显示（比如「0/70」，
                     // 而那张谱刚好 70 个）。先把工作区刷新一遍，清单才是当前这张谱的。
                     RefreshProjectWorkspace(true);
-                    // 打开工作台就把媒体铺开 —— 加载页同时是"预热"和"别让用户
-                    // 看着空界面等"这两个作用。
-                    BeginMediaPreload();
                 }
                 catch (Exception exception)
                 {
@@ -8153,12 +8179,6 @@ namespace ADOFAIEditorStudio
 
         internal void TogglePlaybackFromShortcut()
         {
-            // 固定播放头下 Shift+滚轮会开一次 scrub 会话来扫时间；会话挂着的时候
-            // 播放起不来（求值器仍在"拖动定位"状态）。按空格先把它收掉。
-            if (Timeline != null)
-            {
-                Timeline.CancelScrollScrub();
-            }
             string ignored;
             EditorPlaybackBridge.TryTogglePlayback(out ignored);
             RefreshPlaybackState();

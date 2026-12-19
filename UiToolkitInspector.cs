@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using ADOFAI;
 using ADOFAIEditorStudio.Ui;
@@ -59,7 +59,34 @@ namespace ADOFAIEditorStudio
         //   · 每次值变化就重建一次，数字跟着滚轮走。
         private static readonly Color ActiveAdjustGreen = new Color32(0x5B, 0xD9, 0x73, 0xFF);
         private static readonly Color ActiveAdjustRowTint = new Color(0.36f, 0.85f, 0.45f, 0.10f);
-        /// <summary>当前标绿的行键。空 = 没有正在调的项。</summary>
+        /// <summary>快捷键改参后的绿色保留时间。</summary>
+        private const float ShortcutHighlightSeconds = 1.2f;
+        /// <summary>高亮前这一行原来是什么样；收掉高亮时原样还回去。</summary>
+        private sealed class HighlightSnapshot
+        {
+            public VisualElement Row;
+            public StyleColor Background;
+            public StyleLength RadiusTopLeft;
+            public StyleLength RadiusTopRight;
+            public StyleLength RadiusBottomLeft;
+            public StyleLength RadiusBottomRight;
+            public readonly List<TextElement> Texts = new List<TextElement>();
+            public readonly List<StyleColor> TextColors = new List<StyleColor>();
+        }
+        private readonly Dictionary<string, HighlightSnapshot> highlightSnapshots =
+            new Dictionary<string, HighlightSnapshot>();
+        /// <summary>当前要标绿的参数键集合，可以同时有多项。</summary>
+        private readonly HashSet<string> highlightedKeys =
+            new HashSet<string>(StringComparer.Ordinal);
+        /// <summary>拖块期间已经改过的参数键，松手后整组清掉。</summary>
+        private readonly HashSet<string> blockDragHighlightKeys =
+            new HashSet<string>(StringComparer.Ordinal);
+        /// <summary>快捷键改参后短暂高亮的参数键与截止时间。</summary>
+        private readonly HashSet<string> pulseHighlightKeys =
+            new HashSet<string>(StringComparer.Ordinal);
+        private LevelEvent pulseHighlightTarget;
+        private float pulseHighlightUntil;
+        /// <summary>拖动装饰物时最近一次改的参数键。空 = 没有正在调的项。</summary>
         private string highlightedKey;
         /// <summary>建完行之后要滚到中间的那一行（布局算好才能滚，见 CenterPendingRow）。</summary>
         private string pendingCenterKey;
@@ -69,6 +96,18 @@ namespace ADOFAIEditorStudio
         private bool showingTransient;
         /// <summary>实时刷新的时间下限（最多 20fps，拖动期间别整帧重建）。</summary>
         private float nextTransientRefresh;
+        /// <summary>拖动事件块期间只改数字框文字，不整表重建，否则每帧重建会卡且抢焦点。</summary>
+        private struct TimelineDragNumberBinding
+        {
+            public string Key;
+            public ADOFAI.PropertyInfo Info;
+            public bool IsFloat;
+            public TextField Field;
+        }
+        private readonly List<TimelineDragNumberBinding> timelineDragBindings =
+            new List<TimelineDragNumberBinding>();
+        private bool showingBlockDrag;
+        private float nextBlockDragRefresh;
         /// <summary>键 → 行根节点。滚到中间和标色都靠它。</summary>
         private readonly Dictionary<string, VisualElement> rowVisuals =
             new Dictionary<string, VisualElement>();
@@ -380,9 +419,14 @@ namespace ADOFAIEditorStudio
             //
             // 放在 0.12 秒节流之前：这期间要跟着滚轮实时重画数字，
             // 节流会把「实时」压成 8fps。设置页（钉死的那几份）不参与。
-            if (pinnedPage == LevelEventType.None && TickTransientAdjustment())
+            if (pinnedPage == LevelEventType.None)
             {
-                return;
+                TickShortcutHighlight();
+                TickBlockDragPreview();
+                if (TickTransientAdjustment())
+                {
+                    return;
+                }
             }
             float now = Time.unscaledTime;
             if (now < nextPoll)
@@ -440,6 +484,15 @@ namespace ADOFAIEditorStudio
             bool editMode = overlay != null && overlay.IsEditMode;
             if (!ReferenceEquals(anchor, target) || editMode != lastEditMode)
             {
+                bool targetChanged = !ReferenceEquals(anchor, target);
+                if (targetChanged)
+                {
+                    CancelShortcutPulse();
+                    if (!showingBlockDrag)
+                    {
+                        ClearHighlightKeys();
+                    }
+                }
                 target = anchor;
                 lastEditMode = editMode;
                 RebuildOrDefer();
@@ -470,6 +523,7 @@ namespace ADOFAIEditorStudio
                 // 显示的还是刚取消掉的那个事件。
                 showingTransient = false;
                 highlightedKey = null;
+                ClearHighlightKeys();
                 pendingCenterKey = null;
                 shownAdjustRevision = -1;
                 nextTransientRefresh = 0f;
@@ -486,6 +540,8 @@ namespace ADOFAIEditorStudio
             }
             string key = EditorSceneInteraction.ActiveAdjustKey;
             int revision = EditorSceneInteraction.AdjustRevision;
+            CancelShortcutPulse();
+            SetSingleHighlightKey(key);
 
             bool targetChanged = !ReferenceEquals(transientEvent, target);
             bool keyChanged = !string.Equals(key, highlightedKey, StringComparison.Ordinal);
@@ -591,20 +647,201 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private void ApplyAdjustHighlight()
         {
-            if (string.IsNullOrEmpty(highlightedKey))
+            SyncHighlightRows();
+        }
+
+        private void SetSingleHighlightKey(string key)
+        {
+            if (string.IsNullOrEmpty(key))
+            {
+                ClearHighlightKeys();
+                return;
+            }
+            if (highlightedKeys.Count == 1 && highlightedKeys.Contains(key))
             {
                 return;
             }
-            VisualElement row;
-            if (!rowVisuals.TryGetValue(highlightedKey, out row) || row == null)
+            highlightedKeys.Clear();
+            highlightedKeys.Add(key);
+            SyncHighlightRows();
+        }
+
+        private void SetBlockDragHighlightKeys(HashSet<string> keys)
+        {
+            if (highlightedKeys.SetEquals(keys))
             {
                 return;
             }
-            row.style.backgroundColor = ActiveAdjustRowTint;
-            // 圆角：和参数栏里的小控件同一档（6），免得绿色底色是个生硬的直角块。
-            Round(row, UiRadius.Sm);
-            // 标签、输入框里的字、单位一起变 —— 用户说的是「控件文字等从白色改成绿色」。
-            row.Query<TextElement>().ForEach(element => element.style.color = ActiveAdjustGreen);
+            highlightedKeys.Clear();
+            foreach (string key in keys)
+            {
+                highlightedKeys.Add(key);
+            }
+            SyncHighlightRows();
+        }
+
+        private void ClearHighlightKeys()
+        {
+            if (highlightedKeys.Count == 0 && highlightSnapshots.Count == 0)
+            {
+                return;
+            }
+            highlightedKeys.Clear();
+            SyncHighlightRows();
+        }
+
+        /// <summary>
+        /// 把 highlightedKeys 同步到行上：先还原本来的样式，再给当前所有键上绿色。
+        /// 只改样式、不动布局；每次重建后由 ApplyAdjustHighlight 再调一次。
+        /// </summary>
+        private void SyncHighlightRows()
+        {
+            foreach (HighlightSnapshot snapshot in highlightSnapshots.Values)
+            {
+                if (snapshot.Row == null)
+                {
+                    continue;
+                }
+                snapshot.Row.style.backgroundColor = snapshot.Background;
+                snapshot.Row.style.borderTopLeftRadius = snapshot.RadiusTopLeft;
+                snapshot.Row.style.borderTopRightRadius = snapshot.RadiusTopRight;
+                snapshot.Row.style.borderBottomLeftRadius = snapshot.RadiusBottomLeft;
+                snapshot.Row.style.borderBottomRightRadius = snapshot.RadiusBottomRight;
+                for (int i = 0; i < snapshot.Texts.Count; i++)
+                {
+                    if (snapshot.Texts[i] != null)
+                    {
+                        snapshot.Texts[i].style.color = snapshot.TextColors[i];
+                    }
+                }
+            }
+            highlightSnapshots.Clear();
+
+            foreach (string key in highlightedKeys)
+            {
+                VisualElement row;
+                if (!rowVisuals.TryGetValue(key, out row) || row == null)
+                {
+                    continue;
+                }
+                HighlightSnapshot snapshot = new HighlightSnapshot();
+                snapshot.Row = row;
+                snapshot.Background = row.style.backgroundColor;
+                snapshot.RadiusTopLeft = row.style.borderTopLeftRadius;
+                snapshot.RadiusTopRight = row.style.borderTopRightRadius;
+                snapshot.RadiusBottomLeft = row.style.borderBottomLeftRadius;
+                snapshot.RadiusBottomRight = row.style.borderBottomRightRadius;
+                row.Query<TextElement>().ForEach(delegate (TextElement element)
+                {
+                    snapshot.Texts.Add(element);
+                    snapshot.TextColors.Add(element.style.color);
+                });
+                row.style.backgroundColor = ActiveAdjustRowTint;
+                // 圆角：和参数栏里的小控件同一档（6），免得绿色底色是个生硬的直角块。
+                Round(row, UiRadius.Sm);
+                // 标签、输入框里的字、单位一起变 —— 用户说的是「控件文字等从白色改成绿色」。
+                for (int i = 0; i < snapshot.Texts.Count; i++)
+                {
+                    snapshot.Texts[i].style.color = ActiveAdjustGreen;
+                }
+                highlightSnapshots[key] = snapshot;
+            }
+        }
+
+        private void CancelShortcutPulse()
+        {
+            pulseHighlightTarget = null;
+            pulseHighlightUntil = 0f;
+            pulseHighlightKeys.Clear();
+        }
+
+        /// <summary>快捷键改完参数后，把受影响的行短暂标绿；重复触发会重新计时。</summary>
+        internal void FlashShortcutAdjustment(IList<LevelEvent> changedEvents, IList<string> keys)
+        {
+            if (!visible || root == null || pinnedPage != LevelEventType.None || target == null
+                || changedEvents == null || keys == null || keys.Count == 0
+                || showingBlockDrag || EditorSceneInteraction.ActiveAdjustEvent != null)
+            {
+                return;
+            }
+            bool targetAffected = false;
+            for (int i = 0; i < changedEvents.Count; i++)
+            {
+                if (ReferenceEquals(changedEvents[i], target))
+                {
+                    targetAffected = true;
+                    break;
+                }
+            }
+            if (!targetAffected)
+            {
+                return;
+            }
+            pulseHighlightKeys.Clear();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(keys[i]))
+                {
+                    pulseHighlightKeys.Add(keys[i]);
+                }
+            }
+            if (pulseHighlightKeys.Count == 0)
+            {
+                return;
+            }
+            pulseHighlightTarget = target;
+            pulseHighlightUntil = Time.unscaledTime + ShortcutHighlightSeconds;
+            highlightedKeys.Clear();
+            foreach (string key in pulseHighlightKeys)
+            {
+                highlightedKeys.Add(key);
+            }
+            RefreshPulseBindingValues();
+            SyncHighlightRows();
+        }
+
+        /// <summary>快捷键改的是谱面数据，面板没重建：把对应的数字框先同步成新值。</summary>
+        private void RefreshPulseBindingValues()
+        {
+            if (target == null || timelineDragBindings.Count == 0 || pulseHighlightKeys.Count == 0)
+            {
+                return;
+            }
+            for (int i = 0; i < timelineDragBindings.Count; i++)
+            {
+                TimelineDragNumberBinding binding = timelineDragBindings[i];
+                if (binding.Field == null || !pulseHighlightKeys.Contains(binding.Key)
+                    || IsFocusedInside(binding.Field))
+                {
+                    continue;
+                }
+                float value = EditorPropertyPanel.SafeGet(target, binding.Info, 0f);
+                string text = binding.IsFloat
+                    ? EditorPropertyPanel.FormatFloat(value)
+                    : EditorPropertyPanel.FormatInt(value);
+                if (!string.Equals(binding.Field.value, text, StringComparison.Ordinal))
+                {
+                    binding.Field.SetValueWithoutNotify(text);
+                }
+            }
+        }
+
+        private void TickShortcutHighlight()
+        {
+            if (pulseHighlightTarget == null)
+            {
+                return;
+            }
+            if (ReferenceEquals(pulseHighlightTarget, target)
+                && Time.unscaledTime < pulseHighlightUntil)
+            {
+                return;
+            }
+            CancelShortcutPulse();
+            if (!showingBlockDrag && EditorSceneInteraction.ActiveAdjustEvent == null)
+            {
+                ClearHighlightKeys();
+            }
         }
 
         /// <summary>强制重建（外部改了数据时用）。</summary>
@@ -636,6 +873,8 @@ namespace ADOFAIEditorStudio
             rowHost.Clear();
             // 行都销毁了，键→行的映射必须跟着清，否则定位/标色会摸到已销毁的元素。
             rowVisuals.Clear();
+            timelineDragBindings.Clear();
+            highlightSnapshots.Clear();
             rowHost.Add(emptyLabel);
             header.Clear();
 
@@ -667,11 +906,17 @@ namespace ADOFAIEditorStudio
         /// </summary>
         private bool IsFieldFocusedInside()
         {
-            if (root == null)
+            return IsFocusedInside(root);
+        }
+
+        /// <summary>键盘焦点是否落在指定元素自身或它里面（输入框内部是子 TextElement）。</summary>
+        private static bool IsFocusedInside(VisualElement element)
+        {
+            if (element == null)
             {
                 return false;
             }
-            IPanel panel = root.panel;
+            IPanel panel = element.panel;
             if (panel == null)
             {
                 return false;
@@ -684,7 +929,7 @@ namespace ADOFAIEditorStudio
             VisualElement focused = controller.focusedElement as VisualElement;
             while (focused != null)
             {
-                if (ReferenceEquals(focused, root))
+                if (ReferenceEquals(focused, element))
                 {
                     return true;
                 }
@@ -1328,6 +1573,12 @@ namespace ADOFAIEditorStudio
             string key, bool isFloat)
         {
             float raw = EditorPropertyPanel.SafeGet(target, info, 0f);
+            EditorTimelineView timeline = overlay == null ? null : overlay.Timeline;
+            if (timeline != null && timeline.BlockDragActive
+                && timeline.TryGetBlockDragPreview(target, key, out float preview))
+            {
+                raw = preview;
+            }
             string text = isFloat
                 ? EditorPropertyPanel.FormatFloat(raw)
                 : EditorPropertyPanel.FormatInt(raw);
@@ -1381,7 +1632,102 @@ namespace ADOFAIEditorStudio
                 }
                 Commit(key, isFloat ? (object)parsed : Mathf.RoundToInt(parsed));
             });
+            if (string.Equals(key, "floor", StringComparison.Ordinal)
+                || string.Equals(key, "angleOffset", StringComparison.Ordinal)
+                || string.Equals(key, "duration", StringComparison.Ordinal))
+            {
+                TimelineDragNumberBinding binding = new TimelineDragNumberBinding();
+                binding.Key = key;
+                binding.Info = info;
+                binding.IsFloat = isFloat;
+                binding.Field = field;
+                timelineDragBindings.Add(binding);
+            }
             host.Add(field);
+        }
+
+        /// <summary>
+        /// 拖动事件块时数字框跟着预览值走。这里只 SetValueWithoutNotify 改文字，
+        /// 不重建参数栏；松手后立刻回读提交后的真实数据。
+        /// </summary>
+        private void TickBlockDragPreview()
+        {
+            EditorTimelineView timeline = overlay == null ? null : overlay.Timeline;
+            bool dragging = timeline != null && timeline.BlockDragActive;
+            if (!dragging && !showingBlockDrag)
+            {
+                return;
+            }
+            float now = Time.unscaledTime;
+            if (dragging && now < nextBlockDragRefresh)
+            {
+                return;
+            }
+            nextBlockDragRefresh = dragging ? now + 0.05f : 0f;
+            if (dragging && !showingBlockDrag)
+            {
+                CancelShortcutPulse();
+                blockDragHighlightKeys.Clear();
+                ClearHighlightKeys();
+            }
+            else if (!dragging)
+            {
+                blockDragHighlightKeys.Clear();
+                ClearHighlightKeys();
+            }
+            showingBlockDrag = dragging;
+            if (dragging)
+            {
+                blockDragHighlightKeys.Clear();
+            }
+            if (target == null || timelineDragBindings.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < timelineDragBindings.Count; i++)
+            {
+                TimelineDragNumberBinding binding = timelineDragBindings[i];
+                float value;
+                if (dragging)
+                {
+                    if (!timeline.TryGetBlockDragPreview(target, binding.Key, out value))
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    value = EditorPropertyPanel.SafeGet(target, binding.Info, 0f);
+                }
+
+                string text = binding.IsFloat
+                    ? EditorPropertyPanel.FormatFloat(value)
+                    : EditorPropertyPanel.FormatInt(value);
+                if (dragging)
+                {
+                    float committed = EditorPropertyPanel.SafeGet(target, binding.Info, 0f);
+                    string committedText = binding.IsFloat
+                        ? EditorPropertyPanel.FormatFloat(committed)
+                        : EditorPropertyPanel.FormatInt(committed);
+                    if (!string.Equals(committedText, text, StringComparison.Ordinal))
+                    {
+                        blockDragHighlightKeys.Add(binding.Key);
+                    }
+                }
+                if (binding.Field == null || IsFocusedInside(binding.Field))
+                {
+                    continue;
+                }
+                if (!string.Equals(binding.Field.value, text, StringComparison.Ordinal))
+                {
+                    binding.Field.SetValueWithoutNotify(text);
+                }
+            }
+            if (dragging)
+            {
+                SetBlockDragHighlightKeys(blockDragHighlightKeys);
+            }
         }
 
         /// <summary>
@@ -4227,6 +4573,14 @@ namespace ADOFAIEditorStudio
             if (pane != null)
             {
                 pane.TickPane();
+            }
+        }
+
+        internal static void FlashShortcutAdjustment(IList<LevelEvent> changedEvents, IList<string> keys)
+        {
+            if (pane != null)
+            {
+                pane.FlashShortcutAdjustment(changedEvents, keys);
             }
         }
 

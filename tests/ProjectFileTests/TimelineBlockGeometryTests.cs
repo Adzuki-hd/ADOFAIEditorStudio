@@ -39,6 +39,7 @@ namespace ADOFAIEditorStudio.Tests
             TestMarqueeUsesDrawnWidth();
             TestDrawnWidthMatchesComputeWidth();
             TestDrawnHeightMatchesComputeHeight();
+            TestCameraZoomScalesGapAndMinimums();
         }
 
         /// <summary>
@@ -269,6 +270,31 @@ namespace ADOFAIEditorStudio.Tests
                     TimelineBlockGeometry.DrawnHeight(strides[d]), 0.0001f,
                     "高度入口和绘制那一版一致：行距=" + strides[d]);
             }
+        }
+
+        /// <summary>
+        /// 镜头倍率连块间缝与最小宽高一起缩放：画出来的块整体等比放大/缩小，
+        /// 不是只把时长乘大、缝和下限留在屏幕像素上。
+        /// </summary>
+        private static void TestCameraZoomScalesGapAndMinimums()
+        {
+            TimelineViewport zoom4 = new TimelineViewport(0f, 400f, 0f, 96f, 4f);
+            TimelineBlockRect full = TimelineBlockGeometry.Compute(0f, 1f, 0, zoom4);
+            Program.CheckNear(384f, full.Width, 0.0001f,
+                "4× 镜头：1 秒块宽 = 400 − 16 缝");
+            Program.CheckNear(80f, full.Height, 0.0001f,
+                "4× 镜头：块高 = 96 − 16 缝");
+
+            TimelineBlockRect point = TimelineBlockGeometry.Compute(0f, 0f, 0, zoom4);
+            Program.CheckNear(256f, point.Width, 0.0001f,
+                "4× 镜头：最小块宽 64 × 4");
+
+            TimelineViewport zoom02 = new TimelineViewport(0f, 20f, 0f, 4.8f, 0.2f);
+            TimelineBlockRect tiny = TimelineBlockGeometry.Compute(0f, 0f, 0, zoom02);
+            Program.CheckNear(12.8f, tiny.Width, 0.0001f,
+                "0.2× 镜头：最小块宽 64 × 0.2");
+            Program.CheckNear(4f, tiny.Height, 0.0001f,
+                "0.2× 镜头：块高 = 4.8 − 0.8 缝");
         }
     }
 }

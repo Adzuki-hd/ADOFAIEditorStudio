@@ -1639,6 +1639,9 @@ namespace ADOFAIEditorStudio
                 // 静态拖动：写回**它自己那个**事件的 `position`。
                 // 单位是格，所以位移要除以 tileSize。
                 decorationMoveSource["position"] = decorationMoveOriginalPosition + adjusted / tileSize;
+                // 原生 startPos 是 Setup 时算出的缓存，松手后的求值器全量重建会从它重新播种。
+                // 这里与媒体拖放共用同一条同步规则：每次写 position 后按当前 placement 重算落点。
+                pendingDecoration.SetPlacementType(pendingDecoration.placementType);
             }
             else
             {
@@ -1674,6 +1677,9 @@ namespace ADOFAIEditorStudio
             scrDecoration decoration = pendingDecoration;
             if (decoration != null)
             {
+                // 拖动中 startPos 一直跟着临时 position 刷新；取消后也必须回到作者位置，
+                // 否则下一次全量重建会把拖动中的临时落点当成起点。
+                decoration.SetPlacementType(decoration.placementType);
                 decoration.SetPosition(decorationPositionAtDragStart, decorationPivotOffsetAtDragStart);
                 decorationMoveScale = decorationMoveOriginalScale;
                 decorationMoveRotation = decorationMoveOriginalRotation;

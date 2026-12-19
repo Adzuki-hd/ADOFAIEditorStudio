@@ -434,7 +434,8 @@ namespace ADOFAIEditorStudio.Preview.Domains
                 FloorPose pose = pendingPoses[i];
                 // 和上一帧写进场景的值比：一样就不碰 transform。
                 // 省掉的是三次读回 + 三次比较，见 `lastPoses` 的注释。
-                if (lastValid[i] && SamePose(lastPoses[i], pose))
+                if (!FloorTrackState.MustWritePose(floors[i].HasAnyEvent, lastValid[i],
+                    lastValid[i] && SamePose(lastPoses[i], pose)))
                 {
                     skipped++;
                     wrote = true;

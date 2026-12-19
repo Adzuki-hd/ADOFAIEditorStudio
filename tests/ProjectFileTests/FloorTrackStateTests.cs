@@ -26,6 +26,19 @@ namespace ADOFAIEditorStudio.Tests
             TestEachChannelIsIndependent();
             TestChannelsCanDifferAtSameTime();
             TestSettledPoseIsCached();
+            TestNativeResetRequiresReapplyingAnimatedPoses();
+        }
+
+        private static void TestNativeResetRequiresReapplyingAnimatedPoses()
+        {
+            Program.Check(FloorTrackState.MustWritePose(true, true, true),
+                "动画格即使姿态与上帧相同，也必须重写原生复位后的变换");
+            Program.Check(FloorTrackState.MustWritePose(false, false, true),
+                "首次看到的静止格仍需写入");
+            Program.Check(FloorTrackState.MustWritePose(false, true, false),
+                "静止格被别的写入者改动后仍需纠正");
+            Program.Check(!FloorTrackState.MustWritePose(false, true, true),
+                "确认仍停在最近写入姿态的静止格可跳过");
         }
 
         /// <summary>

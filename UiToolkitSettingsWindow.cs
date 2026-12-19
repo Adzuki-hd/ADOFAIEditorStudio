@@ -851,28 +851,8 @@ namespace ADOFAIEditorStudio
         /// <summary>「偏好」页。</summary>
         private static void BuildPrefsPage(VisualElement page)
         {
-            AddChoiceRow(page, "自动重排 actions 顺序",
-                "开：改行号（拖块上下 / 键盘移行 / 模块推挤）之后，内存里的谱面事件顺序"
-                + "立刻按同格行号重排 —— 保存谱面时就是时间轴看到的上下顺序，"
-                + "不用再手动点「写回 actions 顺序」。"
-                + "关：改行号只影响排版，不动谱面。"
-                + "（自动装箱和缩放重排也会改行号，等排版重置功能对齐后再收细。）",
-                // **左关右开** —— 全项目开关的统一约定，别写反。
-                new[] { "关", "开" },
-                delegate
-                {
-                    // 设置还没读出来时按开启处理 —— 和服务端默认值一致。
-                    return Main.Settings == null || Main.Settings.AutoActionOrder ? 1 : 0;
-                },
-                delegate (int index)
-                {
-                    if (Main.Settings == null)
-                    {
-                        return;
-                    }
-                    Main.Settings.AutoActionOrder = index == 1;
-                    Main.SaveSettings();
-                });
+            // actions 的书写顺序属于谱面语义，时间轴行号只决定显示位置。
+            // 已移除旧的「自动重排 actions 顺序」开关，避免任何排版操作改动事件先后。
         }
 
         /// <summary>「开发者」页：探针和遮罩逃生通道。</summary>

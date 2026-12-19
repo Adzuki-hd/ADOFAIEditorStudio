@@ -29,6 +29,8 @@
     <Compile Include="..\\..\\Preview\\Timeline\\ChannelTimeline.cs" Link="ChannelTimeline.cs" />
     <!-- 同刻次序是全工程唯一口径，且是纯函数，必须能被单测钉住。 -->
     <Compile Include="..\\..\\Preview\\PreviewEventOrder.cs" Link="PreviewEventOrder.cs" />
+    <Compile Include="..\\..\\Preview\\FrameHoldBoundary.cs" Link="FrameHoldBoundary.cs" />
+    <Compile Include="..\\..\\Preview\\FilterTriggerTiming.cs" Link="FilterTriggerTiming.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\FloorTrackState.cs" Link="FloorTrackState.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\MoveTrackFragment.cs" Link="MoveTrackFragment.cs" />
     <Compile Include="..\\..\\Preview\\Timeline\\AnimateTrackTranslator.cs" Link="AnimateTrackTranslator.cs" />
@@ -38,6 +40,8 @@
     <Compile Include="..\..\Timeline\TimelineViewport.cs" Link="TimelineViewport.cs" />
     <!-- 块矩形。**纯函数、不依赖 Unity**。搬移前同一个矩形被算了四遍，其中一处少减了 4 像素的块间缝。 -->
     <Compile Include="..\..\Timeline\TimelineBlockGeometry.cs" Link="TimelineBlockGeometry.cs" />
+    <!-- 可见事件块的自适应显示与像素阈值，不依赖 Unity。 -->
+    <Compile Include="..\..\Timeline\TimelineBlockRenderPolicy.cs" Link="TimelineBlockRenderPolicy.cs" />
     <!-- 行布局。**纯函数、不依赖 Unity**。搬移前「两个占位是否撞」被写了 5 遍，数学一样、排除规则不同。 -->
     <Compile Include="..\..\Timeline\TimelineRowLayout.cs" Link="TimelineRowLayout.cs" />
     <!-- 事件时间换算。**纯函数、不依赖 Unity**。搬移前同一套算法散在三处，其中一处是内联重算的。 -->

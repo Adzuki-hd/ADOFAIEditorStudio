@@ -4641,6 +4641,8 @@ namespace ADOFAIEditorStudio
         /// </summary>
         public static bool TryStopPlayback()
         {
+            // 退场也要停掉原生提前排进 DSP 的踩踏音，不能只暂停主歌后立刻解除静音。
+            StopPreviewAudioCompletely();
             bool runtimeMayExist = RuntimeMayStillBeStarting();
             scrConductor previewConductor = scrConductor.instance;
             if (staticPreviewFrameActive && previewConductor != null && previewConductor.song != null)
@@ -6054,6 +6056,7 @@ namespace ADOFAIEditorStudio
 
         private static void EndEvaluatorOwnedPreview()
         {
+            StopPreviewAudioCompletely();
             RestoreStaticPreviewNativeUpdates();
 
             scrController controller = scrController.instance;
@@ -7320,7 +7323,7 @@ namespace ADOFAIEditorStudio
             }
 
             previewClockRunning = false;
-            StopEvaluatorPreviewAudio();
+            StopPreviewAudioCompletely();
             // 之后每帧追一次，看冻结的那一帧有没有被别的写入者改动。
             // 保持时间就保持那一帧，下一次播放从同一瞬间恢复。
             if (evaluatorOwnedActive)
@@ -7456,6 +7459,41 @@ namespace ADOFAIEditorStudio
         // 零点几秒内被撤掉；又足够稀疏，不会每帧都重建打击音队列。
         // every frame.
         private const int DesyncCheckIntervalFrames = 30;
+
+        /// <summary>
+        /// 求值器暂停/退场用：取消尚未跑完的 StartMusic，复位 conductor，
+        /// 连同未来五秒已进 DSP 的打击音一起销毁，最后锁住音频监听。
+        /// </summary>
+        private static void StopPreviewAudioCompletely()
+        {
+            try
+            {
+                scrConductor conductor = scrConductor.instance;
+                if (conductor != null)
+                {
+                    CancelPendingConductorMusicStart(conductor);
+                    conductor.Rewind();
+                    if (conductor.song != null)
+                    {
+                        conductor.song.Stop();
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (AudioManager.Instance != null)
+                    {
+                        AudioManager.Instance.StopAllSounds();
+                    }
+                }
+                finally
+                {
+                    AudioListener.pause = true;
+                }
+            }
+        }
 
         private static void StopEvaluatorPreviewAudio()
         {

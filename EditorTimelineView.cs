@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using ADOFAI;
 using ADOFAIEditorStudio.Preview.Domains;
 using ADOFAIEditorStudio.Ui;
@@ -129,7 +130,7 @@ namespace ADOFAIEditorStudio
         /// 兄弟区域，顶端贴面板顶、底端铺到面板下沿，跟调色板占几行无关。
         /// </summary>
         private const float DecoPaneTop = 16f;
-        internal const float RulerHeight = TimelineViewport.RulerHeight;
+        private const float DefaultRulerHeight = TimelineViewport.DefaultRulerHeight;
         // 播放头：青色发光，由三层叠出来（外辉光 / 内辉光 / 实心芯线）。
         private const float PlayheadCoreWidth = 2f;
         // 辉光只比芯线宽一点点。铺太开会把播放头读成一条粗带子，
@@ -358,7 +359,9 @@ private static float MinimumPixelsPerSecond
         private bool repackOnNextRebuild = true;
 
         private RectTransform rulerBackdrop;
+        private RectTransform rulerBottomBorder;
         private RectTransform playhead;
+        private RectTransform originMarker;
         // 播放头的三个可见子节点。必须自己存着——它们的高度是按
         // 构建时的 bodyHeight 定死的，而那一帧 root 的尺寸往往还是
         // 占位值。只改父节点的高度是没用的：父节点自己没有像素，
@@ -401,37 +404,8 @@ private static float MinimumPixelsPerSecond
             get { return followMode == TimelineFollowMode.CenteredPlayhead; }
         }
 
-        // 固定播放头下中键横拖 = 直接挪时间：记开始时间与累计量。
-        //
-        // **视图仍然由播放头居中，不平移。** 语义是「抓住内容拖」：
-        // 内容向左走 = 时间前进，所以累计量取负（见 OnDrag）。
-        private float centerBrowseStartTime;
-        private float centerBrowseAccum;
-        private bool centerBrowseScrubbing;
-
-
-        /// <summary>
-        /// 固定播放头下视图滑向"播放头在正中"的速度（每秒指数逼近比例）。
-        ///
-        /// **缓动而不是每帧硬摆**：硬摆时一停播放、一切模式就"啪"地跳一下；
-        /// 缓动之后这些时刻都是滑过去的，停止播放也是平滑收尾。
-        /// </summary>
+        /// <summary>“定位到播放头”平滑滑动的每秒指数逼近速率。</summary>
         private const float CenterLerpSpeed = 10f;
-
-        /// <summary>手动横滚之后暂停回位的时长（秒），避免边滚边被拽。</summary>
-        private float centeredHoldUntil;
-
-        /// <summary>
-        /// 固定播放头下 Shift+滚轮 = 扫时间。
-        ///
-        /// **和自由模式的滚动用同一套速度模型**：每格往 `centeredScrubVelocity`
-        /// 上累加，每帧按指数衰减，位移 = 速度 × dt（单位是秒/秒）。
-        ///
-        /// 早先这里是"欠账式"，和自由模式对不齐 —— 用户连续滚时两种模式
-        /// 手感不一样，固定播放头下明显更顿。现在两边同源。
-        /// </summary>
-        private float centeredScrubVelocity;
-        private bool centeredScrubActive;
 
         /// <summary>「定位到播放头」的滑动目标与开关（滑过去而不是瞬移）。</summary>
         private float viewGlideTarget;
@@ -442,6 +416,9 @@ private static float MinimumPixelsPerSecond
 
         /// <summary>横向滚动速度（像素/秒）。</summary>
         private float horizontalScrollVelocity;
+
+        /// <summary>拖动提交的最小时间差；小于它的定位既不动画面，也不值得保持会话。</summary>
+        private const float ScrubTimeEpsilon = 0.001f;
         /// <summary>
         /// 滚轮一格给速度加多少。**手感主旋钮**：一格约 150px 的距离感，
         /// 乘 12 得到 1800 px/s 的初速度，配合下面的衰减大约滑 150~200px，
@@ -470,8 +447,15 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private float zoomPendingLog;
 
-        /// <summary>缩放欠账的逼近速度。比滚动的 22 慢，缩放才有一段"推近"的过程。</summary>
+        /// <summary>连续滚轮的带符号响应增益；只有下一次滚轮事件读取，停顿或反向会归零重来。</summary>
+        private float wheelZoomAccelerationSignedBoost;
+        private float wheelZoomLastInputTime = -1f;
+
+        /// <summary>中键拖动缩放欠账的逼近速度（普通滚轮已即时生效，不使用欠账）。</summary>
         private const float ZoomSmoothSpeed = 14f;
+
+        /// <summary>当前欠账对应的逼近速度，由最近一次缩放输入决定。</summary>
+        private float zoomSmoothSpeed = ZoomSmoothSpeed;
 
         /// <summary>
         /// 行高欠账（像素）。Alt+滚轮一格记 `RowHeightStep`，由
@@ -562,27 +546,101 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private float zoomAnchorX;
 
-        /// <summary>
-        /// 平滑缩放期间**推迟**重排的到期时刻（0 = 没有待办）。
-        ///
-        /// `ZoomAt` 在固定排版下每次都要 `RepackRowsByTypePriority`（全量装箱，
-        /// 单次几毫秒）。原来一次滚轮只调一次还能接受；改成平滑之后是每帧一次，
-        /// 60 次/秒的全量装箱会把主线程拖垮。所以连续缩放期间只标记，等停手后再排。
-        /// </summary>
-        private float repackDueTime;
+        /// <summary>双轴缩放时固定的纵向锚点（视口像素），和 zoomAnchorX 同一段欠账。</summary>
+        private float zoomAnchorY;
+
+        /// <summary>右键已按下、尚未拖成时间轴平移；松手时折成菜单。</summary>
+        private bool rightPanPending;
+
+        /// <summary>右键拖动中：自由模式平移画布，固定模式只纵向滚动内容；鼠标不能拖改播放位置。</summary>
+        private bool rightPanActive;
+
+        // 右键平移逐帧记录未夹取的视口局部坐标，用位置差而不是屏幕像素 delta。
+        private bool rightPanPointerValid;
+        private float rightPanPointerX;
+        private float rightPanPointerY;
+
+        /// <summary>Ctrl+右键已按下、尚未拖成缩放；或正在直接缩放（无惯性，松开 Ctrl 即切回平移）。</summary>
+        private bool ctrlZoomPending;
+
+        private bool ctrlZoomActive;
+
+        /// <summary>Ctrl+右键上下拖动缩放时固定的视口锚点。</summary>
+        private float zoomDragAnchorX;
+
+        private float zoomDragAnchorY;
+
+        /// <summary>拖动缩放时钉住的系统鼠标坐标（user32 的屏幕像素，原点在左上）。</summary>
+        private bool heldZoomCursorActive;
+
+        private int heldZoomCursorX;
+        private int heldZoomCursorY;
+
+        // 首选把系统光标夹进 1×1 像素矩形：Win32 在输入层就拦截位移，
+        // 光标不会在两次 SetCursorPos 之间先跑开几像素再被拉回，避免可见抖动。
+        private bool heldZoomCursorClipped;
+        private bool heldZoomCursorHadPreviousClip;
+        private NativeCursorRect heldZoomPreviousClip;
+        private bool heldZoomUseMouseYAxis;
+        private int heldZoomAxisFrame = -1;
+        private float heldZoomAxisDragPixels;
+
+        // Unity 默认 Mouse Y 轴灵敏度 0.1；GetAxisRaw 的轴值乘这个系数还原为拖拽像素量。
+        private const float UnityMouseAxisPixelsPerUnit = 10f;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeCursorPoint
+        {
+            internal int X;
+            internal int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeCursorRect
+        {
+            internal int Left;
+            internal int Top;
+            internal int Right;
+            internal int Bottom;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetCursorPos(out NativeCursorPoint point);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetCursorPos(int x, int y);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetClipCursor(out NativeCursorRect rect);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool ClipCursor(ref NativeCursorRect rect);
+
+        [DllImport("user32.dll", EntryPoint = "ClipCursor", SetLastError = true)]
+        private static extern bool ReleaseClipCursor(IntPtr rect);
+
+        /// <summary>固定模式由 Shift+横向滚轮持有的定位会话，松手或切换手势后统一收尾。</summary>
+        private bool panScrubbing;
+
+        /// <summary>固定播放头下由 Shift+滚轮惯性持有的定位会话，松手后由衰减曲线收尾。</summary>
+        private bool wheelPanScrubbing;
+
+        /// <summary>Alt+滚轮改基础行高时锚定的指针 Y（视口局部坐标）。</summary>
+        private float rowHeightAnchorY;
 
         /// <summary>切换「自由 / 固定播放头」。</summary>
         internal void ToggleFollowMode()
         {
+            FinishPanScrub();
+            horizontalScrollVelocity = 0f;
+            verticalScrollVelocity = 0f;
+            viewGliding = false;
             followMode = followMode == TimelineFollowMode.FreePlayhead
                 ? TimelineFollowMode.CenteredPlayhead
                 : TimelineFollowMode.FreePlayhead;
-            // 切模式时把可能还开着的"扫时间"会话收掉，否则 scrub 状态挂住。
-            if (centeredScrubActive)
+            if (followMode == TimelineFollowMode.CenteredPlayhead)
             {
-                centeredScrubActive = false;
-                SubmitPendingScrub(true);
-                EditorPlaybackBridge.EndTimelineScrub();
+                RecenterFixedPlayhead();
             }
             // 只切「视口跟随谁」：行表与块数据都没变，块重绑由 `UpdateBlocks`
             // 的视图快照识别，这里不需要任何脏标记。
@@ -592,13 +650,6 @@ private static float MinimumPixelsPerSecond
                     ? "固定播放头：开（内容从中间滑过）"
                     : "固定播放头：关（视图归你手动滚）");
             }
-        }
-
-        /// <summary>居中模式下视图该在的位置（让播放头落在视口正中）。</summary>
-        private float CenteredViewTarget()
-        {
-            float visible = Mathf.Max(1f, bodyWidth) / Mathf.Max(1f, pixelsPerSecond);
-            return PlayheadSeconds - visible * 0.5f;
         }
 
         private readonly List<Button> laneButtons = new List<Button>();
@@ -630,7 +681,47 @@ private static float MinimumPixelsPerSecond
         private LevelEvent selectedEvent;
         private float bodyWidth;
         private float bodyHeight;
+        /// <summary>时间轴上方工具条的横向范围（按 1× 行号栏算），不随镜头缩放变化。</summary>
+        private float HeaderBarLeft
+        {
+            get { return GutterWidth + ContentShift + RowGutterWidth; }
+        }
+        private float HeaderBarWidth
+        {
+            get
+            {
+                float rootWidth = root == null ? 0f : Mathf.Max(100f, root.rect.width);
+                return Mathf.Max(0f, rootWidth - (GutterWidth + ContentShift) - GutterWidth - RowGutterWidth);
+            }
+        }
         private float pixelsPerSecond = DefaultPixelsPerSecond;
+        /// <summary>
+        /// 镜头倍率（0.2×–6×，默认 1×）。只影响画面的坐标投影，不改基础
+        /// `pixelsPerSecond` / `rowHeight`，也不写设置文件、不触发重排。
+        /// </summary>
+        private float cameraZoom = TimelineViewport.DefaultCameraZoom;
+        /// <summary>当前镜头倍率（只读，供画布取用）。</summary>
+        internal float CameraZoom { get { return cameraZoom; } }
+        /// <summary>镜头作用后的有效横向像素比例。</summary>
+        private float EffectivePixelsPerSecond
+        {
+            get { return Mathf.Max(1f, pixelsPerSecond * cameraZoom); }
+        }
+        /// <summary>镜头作用后的有效行距（基础行高 × 镜头倍率）。</summary>
+        private float EffectiveRowHeight
+        {
+            get { return rowHeight * cameraZoom; }
+        }
+        /// <summary>镜头作用后的标尺高度。</summary>
+        private float EffectiveRulerHeight
+        {
+            get { return TimelineViewport.DefaultRulerHeight * cameraZoom; }
+        }
+        /// <summary>镜头作用后的行号条宽度。</summary>
+        private float EffectiveRowGutterWidth
+        {
+            get { return RowGutterWidth * cameraZoom; }
+        }
         /// <summary>
         /// 打开谱面后，第一次排版完成时把横向缩放拉到最大（= Ctrl+上滚轮到顶）。
         ///
@@ -806,18 +897,428 @@ private static float MinimumPixelsPerSecond
         }
 
         /// <summary>
-        /// 从三项事实重算 <see cref="anyPointerCapture"/>。
+        /// 从四项事实重算 <see cref="anyPointerCapture"/>。
         ///
         /// **约定：改完任何一项之后立刻调一次**，不要在外面自己拼表达式 ——
         /// 判据只写在这里，以后要改判据就只改这里。
         ///
-        /// 三项是「或」而不是「取其一」：中键平移（<see cref="middleDragging"/>）与
-        /// 拖播放头（<see cref="scrubbing"/>）是两套独立手势，任何一个成立相机都不该转；
-        /// <see cref="pointerPressed"/> 覆盖的是「按下了但还没进入拖拽」那一段。
+        /// 四项是「或」而不是「取其一」：中键平移（<see cref="middleDragging"/>）、
+        /// 拖播放头（<see cref="scrubbing"/>）与中键/右键缩放手势相互独立，
+        /// 任何一个成立都要捕获指针；<see cref="pointerPressed"/> 覆盖按下但还没拖动那一段。
         /// </summary>
         private void RefreshPointerCapture()
         {
-            anyPointerCapture = pointerPressed || scrubbing || middleDragging;
+            anyPointerCapture = pointerPressed || scrubbing || middleDragging || panScrubbing;
+        }
+
+        private void ApplyBlankPan(Vector2 delta)
+        {
+            ApplyViewPan(delta.x, delta.y);
+        }
+
+        /// <summary>
+        /// 中键上下拖动：缩放锚点锁定在按下时的时间轴点，拖动中不跟随指针移动。
+        /// </summary>
+        private void ApplyMiddleDragZoom(float dragDeltaPixels)
+        {
+            ResetWheelZoomAcceleration();
+            float factor = TimelineViewportNavigation.ZoomFactorForDragPixels(dragDeltaPixels);
+            QueueSmoothZoom(factor, zoomDragAnchorX, zoomDragAnchorY, ZoomSmoothSpeed);
+        }
+
+        private void ResetWheelZoomAcceleration()
+        {
+            wheelZoomAccelerationSignedBoost = 0f;
+            wheelZoomLastInputTime = -1f;
+        }
+
+        /// <summary>
+        /// 普通滚轮先计算本格的加速目标，再交给短时平滑逐帧逼近。
+        /// 短间隔连续同向滚动时按滚轮量加速，最高 2 倍基础灵敏度；
+        /// 首格仍是 3×，停顿或反向立即重置加速，平滑只追目标，不额外累加滑行速度。
+        /// </summary>
+        private void QueueWheelZoomWithAcceleration(float wheelDelta, float anchorX, float anchorY)
+        {
+            if (!viewInitialized)
+            {
+                return;
+            }
+            float now = Time.unscaledTime;
+            float elapsed = wheelZoomLastInputTime < 0f
+                ? float.PositiveInfinity : now - wheelZoomLastInputTime;
+            float signedBoost = TimelineViewportNavigation.ResolveWheelZoomBoost(
+                wheelZoomAccelerationSignedBoost, wheelDelta, elapsed);
+            if (signedBoost == 0f)
+            {
+                return;
+            }
+            wheelZoomAccelerationSignedBoost = signedBoost;
+            wheelZoomLastInputTime = now;
+            float factor = TimelineViewportNavigation.ZoomFactorForWheelDelta(
+                wheelDelta, Mathf.Abs(signedBoost));
+            if (Mathf.Approximately(factor, 1f))
+            {
+                return;
+            }
+            QueueSmoothZoom(factor, anchorX, anchorY, TimelineViewportNavigation.WheelZoomSmoothSpeed);
+        }
+
+        /// <summary>
+        /// Ctrl+右键拖动的缩放直接落到镜头上，不记滚轮欠账：
+        /// 停止拖动就停止缩放，并且不会把上一段滚轮惯性带进来。
+        /// </summary>
+        private void ApplyCtrlRightDragZoom(float dragDeltaPixels)
+        {
+            ResetWheelZoomAcceleration();
+            zoomPendingLog = 0f;
+            if (!viewInitialized)
+            {
+                return;
+            }
+            float factor = TimelineViewportNavigation.ZoomFactorForCtrlRightDragPixels(dragDeltaPixels);
+            if (Mathf.Approximately(factor, 1f))
+            {
+                return;
+            }
+            // ZoomCameraAt 会按照行号栏宽度变化修正锚点的视口横坐标；
+            // 拖动期间每帧都沿用修正后的锚点，下一次缩放才不会拿旧位置定位。
+            zoomAnchorX = zoomDragAnchorX;
+            zoomAnchorY = zoomDragAnchorY;
+            ZoomCameraAt(factor, zoomDragAnchorX, zoomDragAnchorY, false);
+            zoomDragAnchorX = zoomAnchorX;
+        }
+
+        /// <summary>系统光标锁定期间是否尝试用 Unity 原始 Mouse Y 轴读取纵向位移。</summary>
+        private static bool CanReadMouseYAxis()
+        {
+            try
+            {
+                Input.GetAxisRaw("Mouse Y");
+                return true;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>解除本组件加上的 1×1 光标裁剪，恢复之前的系统裁剪范围。</summary>
+        private void ReleaseHeldZoomClip()
+        {
+            if (!heldZoomCursorClipped)
+            {
+                return;
+            }
+            if (heldZoomCursorHadPreviousClip)
+            {
+                ClipCursor(ref heldZoomPreviousClip);
+            }
+            else
+            {
+                ReleaseClipCursor(IntPtr.Zero);
+            }
+            heldZoomCursorClipped = false;
+        }
+
+        /// <summary>
+        /// 记录系统鼠标当前位置。优先用 ClipCursor 把光标限制在 1×1 像素内，从输入层钉住光标；
+        /// 位移改从 Unity 原始 Mouse Y 轴读取，不再每帧 SetCursorPos 追着指针拉回。
+        /// </summary>
+        private void BeginHeldZoomCursor()
+        {
+            if (heldZoomCursorActive)
+            {
+                return;
+            }
+            NativeCursorPoint point;
+            if (!GetCursorPos(out point))
+            {
+                return;
+            }
+            heldZoomCursorX = point.X;
+            heldZoomCursorY = point.Y;
+            heldZoomCursorActive = true;
+            heldZoomCursorClipped = false;
+            heldZoomUseMouseYAxis = CanReadMouseYAxis();
+            heldZoomAxisFrame = Time.frameCount;
+            heldZoomAxisDragPixels = 0f;
+            if (!heldZoomUseMouseYAxis)
+            {
+                return;
+            }
+            heldZoomCursorHadPreviousClip = GetClipCursor(out heldZoomPreviousClip);
+            NativeCursorRect clip = new NativeCursorRect
+            {
+                Left = heldZoomCursorX,
+                Top = heldZoomCursorY,
+                Right = heldZoomCursorX + 1,
+                Bottom = heldZoomCursorY + 1,
+            };
+            if (ClipCursor(ref clip))
+            {
+                heldZoomCursorClipped = true;
+            }
+            else
+            {
+                // 裁剪失败时退回旧的 GetCursorPos/SetCursorPos 读位移方式。
+                heldZoomUseMouseYAxis = false;
+            }
+        }
+
+        /// <summary>
+        /// 每帧只取一次纵向位移（向上为正）驱动缩放。裁剪成功后光标由系统留在锚点，
+        /// 不再靠 SetCursorPos 回拨；裁剪或原生轴不可用时才退回旧回拨方式。
+        /// </summary>
+        private void TickHeldZoomCursor()
+        {
+            if (!heldZoomCursorActive)
+            {
+                return;
+            }
+            if (!ctrlZoomActive && !middleDragging)
+            {
+                EndHeldZoomCursor(false);
+                return;
+            }
+            if (heldZoomCursorClipped && heldZoomUseMouseYAxis)
+            {
+                if (heldZoomAxisFrame != Time.frameCount)
+                {
+                    heldZoomAxisFrame = Time.frameCount;
+                    try
+                    {
+                        heldZoomAxisDragPixels = Input.GetAxisRaw("Mouse Y") * UnityMouseAxisPixelsPerUnit;
+                    }
+                    catch (ArgumentException)
+                    {
+                        heldZoomAxisDragPixels = 0f;
+                        heldZoomUseMouseYAxis = false;
+                        ReleaseHeldZoomClip();
+                    }
+                }
+                if (heldZoomCursorClipped)
+                {
+                    if (heldZoomAxisDragPixels != 0f)
+                    {
+                        if (ctrlZoomActive)
+                        {
+                            ApplyCtrlRightDragZoom(heldZoomAxisDragPixels);
+                        }
+                        else if (middleDragging)
+                        {
+                            ApplyMiddleDragZoom(heldZoomAxisDragPixels);
+                        }
+                    }
+                    return;
+                }
+            }
+            NativeCursorPoint point;
+            if (!GetCursorPos(out point))
+            {
+                EndHeldZoomCursor(false);
+                return;
+            }
+            int dragDeltaY = heldZoomCursorY - point.Y;
+            if ((point.X != heldZoomCursorX || point.Y != heldZoomCursorY)
+                && !SetCursorPos(heldZoomCursorX, heldZoomCursorY))
+            {
+                // 放不回锚点就不能继续按“累计位移”读，否则光标会持续放大同一段移动。
+                EndHeldZoomCursor(false);
+                return;
+            }
+            if (dragDeltaY != 0)
+            {
+                if (ctrlZoomActive)
+                {
+                    ApplyCtrlRightDragZoom(dragDeltaY);
+                }
+                else if (middleDragging)
+                {
+                    ApplyMiddleDragZoom(dragDeltaY);
+                }
+            }
+        }
+
+        private void EndHeldZoomCursor(bool restorePosition)
+        {
+            if (!heldZoomCursorActive)
+            {
+                return;
+            }
+            heldZoomCursorActive = false;
+            heldZoomUseMouseYAxis = false;
+            ReleaseHeldZoomClip();
+            if (restorePosition)
+            {
+                SetCursorPos(heldZoomCursorX, heldZoomCursorY);
+            }
+        }
+
+        /// <summary>
+        /// 按视口局部坐标的拖动量移动视图。固定模式下鼠标只滚内容行，横纵位移都不改
+        /// 播放位置，并始终把播放头钉在视口中心；自由模式仍可平移断开时间与屏幕的绑定。
+        /// </summary>
+        private void ApplyViewPan(float deltaX, float deltaY)
+        {
+            viewGliding = false;
+            horizontalScrollVelocity = 0f;
+            verticalScrollVelocity = 0f;
+            if (followMode == TimelineFollowMode.CenteredPlayhead)
+            {
+                if (deltaX != 0f)
+                {
+                    ApplyFixedPlayheadDrag(deltaX);
+                }
+                if (Mathf.Abs(deltaY) > 0f)
+                {
+                    TimelineViewportPanResult panned = TimelineViewportNavigation.Pan(
+                        viewStartTime, verticalScrollOffset, EffectivePixelsPerSecond, 0f, deltaY);
+                    verticalScrollOffset = panned.VerticalScrollOffset;
+                    ClampVerticalScroll();
+                }
+                RecenterFixedPlayhead();
+                return;
+            }
+
+            TimelineViewportPanResult moved = TimelineViewportNavigation.Pan(
+                viewStartTime, verticalScrollOffset, EffectivePixelsPerSecond,
+                deltaX, deltaY);
+            viewStartTime = moved.ViewStartTime;
+            verticalScrollOffset = moved.VerticalScrollOffset;
+            ClampViewStart();
+            ClampVerticalScroll();
+        }
+
+        /// <summary>重新以当前指针位置作为右键平移的抓取锚点。</summary>
+        private void ResetRightPanPointer(Vector2 screenPosition)
+        {
+            float px;
+            float py;
+            rightPanPointerValid = TryGetViewportPointer(screenPosition, out px, out py);
+            if (!rightPanPointerValid)
+            {
+                return;
+            }
+            rightPanPointerX = px;
+            rightPanPointerY = py;
+        }
+
+        /// <summary>按原始视口局部坐标跟踪右键平移，指针拖出视口也保持一比一跟手。</summary>
+        private void TrackRightPanPointer(Vector2 screenPosition)
+        {
+            float px;
+            float py;
+            if (!TryGetViewportPointer(screenPosition, out px, out py))
+            {
+                rightPanPointerValid = false;
+                return;
+            }
+            if (rightPanPointerValid)
+            {
+                // 局部 Y 是自上而下，ApplyViewPan 沿用 Unity 指针增量（向上为正），
+                // 所以纵向取反号：向下拖内容跟着向下，向上拖内容跟着向上。
+                float dx = px - rightPanPointerX;
+                float dy = rightPanPointerY - py;
+                if (dx != 0f || dy != 0f)
+                {
+                    ApplyViewPan(dx, dy);
+                }
+            }
+            rightPanPointerX = px;
+            rightPanPointerY = py;
+            rightPanPointerValid = true;
+        }
+
+        /// <summary>固定播放头始终居中；定位中优先采用本帧刚提交的时间，避免回退一帧而弹动。</summary>
+        private void RecenterFixedPlayhead()
+        {
+            float centerTime = panScrubbing && !float.IsNaN(lastSubmittedScrubTime)
+                ? lastSubmittedScrubTime
+                : PlayheadSeconds;
+            viewStartTime = TimelineViewportNavigation.ResolveFixedPlayheadViewStart(
+                true, viewStartTime, centerTime, bodyWidth, EffectivePixelsPerSecond);
+            viewGliding = false;
+            horizontalScrollVelocity = 0f;
+        }
+
+        /// <summary>开启固定模式 Shift+横向滚轮的定位会话；已有会话直接复用，鼠标拖动不经过这里。</summary>
+        private bool StartPanScrub()
+        {
+            if (panScrubbing)
+            {
+                return true;
+            }
+            string status;
+            if (!EditorPlaybackBridge.TryBeginTimelineScrub(out status))
+            {
+                return false;
+            }
+            panScrubbing = true;
+            lastSubmittedScrubTime = float.NaN;
+            scrubPending = false;
+            RefreshPointerCapture();
+            return true;
+        }
+
+        /// <summary>固定头仍居中；右键横拖改播放时间而不直接抓动屏幕上的播放头几何。</summary>
+        private void ApplyFixedPlayheadDrag(float deltaX)
+        {
+            if (!StartPanScrub())
+            {
+                RecenterFixedPlayhead();
+                return;
+            }
+            float baseTime = !float.IsNaN(lastSubmittedScrubTime)
+                ? lastSubmittedScrubTime
+                : PlayheadSeconds;
+            pendingScrubTime = TimelineViewportNavigation.FixedPlayheadScrubTarget(
+                baseTime, deltaX, EffectivePixelsPerSecond, MaximumTimelineSeconds);
+            scrubPending = true;
+            SubmitPendingScrub(true);
+            RecenterFixedPlayhead();
+        }
+
+        /// <summary>结束固定模式 Shift+横向滚轮的定位会话；顺序清标志防止重入重复提交。</summary>
+        private void FinishPanScrub()
+        {
+            bool wasWheel = wheelPanScrubbing;
+            wheelPanScrubbing = false;
+            if (wasWheel)
+            {
+                horizontalScrollVelocity = 0f;
+            }
+            if (!panScrubbing)
+            {
+                return;
+            }
+            if (scrubPending)
+            {
+                SubmitPendingScrub(true);
+            }
+            panScrubbing = false;
+            scrubPending = false;
+            EditorPlaybackBridge.EndTimelineScrub();
+            RecenterFixedPlayhead();
+            RefreshPointerCapture();
+        }
+
+        /// <summary>破坏性取消固定模式的横向拖动定位，不把未确认的滚动提交为编辑动作。</summary>
+        private void AbortPanScrub()
+        {
+            bool wasWheel = wheelPanScrubbing;
+            wheelPanScrubbing = false;
+            if (wasWheel)
+            {
+                horizontalScrollVelocity = 0f;
+            }
+            if (!panScrubbing)
+            {
+                return;
+            }
+            panScrubbing = false;
+            scrubPending = false;
+            EditorPlaybackBridge.EndTimelineScrub(false);
+            RefreshPointerCapture();
         }
 
         /// <summary>
@@ -861,7 +1362,7 @@ private static float MinimumPixelsPerSecond
                         }
                     }
                 }
-                float visible = Mathf.Max(1f, bodyWidth) / Mathf.Max(1f, pixelsPerSecond);
+                float visible = Mathf.Max(1f, bodyWidth) / Mathf.Max(1f, EffectivePixelsPerSecond);
                 viewGlideTarget = Mathf.Max(0f, at - visible * 0.34f);
             }
             catch (Exception)
@@ -887,8 +1388,16 @@ private static float MinimumPixelsPerSecond
                 return;
             }
             // 视口跟着滚到它 —— 起止都留三分之一的余量，播放头不贴边。
-            float visible = Mathf.Max(1f, bodyWidth) / Mathf.Max(1f, pixelsPerSecond);
-            viewGlideTarget = Mathf.Max(0f, seconds - visible * 0.33f);
+            float visible = Mathf.Max(1f, bodyWidth) / Mathf.Max(1f, EffectivePixelsPerSecond);
+            if (followMode == TimelineFollowMode.CenteredPlayhead)
+            {
+                viewGliding = false;
+                viewStartTime = seconds - visible * 0.5f;
+            }
+            else
+            {
+                viewGlideTarget = Mathf.Max(0f, seconds - visible * 0.33f);
+            }
             lastSubmittedScrubTime = seconds;
             // 只挪播放头 + 视口滑动：块描边交给 `MarkBlocksDirty()`，行表不用重建。
             MarkBlocksDirty();
@@ -1009,6 +1518,8 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private readonly HashSet<LevelEvent> multiSelection = new HashSet<LevelEvent>();
 
+        private bool marqueePending;
+        private Vector2 marqueePressPoint;
         private bool marqueeActive;
         /// <summary>
         /// 框选的**起点，存内容坐标**（X = 秒，Y = 行）。
@@ -1028,14 +1539,8 @@ private static float MinimumPixelsPerSecond
         private static readonly Color MarqueeFill = new Color(0.45f, 0.75f, 1f, 0.16f);
         private static readonly Color MarqueeBorder = new Color(0.45f, 0.75f, 1f, 0.55f);
 
-        /// <summary>
-        /// 框选键（Ctrl）是不是按着。
-        ///
-        /// 按着的时候块拖动要让位 —— 否则从块上按下再拖会变成"移动这个块"，
-        /// 而不是拉框。视图的 OnPointerDown 里，块命中分支排在框选之后判之外，
-        /// 靠的就是这条：Ctrl 按着时块命中不吃事件，让框选开起来。
-        /// </summary>
-        internal static bool MarqueeModifierHeld
+        /// <summary>Ctrl 是否按住：Ctrl+右键上下拖动用于缩放。</summary>
+        private static bool ControlDragZoomHeld
         {
             get
             {
@@ -1043,7 +1548,7 @@ private static float MinimumPixelsPerSecond
             }
         }
 
-        /// <summary>当前多选里的条目（框选 / Ctrl+点击选的）。拖动、删除、复制都读它。</summary>
+        /// <summary>当前多选里的条目（框选 / Shift+点击选的）。拖动、删除、复制都读它。</summary>
         internal ICollection<LevelEvent> MultiSelection
         {
             get { return multiSelection; }
@@ -1173,7 +1678,7 @@ private static float MinimumPixelsPerSecond
         /// <summary>
         /// 视口坐标（左上原点、y 向下）→ **内容坐标**（X = 秒，Y = 行）。
         ///
-        /// 和 `LocalToModulePoint` 同一套换算 —— 行高和 `RulerHeight` 都算进去，
+        /// 和 `LocalToModulePoint` 同一套换算 —— 行高和 `EffectiveRulerHeight` 都算进去，
         /// 所以改行高、滚视口之后起点仍然贴在谱面的同一处。
         /// </summary>
         private Vector2 ViewportPointToContent(Vector2 point)
@@ -1212,11 +1717,10 @@ private static float MinimumPixelsPerSecond
             }
 
             Rect band = MarqueeViewportRect();
-            // 拉出的框太小 = 只是按了一下，不是框选 —— 交给"点一下切换"那条路。
+            // 左键空白拖动即使只拉出很小的框，也只是点了一下空白：清选中，不切换某颗块。
             if (band.width < 4f && band.height < 4f)
             {
-                // 起点存的是内容坐标，点选要用视口坐标 —— 换算回去。
-                ToggleSelectionAt(ContentToViewportPoint(marqueeStartContent));
+                ClearAllSelection();
                 return;
             }
 
@@ -1402,7 +1906,7 @@ private static float MinimumPixelsPerSecond
             {
                 return false;
             }
-            if (blockRect.Bottom <= RulerHeight || blockRect.Top >= bodyHeight)
+            if (blockRect.Bottom <= EffectiveRulerHeight || blockRect.Top >= bodyHeight)
             {
                 return false;
             }
@@ -1937,7 +2441,7 @@ private static float MinimumPixelsPerSecond
             float rowTop = placement.Row * BlockStridePixels;
             float rowBottom = rowTop + BlockHeightPixels;
             float bandTop = verticalScrollOffset;
-            float bandBottom = verticalScrollOffset + Mathf.Max(1f, bodyHeight - RulerHeight);
+            float bandBottom = verticalScrollOffset + Mathf.Max(1f, bodyHeight - EffectiveRulerHeight);
             if (rowTop < bandTop - 1f || rowBottom > bandBottom + 1f)
             {
                 ScrollVerticallyToRow(placement.Row);
@@ -1945,19 +2449,23 @@ private static float MinimumPixelsPerSecond
 
             // 横向：块的左右边缘都留在这条带里就不动。
             // 留一点余量，贴着边的块也算"看不清"，还是要滚。
-            float speed = Mathf.Max(1f, pixelsPerSecond);
-            float visible = bodyWidth / speed;
-            float margin = Mathf.Min(Mathf.Max(BlockMinWidth, visible * 0.08f), visible * 0.4f);
+            float scale = cameraZoom;
+            float visible = bodyWidth / EffectivePixelsPerSecond;
+            float margin = Mathf.Min(Mathf.Max(BlockMinWidth * scale, visible * 0.08f),
+                visible * 0.4f);
             float blockLeft = placement.Time;
-            float blockRight = placement.Time
-                + TimelineBlockGeometry.DrawnWidth(
-                    placement.Item == null ? 0f : placement.Item.Duration, speed) / speed;
-            if (blockLeft < viewStartTime + margin
-                || blockRight > viewStartTime + visible - margin)
+            TimelineBlockRect blockRect = TimelineBlockGeometry.Compute(
+                placement.Time,
+                placement.Item == null ? 0f : placement.Item.Duration,
+                placement.Row,
+                CurrentViewport);
+            float blockRight = placement.Time + (blockRect.Width / EffectivePixelsPerSecond);
+            if (followMode != TimelineFollowMode.CenteredPlayhead
+                && (blockLeft < viewStartTime + margin
+                    || blockRight > viewStartTime + visible - margin))
             {
-                // 把它放到视口左侧三分之一处，前后都留得出东西看。
+                // 自由模式把它放到左侧三分之一处；固定模式横向只能由播放头位置决定。
                 viewStartTime = placement.Time - visible * 0.33f;
-                ClampViewStart();
             }
 
             // 只是把视图滚到这块：行表不用重建，块重绑交给 `MarkBlocksDirty()`。
@@ -2004,6 +2512,13 @@ private static float MinimumPixelsPerSecond
 
         private void OnDestroy()
         {
+            EndHeldZoomCursor(true);
+            AbortPanScrub();
+            rightPanPointerValid = false;
+            rightPanPending = false;
+            rightPanActive = false;
+            ctrlZoomPending = false;
+            ctrlZoomActive = false;
             if (toolkitCanvas != null)
             {
                 toolkitCanvas.Destroy();
@@ -2051,9 +2566,22 @@ private static float MinimumPixelsPerSecond
 
         private void OnDisable()
         {
+            EndHeldZoomCursor(true);
+            AbortPanScrub();
             scrubbing = false;
             middleDragging = false;
             scrubPending = false;
+            rightPanPending = false;
+            rightPanActive = false;
+            rightPanPointerValid = false;
+            ctrlZoomPending = false;
+            ctrlZoomActive = false;
+            marqueePending = false;
+            marqueeActive = false;
+            if (marqueeBand != null)
+            {
+                marqueeBand.gameObject.SetActive(false);
+            }
             pointerPressed = false;
             RefreshPointerCapture();
             EditorPlaybackBridge.CancelTimelineScrub();
@@ -2082,13 +2610,16 @@ private static float MinimumPixelsPerSecond
             // 缩放窗口高度才被纠正——表现出来就是面板「要点一下才出来」。
             lastRootWidth = rootWidth;
             lastRootHeight = rootHeight;
-            bodyWidth = rootWidth - (GutterWidth + ContentShift) - GutterWidth - RowGutterWidth;
+            bodyWidth = rootWidth - (GutterWidth + ContentShift) - GutterWidth - EffectiveRowGutterWidth;
             bodyHeight = Mathf.Max(32f, rootHeight - headerHeight - 8f);
 
-            SetTopLeft(viewport, GutterWidth + ContentShift + RowGutterWidth, headerHeight,
+            SetTopLeft(viewport, GutterWidth + ContentShift + EffectiveRowGutterWidth, headerHeight,
                 bodyWidth, bodyHeight);
 
-            SetTopLeft(rulerBackdrop, 0f, 0f, bodyWidth, RulerHeight);
+            SetTopLeft(rulerBackdrop, 0f, 0f, bodyWidth, EffectiveRulerHeight);
+            // 底边线是背板的子节点，不会跟着父节点高度走；镜头改标尺高度时
+            // 必须单独重摆，否则缩小时它会留在 27px 处成为内容区的残线。
+            SetTopLeft(rulerBottomBorder, 0f, EffectiveRulerHeight - 1f, bodyWidth, 1f);
 
             // 工具区高度可能因为面板换行而变过，按钮要重新摆。
             RefreshEventPalette();
@@ -2116,11 +2647,60 @@ private static float MinimumPixelsPerSecond
             }
         }
 
+        private void OnApplicationFocus(bool hasFocus)
+        {
+            if (!hasFocus && heldZoomCursorActive)
+            {
+                // 焦点离开时立刻解除系统裁剪，下一次回焦后从头开始。
+                EndHeldZoomCursor(false);
+            }
+        }
+
         private void Update()
         {
             if (root == null || viewport == null)
             {
                 return;
+            }
+            // 光标锁定期间由系统光标位移驱动缩放。放在本帧任何视图刷新之前，
+            // 缩放结果当帧就能落到块与标尺上，不靠 EventSystem 的回拨事件。
+            if (heldZoomCursorActive)
+            {
+                if (ctrlZoomActive)
+                {
+                    if (!Application.isFocused)
+                    {
+                        EndHeldZoomCursor(false);
+                    }
+                    else if (Input.GetMouseButton(1) && ControlDragZoomHeld)
+                    {
+                        TickHeldZoomCursor();
+                    }
+                    else if (!Input.GetMouseButton(1) || !ControlDragZoomHeld)
+                    {
+                        // 松开 Ctrl 后交给右键拖动的平移分支；先把物理光标留在原地，避免回位造成跳抓。
+                        EndHeldZoomCursor(Input.GetMouseButton(1));
+                    }
+                }
+                else if (middleDragging)
+                {
+                    if (!Application.isFocused)
+                    {
+                        EndHeldZoomCursor(false);
+                    }
+                    else if (Input.GetMouseButton(2))
+                    {
+                        TickHeldZoomCursor();
+                    }
+                    else
+                    {
+                        EndHeldZoomCursor(true);
+                    }
+                }
+                else
+                {
+                    EndHeldZoomCursor(false);
+                }
             }
             // **时间轴每帧耗时（诊断）。** 之前这里是最大测量盲区：整帧里那笔
             // "说不清在哪"的时间很可能就在时间轴。下面三段（块收集 / 块重绑 /
@@ -2135,8 +2715,7 @@ private static float MinimumPixelsPerSecond
             // 这里曾经还会拍一张「谁在播」的快照、每帧把快照里的实例 Play()
             // 一遍 —— 那是和域并行的第二个写入方，判据还跟播放头时间无关，
             // 拖回去重播就会把事件之前的发射器提前点亮（见 ParticleWatch）。
-            ParticleWatch.ScrubbingActive = scrubbing || centerBrowseScrubbing
-                || centeredScrubActive;
+            ParticleWatch.ScrubbingActive = scrubbing;
 
             // **下面这些以前没有单独计时。** 实测 Timeline.U 能到 7.15ms，
             // 而 Collect / UpdateBlocks / Ruler 三项加起来只有 0.02ms ——
@@ -2257,7 +2836,7 @@ private static float MinimumPixelsPerSecond
 
             EditorPlaybackSnapshot snapshot = EditorPlaybackBridge.ReadSnapshot();
             totalDuration = Mathf.Max(totalDuration, snapshot.Duration);
-            float visibleDuration = bodyWidth / Mathf.Max(1f, pixelsPerSecond);
+            float visibleDuration = bodyWidth / Mathf.Max(1f, EffectivePixelsPerSecond);
             // **每帧重算，不累积。**
             //
             // 横向范围取「块内容到哪儿」和「播放头在哪儿」的较大值。
@@ -2275,164 +2854,15 @@ private static float MinimumPixelsPerSecond
                 navigationDuration = Mathf.Max(navigationDuration, snapshot.CurrentTime + visibleDuration);
             }
 
-            // 固定播放头下的 Shift+滚轮：**和自由模式同一套速度模型**，
-            // 位移 = 速度 × dt（速度单位是秒/秒），速度按指数衰减。
-            if (centeredScrubActive)
-            {
-                if (Mathf.Abs(centeredScrubVelocity) > 0.0002f)
-                {
-                    float scrubNow = snapshot.CurrentTime;
-                    // **上界是固定的 `MaximumTimelineSeconds`（安全网，业务上等于无边界），
-                    // 不跟谱面内容终点走。**
-                    //
-                    // 早先上界是 `navigationDuration`（内容终点）。当时为了让播放头
-                    // 能滚到末尾之后的空白，试过把它放宽到「末尾再往后一屏」，结果
-                    // 滚过末尾之后整个 Shift+滚轮彻底失灵、退回自由模式也不恢复
-                    // （用户实测：「刚刚滚到后面后不知道怎么了，Shift+滚轮完全
-                    // 滚不动了，刚刚还能滚的」）。那次失灵的真因当时没查到，后来
-                    // 改成固定 24 小时、并在撞界那一帧不提交被夹过的值，才绕开它。
-                    //
-                    // 固定播放头的本职是「播放头居中、内容从中间滑过」，末尾之后的
-                    // 空白应该靠**自由模式**去摆（那边视图独立于播放头）。
-                    float scrubTarget = scrubNow + centeredScrubVelocity * Time.unscaledDeltaTime;
-                    float scrubNext = Mathf.Clamp(scrubTarget, 0f, MaximumTimelineSeconds);
-                    // **撞界只能比「夹取前后是不是同一个值」，不能比绝对误差。**
-                    //
-                    // 原来写的是 `Abs(scrubNext - 原始值) > 0.00001f`。时间超过
-                    // 256 秒之后，float 的半个 ULP 就有 1.5e-5，比 1e-5 的阈值还大：
-                    // 上限明明在 86400 秒、根本没发生夹取，这里却会随机判成「撞界」
-                    // —— 速度作废、会话结束、本帧不提交，表现就是「固定播放头滚到
-                    // 谱面末尾，每滚一格播放头定住一下」。
-                    // 实测（2026-12-09 Player.log）：t=256~263 这一段 1389 帧里有
-                    // 121 帧误判撞界，播放头在同一个 t 上卡了五十多帧；同期帧时长
-                    // 最大 16.4ms、提交耗时最大 6.3ms —— 不是求值慢，是判定错了。
-                    // 逐位比较没有阈值：没发生夹取时两个值必然完全相同。
-                    bool hitBoundary = scrubNext != scrubTarget;
-                    if (hitBoundary)
-                    {
-                        // 撞到时间轴头/尾：速度作废，**并且这一帧不提交时间**。
-                        //
-                        // 「不提交」是关键。`scrubNext` 已经被 Clamp 顶到边界值，
-                        // 而上界现在是 86400 秒 —— 照旧提交就等于把播放头一把
-                        // 推到 24 小时处，视图跟着飞过去；再想滚回来得滚过一整天
-                        // 的距离，表现就是「卡住十几秒动不了」。
-                        //
-                        // 上界改成固定值之前没这个问题：那时上界是
-                        // `navigationDuration`，撞上去最多也就跑到谱面末尾，
-                        // 距离不远，用户感觉不出来。
-                        centeredScrubVelocity = 0f;
-                        centeredScrubActive = false;
-                        scrubPending = false;
-                        EditorPlaybackBridge.EndTimelineScrub();
-                        // **不 return。** 这段在 `Update` 里，后面还有视图摆正、
-                        // 数据刷新等每帧该做的事；提前返回会让它们整帧跳过，
-                        // 留下不一致的状态（实测表现就是「滚不动，要等十几秒」）。
-                        // 靠下面的 `hitBoundary` 让这一帧不提交 `scrubNext` 即可。
-                    }
-                    else
-                    {
-                        centeredScrubVelocity *=
-                            Mathf.Exp(-Time.unscaledDeltaTime * HorizontalScrollDecay);
-                        // **退出阈值必须高于提交阈值（0.001 秒/帧）。**
-                        //
-                        // 原来写的 0.0002（每秒移动 0.0002 秒）意味着一帧只走
-                        // 3 微秒 —— 而 `SubmitPendingScrub` 里有个「时间差小于
-                        // 0.001 秒就当没变、跳过」的判据，于是每帧都被跳过：
-                        // 提交不上去，`centeredScrubActive` 又一直为真，
-                        // 速度只能慢慢衰减到最后才退出去。
-                        // 表现就是「滚不动，要等十几秒才恢复」——日志实测
-                        // `vel` 从 0.00025 一路磨到 0.00020，就在这条死路上。
-                        //
-                        // 抬到 0.01（每秒 0.01 秒，一帧约 0.16 毫秒的移动量）
-                        // 之后，越过它的那一帧一定够得着提交阈值，滚动立刻收尾。
-                        // 这个量级的移动肉眼看不出来，砍掉不影响手感。
-                        bool finishing = Mathf.Abs(centeredScrubVelocity) < 0.01f;
-                        if (finishing)
-                        {
-                            centeredScrubVelocity = 0f;
-                        }
-                        // **只在没撞边界时提交。** 撞边界那一帧的 `scrubNext`
-                        // 已经被 Clamp 顶到 86400 秒，提交它等于把播放头推到
-                        // 24 小时处（见上面那段说明）。
-                        pendingScrubTime = scrubNext;
-                        scrubPending = true;
-                        nextScrubSubmitTime = 0f;
-                        if (finishing)
-                        {
-                            // 提交完最后这一帧再退出 scrub 会话。
-                            // **先提交后结束**：反过来的话最后那段位移会丢。
-                            SubmitPendingScrub(true);
-                            centeredScrubActive = false;
-                            EditorPlaybackBridge.EndTimelineScrub();
-                        }
-                    }
-                }
-                else
-                {
-                    centeredScrubActive = false;
-                    SubmitPendingScrub(true);
-                    EditorPlaybackBridge.EndTimelineScrub();
-                }
-            }
-
-            // 固定播放头：**播放中每帧精确摆正，其它时候缓动滑回。**
-            //
-            // 为什么分两种：一直用缓动的话，播放时视图会恒定落后一点点
-            // （实测 533px/s 下落后约 53px，看起来就是"没固定在中间"）；
-            // 一直硬摆的话，切换模式 / 手动横滚回位会"啪"地跳。
-            if (followMode == TimelineFollowMode.CenteredPlayhead)
-            {
-                float centeredTarget = CenteredViewTarget();
-                // 三种情况必须**精确摆正**（不能缓动）：
-                //   · 正在播放；
-                //   · Shift+滚轮扫时间；
-                //   · 中键横拖扫时间（`centerBrowseScrubbing`）。
-                // 后两者播放头是每帧被推着走的，缓动跟不上 —— 表现出来就是
-                // "播放头先左右飘、松手后再慢慢回到中间"。
-                bool playing = snapshot.State == EditorPlaybackState.Playing
-                    || centeredScrubActive
-                    || centerBrowseScrubbing;
-                if (playing)
-                {
-                    if (Mathf.Abs(viewStartTime - centeredTarget) > 0.0001f)
-                    {
-                        viewStartTime = centeredTarget;
-                        ClampCenteredViewStart();
-                        // 纯视口位置：块重绑由 `UpdateBlocks` 的视图快照识别，
-                        // 行表更不会因为视图动了而变。
-                    }
-                }
-                // **指针拖播放头期间不许回中。** 拖动的目标时间是按
-                // 「视图起点 + 指针 x」算出来的（`QueueScrubAtX`），一回中
-                // 视图起点每帧都在变，目标时间就跟着漂，拖到哪儿都会自己
-                // 往前跑；边缘自动滚动也要求视图能自由平移才推得动。
-                // 松手（`scrubbing` 落下）之后这里自然恢复缓动回中。
-                // 拖块期间同样不许回中：块时间按「指针位移 + 贴边横滚秒数」算，
-                // 回中会每帧改视图起点，滚出来的位移和视图对不上，块会漂。
-                else if (!scrubbing && !blockDragActive
-                    && Time.unscaledTime >= centeredHoldUntil
-                    && Mathf.Abs(viewStartTime - centeredTarget) > 0.0005f)
-                {
-                    float k = 1f - Mathf.Exp(-Time.unscaledDeltaTime * CenterLerpSpeed);
-                    viewStartTime = Mathf.Lerp(viewStartTime, centeredTarget, k);
-                    ClampCenteredViewStart();
-                    // 纯视口缓动：视图快照会识别，行表不用重建。
-                }
-                // 固定播放头自己不产生横向速度：位置由上面每帧算死。
-                horizontalScrollVelocity = 0f;
-            }
-
-            // 「定位到播放头」的滑动（自由模式用；固定模式由上面的缓动代劳）。
+            // 「定位到播放头」的滑动（自由模式用；固定模式由帧末跟随代劳）。
             if (viewGliding)
             {
                 float k = 1f - Mathf.Exp(-Time.unscaledDeltaTime * CenterLerpSpeed);
                 viewStartTime = Mathf.Lerp(viewStartTime, viewGlideTarget, k);
-                ClampViewStart();
                 // 纯视口滑动：视图快照会识别，行表不用重建。
                 if (Mathf.Abs(viewStartTime - viewGlideTarget) < 0.002f)
                 {
                     viewStartTime = viewGlideTarget;
-                    ClampViewStart();
                     viewGliding = false;
                 }
             }
@@ -2441,20 +2871,21 @@ private static float MinimumPixelsPerSecond
             ApplyZoomSmoothing();
             ApplyRowHeightSmoothing();
             ApplyScrollSmoothing();
-            // **缩放不再重排行号。**（2026-12-06 用户定）
-            //
-            // 原来这里会在平滑缩放收尾时补排一次（`ZoomAt` 期间只记账），
-            // 于是「缩放停手 → 行号变 → 排版乱」—— 用当前缩放算占位，
-            // 同一张谱每次结果都不同，还会把类型带撑出大量空行。
-            //
-            // 现在：排版只由两件事决定 —— **打开谱面** 和 **工程 → 重置时间轴排版**。
-            // 缩放只改"画多宽"，不动行号。
-            if (repackDueTime < 0f && Mathf.Abs(zoomPendingLog) < 1e-5f)
+            // 固定播放头是镜头不变量：暂停、缩放、平移和横滚都以同一最新时间居中。
+            // 本帧刚提交的定位结果优先，不能再拿旧快照把刚拖到的位置拉回去。
+            if (followMode == TimelineFollowMode.CenteredPlayhead)
             {
-                repackDueTime = 0f;
-                // 缩放手势可能留下未落地的缩放，画面要重画 —— 但**行号没变**，
-                // 所以只是重绘，不是重排。
-                layoutDirty = true;
+                float centerTime = snapshot.CurrentTime;
+                // 固定播放头的拖动会话里，已提交的定位时间是本帧唯一可信的目标：
+                // 播放桥快照可能还落后一帧，若拿它居中，下一帧就会先弹回旧位置。
+                if ((panScrubbing || scrubbing) && !float.IsNaN(lastSubmittedScrubTime))
+                {
+                    centerTime = lastSubmittedScrubTime;
+                }
+                viewStartTime = TimelineViewportNavigation.ResolveFixedPlayheadViewStart(
+                    true, viewStartTime, Mathf.Max(0f, centerTime),
+                    bodyWidth, EffectivePixelsPerSecond);
+                viewGliding = false;
             }
             PreviewDiagnostics.RecordPart("T.Scroll", Since(__segWatch2));
 
@@ -2490,6 +2921,7 @@ private static float MinimumPixelsPerSecond
 
             __segWatch2 = System.Diagnostics.Stopwatch.GetTimestamp();
             UpdatePlayhead(snapshot);
+            UpdateOriginMarker();
             PreviewDiagnostics.RecordPart("T.Playhead", Since(__segWatch2));
 
             PreviewDiagnostics.RecordPart("Timeline.U",
@@ -2528,7 +2960,16 @@ private static float MinimumPixelsPerSecond
             bool control = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
             bool alt = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
             bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-            ScrollBy(eventData.scrollDelta.y, control, alt, shift);
+            float anchorX = Mathf.Max(1f, bodyWidth) * 0.5f;
+            float anchorY = Mathf.Max(0f, bodyHeight) * 0.5f;
+            float pointerX;
+            float pointerY;
+            if (TryGetViewportPoint(eventData.position, out pointerX, out pointerY))
+            {
+                anchorX = pointerX;
+                anchorY = pointerY;
+            }
+            ScrollBy(eventData.scrollDelta.y, control, alt, shift, anchorX, anchorY);
             eventData.Use();
         }
 
@@ -2604,6 +3045,14 @@ private static float MinimumPixelsPerSecond
 
         internal void ScrollBy(float wheelDelta, bool control, bool alt, bool shift)
         {
+            ScrollBy(wheelDelta, control, alt, shift,
+                Mathf.Max(1f, bodyWidth) * 0.5f,
+                Mathf.Max(0f, bodyHeight) * 0.5f);
+        }
+
+        internal void ScrollBy(float wheelDelta, bool control, bool alt, bool shift,
+            float anchorX, float anchorY)
+        {
             if (Mathf.Approximately(wheelDelta, 0f))
             {
                 return;
@@ -2631,63 +3080,33 @@ private static float MinimumPixelsPerSecond
                 {
                     return;
                 }
-                AddVerticalScrollDelta(-wheelDelta * rowHeight * 1.7f);
+                AddVerticalScrollDelta(-wheelDelta * EffectiveRowHeight * 1.7f);
                 return;
             }
 
             if (control)
             {
-                // **Ctrl+滚轮走平滑缩放**：只记欠账（倍率的对数），
-                // 由 `ApplyZoomSmoothing` 每帧花掉，手感才不顿。
-                AddZoomDelta(wheelDelta > 0f ? 1.25f : 0.8f, bodyWidth * 0.5f);
+                // Ctrl+滚轮已取消：Ctrl 组合不触发任何视口动作。
+                return;
             }
             else if (alt)
             {
                 // **Alt+滚轮走平滑行高**：只记欠账，由 `ApplyRowHeightSmoothing`
                 // 每帧花掉，行高才是一段连续变化而不是一格一跳。
+                rowHeightAnchorY = anchorY;
                 rowHeightPending += wheelDelta > 0f ? RowHeightStep : -RowHeightStep;
                 rowHeightPersistPending = true;
-                // 行高只改像素步距、不改事件落在哪一行；真正应用在
-                // `SetRowHeight`，那边会自己做块重绑。
             }
             else if (shift)
             {
-                // 只有按住 Shift 才横滚。固定播放头下也滚 —— 先把手动位置
-                // 交给用户，停手一会儿再缓动滑回中间（不让每帧的缓动抢手）。
+                // 两种跟随模式下 Shift+滚轮都只横移镜头画布，不再扫时间。
                 float pixels = wheelDelta * 150f;
-                if (followMode == TimelineFollowMode.CenteredPlayhead)
-                {
-                    // **固定播放头下横滚 = 挪时间**，视图不挪 —— 播放头始终钉在正中。
-                    // 往 `centeredScrubVelocity` 上叠速度（单位是秒/秒），
-                    // 和自由模式同一套速度模型。
-                    if (!centeredScrubActive)
-                    {
-                        centeredScrubVelocity = 0f;
-                        centeredScrubActive = true;
-                        string scrubStatus;
-                        EditorPlaybackBridge.TryBeginTimelineScrub(out scrubStatus);
-                    }
-                    // 和 `AddHorizontalScrollDelta` 同一条换算（含方向）：
-                    // 自由模式是 `AddHorizontalScrollDelta(-pixels)`，
-                    // 所以这里也要取负，两个模式滚同一个方向时间走同一个方向。
-                    centeredScrubVelocity += -pixels * WheelVelocityGain
-                        / Mathf.Max(1f, pixelsPerSecond);
-                    MarkManualNavigation();
-                }
-                else
-                {
-                    AddHorizontalScrollDelta(-pixels);
-                }
+                AddHorizontalScrollDelta(-pixels);
             }
             else
             {
-                // **普通滚轮一律纵向滚动。**
-                //
-                // 原来这里多了一条 `|| GetMaximumVerticalScroll() <= 0.01f`：
-                // 纵向没有可滚空间时改滚横向。但主体改 uGUI 之后，纵向可滚
-                // 高度一度算成 0，于是普通滚轮全被当成横滚 —— 表现就是
-                // 「往上滚，画面往左跑」。纵向没得滚时就应该什么都不动。
-                AddVerticalScrollDelta(-wheelDelta * rowHeight * 1.7f);
+                // 普通滚轮先累计本格目标，再由短时平滑追上去；没有松手后的速度惯性。
+                QueueWheelZoomWithAcceleration(wheelDelta, anchorX, anchorY);
             }
 
             // 滚轮的四条分支都只动视图（缩放 / 行高 / 横滚 / 纵滚）：
@@ -2702,48 +3121,42 @@ private static float MinimumPixelsPerSecond
         /// 之后还滑几秒（触控板会连发动量事件，速度叠起来停不下来）。
         /// </summary>
         /// <summary>
-        /// 记一笔缩放欠账（Ctrl+滚轮走这里）。**不直接改 `pixelsPerSecond`** ——
-        /// 真正的改动交给 `ApplyZoomSmoothing` 每帧按指数逼近花掉。
-        ///
-        /// `anchorX` 是这一整段缩放固定的锚点。第一次记账时定下，
-        /// 之后连续滚轮都沿用（除非换了锚点位置超过一小段，见下）。
+        /// 中键拖动或普通滚轮的平滑缩放共用入口：按倍率记一笔对数欠账。
+        /// 普通滚轮用更快的逼近速度，在约 0.1 秒内走掉绝大部分并很快精确收尾，
+        /// 既没有整格瞬跳的顿感，也不会像速度惯性那样松手后持续滑行。
+        /// `anchorX` 是这一段缩放固定的锚点；第一次记账时定下，
+        /// 之后连续滚轮只在锚点移动超过一小段时更新。
         /// </summary>
-        private void AddZoomDelta(float factor, float anchorX)
+        private void QueueSmoothZoom(float factor, float anchorX, float anchorY, float smoothSpeed)
         {
-            if (Mathf.Approximately(factor, 1f))
+            if (float.IsNaN(factor) || float.IsInfinity(factor) || factor <= 0f
+                || Mathf.Approximately(factor, 1f))
             {
                 return;
             }
             if (Mathf.Abs(zoomPendingLog) < 1e-5f)
             {
-                // 欠账已经花完（或本来就没有）：这是新一段缩放，锚点按这次定。
                 zoomAnchorX = anchorX;
+                zoomAnchorY = anchorY;
             }
-            else if (Mathf.Abs(anchorX - zoomAnchorX) > 4f)
+            else if (Mathf.Abs(anchorX - zoomAnchorX) > 4f
+                || Mathf.Abs(anchorY - zoomAnchorY) > 4f)
             {
-                // 上一段还没滑完，但鼠标已经挪到别处 —— 用户显然在重新瞄准。
-                // 直接接受新锚点，否则画面会绕着旧位置扭。
                 zoomAnchorX = anchorX;
+                zoomAnchorY = anchorY;
             }
             zoomPendingLog += Mathf.Log(factor);
-            // 这里只记账，`pixelsPerSecond` 还没动；真正改它的是
-            // `ApplyZoomSmoothing` → `ZoomAt`，那边会置齐标记。
+            zoomSmoothSpeed = smoothSpeed;
         }
 
         /// <summary>
-        /// 每帧把缩放欠账花掉一点：`step = pending · (1 − e^(−k·dt))`。
-        ///
-        /// 真正应用的是 `Mathf.Exp(step)` 这个倍率 —— 所以是"按比例逼近"，
-        /// 不论当前缩放到哪一档，观感都是匀速推近/推远。
+        /// 每帧花掉缩放欠账：由纯函数按帧时长、逼近速度和单帧上限算出本帧的对数增量。
+        /// 剩余量到收尾阈值时一次补齐并归零，不留持续拖尾；Ctrl+右键仍直接缩放不经过这里。
         /// </summary>
         private void ApplyZoomSmoothing()
         {
-            if (Mathf.Abs(zoomPendingLog) < 1e-5f)
+            if (zoomPendingLog == 0f)
             {
-                if (zoomPendingLog != 0f)
-                {
-                    zoomPendingLog = 0f;
-                }
                 return;
             }
             float delta = Time.unscaledDeltaTime;
@@ -2751,27 +3164,28 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
-            float k = 1f - Mathf.Exp(-delta * ZoomSmoothSpeed);
-            float step = zoomPendingLog * k;
-            // 夹一下，免得单帧一步跨过整个缩放范围（低帧率时 k 会很大）。
-            step = Mathf.Clamp(step, -0.6f, 0.6f);
-            float factor = Mathf.Exp(step);
-            float before = pixelsPerSecond;
-            ZoomAt(factor, zoomAnchorX);
-            // `ZoomAt` 撞到上下限时倍率会被夹住，此时欠账必须清掉，
+            TimelineZoomSmoothingStep step = TimelineViewportNavigation.AdvanceZoomSmoothing(
+                zoomPendingLog, delta, zoomSmoothSpeed, 0.6f,
+                TimelineViewportNavigation.WheelZoomSettleEpsilonLog);
+            if (float.IsNaN(step.RemainingLog) || float.IsInfinity(step.RemainingLog)
+                || step.AppliedLog == 0f)
+            {
+                if (float.IsNaN(step.RemainingLog) || float.IsInfinity(step.RemainingLog))
+                {
+                    zoomPendingLog = 0f;
+                }
+                return;
+            }
+            float beforeZoom = cameraZoom;
+            ApplyWheelZoom(Mathf.Exp(step.AppliedLog));
+            // 撞到上下限时倍率会被夹住，此时欠账必须清掉，
             // 否则它一直"想"缩，用户反方向滚一下要先抵消掉这段欠账。
-            if (Mathf.Approximately(before, pixelsPerSecond))
+            if (Mathf.Approximately(beforeZoom, cameraZoom))
             {
                 zoomPendingLog = 0f;
                 return;
             }
-            zoomPendingLog -= step;
-            if (Mathf.Abs(zoomPendingLog) < 1e-5f)
-            {
-                zoomPendingLog = 0f;
-            }
-            // 这里不用再置脏：改 `pixelsPerSecond` 的 `ZoomAt` 自己会置
-            // `layoutDirty`（停手那一帧）并让块重绑。
+            zoomPendingLog = step.RemainingLog;
         }
 
         /// <summary>
@@ -2786,23 +3200,41 @@ private static float MinimumPixelsPerSecond
             // 只改纵向滚动速度：视图快照（`boundScrollOffset`）会识别。
         }
 
-        /// <summary>横向滚轮：同上，叠到横向速度上。</summary>
+        /// <summary>Shift+横向滚轮：只给视图横移叠速度，不改播放时间。</summary>
         private void AddHorizontalScrollDelta(float pixels)
         {
             viewGliding = false;
+            if (followMode == TimelineFollowMode.CenteredPlayhead)
+            {
+                if (scrubbing || Mathf.Abs(pixels) <= 0.001f)
+                {
+                    return;
+                }
+                horizontalScrollVelocity += pixels * WheelVelocityGain;
+                if (!wheelPanScrubbing || !panScrubbing)
+                {
+                    wheelPanScrubbing = false;
+                    if (!StartPanScrub())
+                    {
+                        horizontalScrollVelocity = 0f;
+                        RecenterFixedPlayhead();
+                        return;
+                    }
+                    wheelPanScrubbing = true;
+                }
+                MarkManualNavigation();
+                return;
+            }
             horizontalScrollVelocity += pixels * WheelVelocityGain;
             MarkManualNavigation();
-            // 只改横向滚动速度：视图快照（`boundViewStart`）会识别。
         }
 
         /// <summary>
         /// 每帧推进滚动：**位移 = 速度 × dt**，速度按 `e^(-decay·dt)` 衰减。
         ///
-        /// 连续滚轮时速度是累加的，所以越滚越快；停手后速度自然衰减到零，
-        /// 惯性有但有限。
-        ///
-        /// **撞到边界要立刻把速度清零** —— 否则会贴着边一直"想"滚，
-        /// 用户往反方向滚时第一下先被这段残余抵消掉。
+        /// 横向与纵向共用同一个纯函数步骤：本帧先按当前速度移动，再为下一帧减速。
+        /// 视图移动不是停稳条件，只有速度衰减到阈值以下才归零。这样连续滚轮会累加速度，
+        /// 停手后还会沿原方向滑行一段，既不把每格变成一次离散跳动，也不会无限滑行。
         /// </summary>
         private void ApplyScrollSmoothing()
         {
@@ -2811,123 +3243,147 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
-            if (Mathf.Abs(verticalScrollVelocity) > 0.5f)
+
+            if (verticalScrollVelocity != 0f)
             {
-                float before = verticalScrollOffset;
-                verticalScrollOffset += verticalScrollVelocity * delta;
-                ClampVerticalScroll();
-                if (Mathf.Abs(before - verticalScrollOffset) < 0.0001f)
-                {
-                    // 顶到边界：速度作废。
-                    verticalScrollVelocity = 0f;
-                }
-                else
-                {
-                    verticalScrollVelocity *= Mathf.Exp(-delta * VerticalScrollDecay);
-                    if (Mathf.Abs(verticalScrollVelocity) < 0.5f)
-                    {
-                        verticalScrollVelocity = 0f;
-                    }
-                }
-            }
-            else if (verticalScrollVelocity != 0f)
-            {
-                verticalScrollVelocity = 0f;
+                TimelineInertialScrollStep step = TimelineViewportNavigation.AdvanceInertialScroll(
+                    verticalScrollVelocity, delta, VerticalScrollDecay, 0.5f);
+                verticalScrollOffset += step.DisplacementPixels;
+                verticalScrollVelocity = step.Velocity;
             }
 
-            if (Mathf.Abs(horizontalScrollVelocity) > 0.05f)
+            if (followMode == TimelineFollowMode.CenteredPlayhead)
             {
-                // 横向衰减更慢（`HorizontalScrollDecay`），惯性更长。
-                float before = viewStartTime;
-                viewStartTime += horizontalScrollVelocity * delta
-                    / Mathf.Max(1f, pixelsPerSecond);
-                ClampViewStart();
-                if (Mathf.Abs(before - viewStartTime) < 0.0000001f)
+                if (!wheelPanScrubbing)
                 {
                     horizontalScrollVelocity = 0f;
+                    return;
                 }
-                else
+                if (!panScrubbing)
                 {
-                    horizontalScrollVelocity *= Mathf.Exp(-delta * HorizontalScrollDecay);
-                    if (Mathf.Abs(horizontalScrollVelocity) < 0.05f)
-                    {
-                        horizontalScrollVelocity = 0f;
-                    }
+                    wheelPanScrubbing = false;
+                    horizontalScrollVelocity = 0f;
+                    return;
                 }
+                float pixelsPerSecond = Mathf.Max(1f, EffectivePixelsPerSecond);
+                TimelineInertialScrollStep step = TimelineViewportNavigation.AdvanceInertialScroll(
+                    horizontalScrollVelocity, delta, HorizontalScrollDecay, 0.05f);
+                float stepSeconds = step.DisplacementPixels / pixelsPerSecond;
+                if (Mathf.Abs(stepSeconds) < ScrubTimeEpsilon)
+                {
+                    horizontalScrollVelocity = 0f;
+                    FinishPanScrub();
+                    return;
+                }
+                float baseTime = !float.IsNaN(lastSubmittedScrubTime)
+                    ? lastSubmittedScrubTime
+                    : PlayheadSeconds;
+                float targetTime = TimelineViewportNavigation.FixedPlayheadScrubTarget(
+                    baseTime, -step.DisplacementPixels, pixelsPerSecond,
+                    MaximumTimelineSeconds);
+                if (Mathf.Abs(targetTime - baseTime) < 0.0000001f)
+                {
+                    horizontalScrollVelocity = 0f;
+                    FinishPanScrub();
+                    return;
+                }
+                pendingScrubTime = targetTime;
+                scrubPending = true;
+                SubmitPendingScrub(true);
+                horizontalScrollVelocity = step.Velocity;
+                if (horizontalScrollVelocity == 0f)
+                {
+                    FinishPanScrub();
+                }
+                return;
             }
-            else if (horizontalScrollVelocity != 0f)
+
+            if (horizontalScrollVelocity != 0f)
             {
-                horizontalScrollVelocity = 0f;
+                TimelineInertialScrollStep step = TimelineViewportNavigation.AdvanceInertialScroll(
+                    horizontalScrollVelocity, delta, HorizontalScrollDecay, 0.05f);
+                viewStartTime += step.DisplacementPixels
+                    / Mathf.Max(1f, EffectivePixelsPerSecond);
+                horizontalScrollVelocity = step.Velocity;
             }
-            // 这里原来有一个 `dirty` 局部量，只用来标视图脏。
-            // 滚动的结果全在视图几何里（起点 / 纵向偏移 / 缩放），
-            // `UpdateBlocks` 的视图快照会识别，不需要任何脏标记 —— 一并删掉。
         }
 
         public void OnPointerDown(PointerEventData eventData)
         {
-            // **中键按下立刻截断惯性，而且优先级最高。**
-            //
-            // 滚轮滚出来的惯性会持续好几百毫秒。用户想用中键平移/扫时间时，
-            // 那是逆着还在跑的惯性在拖 —— 手感上像"拖不动"，松手后
-            // 惯性又把人拽回去。
-            //
-            // 放在最前面，连右键菜单都不让它抢：中键的语义就是
-            //「我现在要直接控制位置」，任何还在自动跑的位移都该当场停下。
-            if (eventData.button == PointerEventData.InputButton.Middle)
-            {
-                horizontalScrollVelocity = 0f;
-                verticalScrollVelocity = 0f;
-                // 清扫时间那边的速度和「回位延迟」：否则松手后视图
-                // 还会按旧速度继续滑一下，或者被延迟的回位拽走。
-                centeredScrubVelocity = 0f;
-                centeredHoldUntil = 0f;
-                eventData.Use();
-            }
-
-            // **右键点模块 = 弹出操作菜单。**
-            //
-            // 原来右键直接进重命名。现在模块能做的事多了（复制 / 剪切 / 粘贴 /
-            // 删除 / 展开 / 重命名），塞不进一个手势，改成一颗悬浮列表，
-            // 重命名也收进列表里。放在最前面（不受铅笔/框选影响），
-            // 也不参与下面的任何左键逻辑。
-            if (eventData.button == PointerEventData.InputButton.Right && !modulePencilActive)
-            {
-                ResetModuleRightClickWatch();
-                float rx;
-                float ry;
-                bool gotPoint = TryGetViewportPoint(eventData.position, out rx, out ry);
-                if (gotPoint)
-                {
-                    // **任何地方都弹**：模块 / 事件块 / 空白，各有各的菜单。
-                    ShowTimelineContextMenu(eventData.position, new Vector2(rx, ry));
-                }
-                else
-                {
-                    CloseModuleContextMenu();
-                }
-                eventData.Use();
-                return;
-            }
-
-            if ((eventData.button != PointerEventData.InputButton.Left
-                    && eventData.button != PointerEventData.InputButton.Middle)
+            PointerEventData.InputButton button = eventData.button;
+            if ((button != PointerEventData.InputButton.Left
+                    && button != PointerEventData.InputButton.Middle
+                    && button != PointerEventData.InputButton.Right)
                 || scrubbing)
             {
                 return;
             }
 
-            pointerPressed = true;
-            RefreshPointerCapture();
-            if (eventData.button != PointerEventData.InputButton.Left)
+            // 新的鼠标按下一律结束上一段 Shift+滚轮惯性定位，避免松手后还被旧速度带走。
+            if (wheelPanScrubbing)
             {
+                horizontalScrollVelocity = 0f;
+                FinishPanScrub();
+            }
+
+            // 右键：Ctrl+右键上下拖动缩放；不按 Ctrl 时先记账，拖起来是固定平移，没拖才在抬起时弹菜单。
+            if (button == PointerEventData.InputButton.Right)
+            {
+                if (modulePencilActive)
+                {
+                    eventData.Use();
+                    return;
+                }
+                CloseModuleContextMenu();
+                if (ControlDragZoomHeld)
+                {
+                    rightPanPending = false;
+                    rightPanActive = false;
+                    rightPanPointerValid = false;
+                    ctrlZoomPending = true;
+                    ctrlZoomActive = false;
+                    viewGliding = false;
+                    horizontalScrollVelocity = 0f;
+                    verticalScrollVelocity = 0f;
+                    zoomPendingLog = 0f;
+                }
+                else
+                {
+                    ctrlZoomPending = false;
+                    ctrlZoomActive = false;
+                    rightPanPending = true;
+                    rightPanActive = false;
+                    ResetRightPanPointer(eventData.position);
+                }
+                pointerPressed = true;
+                RefreshPointerCapture();
+                eventData.Use();
                 return;
             }
+
+            // 中键：按住上下拖动做镜头缩放。锚点由 OnBeginDrag 从按下位置取。
+            if (button == PointerEventData.InputButton.Middle)
+            {
+                horizontalScrollVelocity = 0f;
+                verticalScrollVelocity = 0f;
+                viewGliding = false;
+                zoomPendingLog = 0f;
+                pointerPressed = true;
+                RefreshPointerCapture();
+                eventData.Use();
+                return;
+            }
+
+            pointerPressed = true;
+            RefreshPointerCapture();
 
             // **按下这一刻先清掉上一颗按下的块。** 上一次的按下如果没有对应的
             // 抬起（切窗口、指针甩出去），`pressedBlockItem` 会一直挂着，
             // 下一次在空白处松手就会把它当成"点了那个块"。
             pressedBlockItem = null;
+            marqueePending = false;
+            ctrlZoomPending = false;
+            ctrlZoomActive = false;
 
             float x;
             float y;
@@ -2962,38 +3418,14 @@ private static float MinimumPixelsPerSecond
             //     靠的就是选中没被清掉；而且原来的 click 本来就是"按下和抬起
             //     都没离开"才触发，拖块从不动选中。
             //
-            // **Ctrl 按着的时候不吃块。** 按住 Ctrl 从块上拖出来的仍然是框选
-            // （原来的 marker 在 OnBeginDrag 里把 Ctrl 转交给 MarqueeFromMarkerBegin，
-            // 删掉 marker 后这一支由「不吃 → 落到下面 Ctrl 框选」自然实现）；
-            // 而 Ctrl 在块上「按下不动就松手」会由 `FinishMarquee` 里那条
-            // 4×4 小框折成一次 `ToggleSelectionOf`，等于切换多选 —— 两条语义都保住。
-            //
-            // 非 Ctrl 时命中块就直接吃掉，不往下走：**按下这一下不碰选中**，
-            // 是不是点击留到松手判。
-            if (!MarqueeModifierHeld)
+            // 命中事件块直接吞下：按下不改选中，松手没拖才算点击。框选只能在空白处起手。
+            TimelineItem hitBlock;
+            TimelineBlockRect hitBlockRect;
+            if (TryHitBlock(new Vector2(x, y), out hitBlock, out hitBlockRect))
             {
-                TimelineItem hitBlock;
-                TimelineBlockRect hitBlockRect;
-                if (TryHitBlock(new Vector2(x, y), out hitBlock, out hitBlockRect))
-                {
-                    pressedBlockItem = hitBlock;
-                    pressedBlockPoint = new Vector2(x, y);
-                    pressedBlockRect = hitBlockRect;
-                    eventData.Use();
-                    return;
-                }
-            }
-
-            // **Ctrl + 左键 = 框选。** 放在标尺/播放头判断之前：按住 Ctrl 时
-            // 整块区域都归框选用。
-            //
-            // 走到这里说明按下点不在任何块上（块在上一段已经吃掉了）。
-            // 于是 Ctrl 从空白处按下 = 拉框；框小到 4×4 以内会在
-            // `FinishMarquee` 里折成一次点选 —— 那条路和块上 Ctrl 点击
-            // 最终都收敛到 `ToggleSelectionOf`。
-            if (MarqueeModifierHeld)
-            {
-                BeginMarquee(new Vector2(x, y));
+                pressedBlockItem = hitBlock;
+                pressedBlockPoint = new Vector2(x, y);
+                pressedBlockRect = hitBlockRect;
                 eventData.Use();
                 return;
             }
@@ -3005,13 +3437,11 @@ private static float MinimumPixelsPerSecond
             TimelineModule hitModule = ModuleAtLocal(new Vector2(x, y));
             if (hitModule != null)
             {
-                // **Ctrl / Shift + 点模块 = 加选（只允许相邻的）。**
+                // **Shift + 点模块 = 加选（只允许相邻的）。** Ctrl 已被缩放占用。
                 //
                 // 用户要的语义：相邻的几个模块能一起选中，接着右键合并；
                 // 不相邻的不让加选 —— 合并到一半发现隔着老远，那个操作没有意义。
-                bool additive = Input.GetKey(KeyCode.LeftControl)
-                    || Input.GetKey(KeyCode.RightControl)
-                    || Input.GetKey(KeyCode.LeftShift)
+                bool additive = Input.GetKey(KeyCode.LeftShift)
                     || Input.GetKey(KeyCode.RightShift);
                 if (additive)
                 {
@@ -3061,7 +3491,7 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            bool rulerHit = y >= 0f && y <= RulerHeight;
+            bool rulerHit = y >= 0f && y <= EffectiveRulerHeight;
 
             // **播放头本身不再是鼠标入口（两种模式都一样）。**
             //
@@ -3070,29 +3500,21 @@ private static float MinimumPixelsPerSecond
             // `|x - playheadX| <= 7`，点在竖线上按普通空白处理。
             if (!rulerHit)
             {
-                // **点空白 = 清除全部选中。**
-                //
-                // 这里原来什么都不做，于是选了一堆之后想全清掉，只能去点
-                // 另一个块（那是"替换选择"、还留着那一个），或者去别处找。
-                // 点在空处取消是最基本的习惯。
-                //
-                // 中键和 Ctrl 都已经在上面各自出去了（中键平移、Ctrl 框选），
-                // 走到这里的只剩"不带修饰键的左键点在空处"。
-                ClearAllSelection();
-                return;
-            }
-
-            // **固定播放头：只有 Shift+滚轮能改时间。**
-            //
-            // 标尺上的点击 / 拖动也不再起 scrub（原来它是唯一入口）。
-            // 这一下直接吃掉，别再落到后面的拖动路径上 —— 用户要的是
-            // "这个模式除了 Shift+滚轮，其他一律动不了"。
-            if (followMode == TimelineFollowMode.CenteredPlayhead)
-            {
+                // 空白左键按下只记起点；真正拖起来才成框，不拖就是点空白清选中。
+                marqueePending = true;
+                marqueePressPoint = new Vector2(x, y);
                 eventData.Use();
                 return;
             }
 
+            // 只有自由模式可以用鼠标拖标尺定位。固定模式的播放头是屏幕上的定位基准，
+            // 标尺只作刻度读数；不能拖动它改变播放位置，也不启动任何定位会话。
+            if (!TimelineViewportNavigation.AllowsPointerScrub(
+                followMode == TimelineFollowMode.CenteredPlayhead))
+            {
+                eventData.Use();
+                return;
+            }
             string status;
             if (!EditorPlaybackBridge.TryBeginTimelineScrub(out status))
             {
@@ -3109,6 +3531,51 @@ private static float MinimumPixelsPerSecond
 
         public void OnPointerUp(PointerEventData eventData)
         {
+            if (eventData.button == PointerEventData.InputButton.Right)
+            {
+                if (heldZoomCursorActive)
+                {
+                    TickHeldZoomCursor();
+                    EndHeldZoomCursor(true);
+                }
+                bool wasCtrlZoom = ctrlZoomPending || ctrlZoomActive;
+                bool wasPending = rightPanPending;
+                bool wasActive = rightPanActive;
+                if (wasActive)
+                {
+                    FinishPanScrub();
+                }
+                ctrlZoomPending = false;
+                ctrlZoomActive = false;
+                rightPanPending = false;
+                rightPanActive = false;
+                rightPanPointerValid = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
+                if (wasCtrlZoom)
+                {
+                    eventData.Use();
+                    return;
+                }
+                if (wasPending && !modulePencilActive
+                    && Time.frameCount != moduleRightClickHandledFrame)
+                {
+                    float rx;
+                    float ry;
+                    if (TryGetViewportPoint(eventData.position, out rx, out ry))
+                    {
+                        ResetModuleRightClickWatch();
+                        ShowTimelineContextMenu(eventData.position, new Vector2(rx, ry));
+                    }
+                    else
+                    {
+                        CloseModuleContextMenu();
+                    }
+                }
+                eventData.Use();
+                return;
+            }
+
             if (eventData.button != PointerEventData.InputButton.Left
                 && eventData.button != PointerEventData.InputButton.Middle)
             {
@@ -3190,19 +3657,35 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
+            // 空白处按下左键却没起拖：这只是一次点击空白，清掉选择。
+            if (eventData.button == PointerEventData.InputButton.Left && marqueePending)
+            {
+                marqueePending = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
+                ClearAllSelection();
+                eventData.Use();
+                return;
+            }
+
+            // 选框拖动已经收尾；这里不再有空白左键平移分支。
+            if (eventData.button == PointerEventData.InputButton.Left && marqueeActive)
+            {
+                marqueePending = false;
+            }
+
             pointerPressed = false;
             if (eventData.button == PointerEventData.InputButton.Middle)
             {
-                middleDragging = false;
-                // 固定播放头的中键扫时间也要在这里收：指针甩出窗口时
-                // `OnEndDrag` 可能不来，状态挂着会让后续定位提交全被拒绝。
-                if (centerBrowseScrubbing)
+                if (heldZoomCursorActive)
                 {
-                    centerBrowseScrubbing = false;
-                    SubmitPendingScrub(true);
-                    EditorPlaybackBridge.EndTimelineScrub();
+                    TickHeldZoomCursor();
+                    EndHeldZoomCursor(true);
                 }
+                FinishPanScrub();
+                middleDragging = false;
                 RefreshPointerCapture();
+                eventData.Use();
                 return;
             }
             RefreshPointerCapture();
@@ -3225,6 +3708,87 @@ private static float MinimumPixelsPerSecond
         {
             if (scrubbing && eventData.button == PointerEventData.InputButton.Left)
             {
+                eventData.Use();
+                return;
+            }
+
+            if (eventData.button == PointerEventData.InputButton.Right
+                && (ctrlZoomPending || rightPanPending))
+            {
+                // 按下时的修饰键不是结论：拖动真正开始时再按当前 Ctrl 状态选模式。
+                bool zoomMode = ControlDragZoomHeld;
+                Vector2 anchorPoint = Vector2.zero;
+                if (zoomMode
+                    && !TryGetViewportPoint(eventData.pressPosition, out anchorPoint)
+                    && !TryGetViewportPoint(eventData.position, out anchorPoint))
+                {
+                    return;
+                }
+                ctrlZoomPending = false;
+                rightPanPending = false;
+                ctrlZoomActive = zoomMode;
+                rightPanActive = !zoomMode;
+                if (zoomMode)
+                {
+                    zoomDragAnchorX = anchorPoint.x;
+                    zoomDragAnchorY = anchorPoint.y;
+                    zoomAnchorX = anchorPoint.x;
+                    zoomAnchorY = anchorPoint.y;
+                    rightPanPointerValid = false;
+                    BeginHeldZoomCursor();
+                }
+                else
+                {
+                    // 按住到超过拖拽门槛这段位移也要算进抓取位移，不能用 eventData.delta。
+                    if (!rightPanPointerValid)
+                    {
+                        ResetRightPanPointer(eventData.pressPosition);
+                    }
+                    TrackRightPanPointer(eventData.position);
+                }
+                zoomPendingLog = 0f;
+                viewGliding = false;
+                horizontalScrollVelocity = 0f;
+                verticalScrollVelocity = 0f;
+                pointerPressed = true;
+                RefreshPointerCapture();
+                MarkManualNavigation();
+                eventData.Use();
+                return;
+            }
+
+            if (eventData.button == PointerEventData.InputButton.Left && marqueePending)
+            {
+                marqueePending = false;
+                BeginMarquee(marqueePressPoint);
+                viewGliding = false;
+                horizontalScrollVelocity = 0f;
+                verticalScrollVelocity = 0f;
+                pointerPressed = true;
+                RefreshPointerCapture();
+                MarkManualNavigation();
+                eventData.Use();
+                return;
+            }
+
+            if (eventData.button == PointerEventData.InputButton.Middle)
+            {
+                Vector2 anchorPoint;
+                if (!TryGetViewportPoint(eventData.pressPosition, out anchorPoint)
+                    && !TryGetViewportPoint(eventData.position, out anchorPoint))
+                {
+                    return;
+                }
+                zoomDragAnchorX = anchorPoint.x;
+                zoomDragAnchorY = anchorPoint.y;
+                zoomPendingLog = 0f;
+                middleDragging = true;
+                BeginHeldZoomCursor();
+                viewGliding = false;
+                horizontalScrollVelocity = 0f;
+                verticalScrollVelocity = 0f;
+                pointerPressed = true;
+                RefreshPointerCapture();
                 eventData.Use();
                 return;
             }
@@ -3309,25 +3873,6 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            middleDragging = eventData.button == PointerEventData.InputButton.Middle
-                && ContainsScreenPoint(eventData.position);
-
-            // **固定播放头下中键横拖 = 扫时间**，不是平移视图。
-            // 线钉在屏幕上、内容从它下面过，所以"抓住内容往右拖"等价于
-            // "把播放头挪到更早的时间"——和剪辑软件拖时间轴同一种手感。
-            // 必须真的进一次 scrub 状态：`TryScrubTimelineToTime` 开头就检查
-            // `timelineScrubActive`，不进状态的话每次提交都被静默拒绝（拖不动）。
-            if (middleDragging && followMode == TimelineFollowMode.CenteredPlayhead)
-            {
-                string browseStatus;
-                if (EditorPlaybackBridge.TryBeginTimelineScrub(out browseStatus))
-                {
-                    centerBrowseScrubbing = true;
-                    centerBrowseStartTime = EditorPlaybackBridge.ReadSnapshot().CurrentTime;
-                    centerBrowseAccum = 0f;
-                }
-            }
-
             // 下面三件都是**正常路径的副作用**，原先整段被套在 VerboseDiagnostics 里：
             // 诊断关着时既不标记捕获、也不标记手动导航、也不吃事件 ——
             // 等于只有开了诊断才走得对。诊断只该决定"要不要多打日志"，不该决定行为。
@@ -3346,6 +3891,85 @@ private static float MinimumPixelsPerSecond
                 if (TryGetViewportPoint(eventData.position, out pencilPoint))
                 {
                     HandlePencilPointerDrag(pencilPoint);
+                }
+                eventData.Use();
+                return;
+            }
+
+            // 右键按住拖动：Ctrl 按住时上下缩放，松开时平移/定位。
+            // 拖动途中按下或松开 Ctrl 也在下一次拖动事件立刻切换，不锁死在按下时的模式。
+            if (eventData.button == PointerEventData.InputButton.Right
+                && (ctrlZoomActive || rightPanActive))
+            {
+                if (ControlDragZoomHeld)
+                {
+                    // 缩放会改变行号栏宽度与视口左缘，切换到缩放后不再沿用平移抓取点。
+                    rightPanPointerValid = false;
+                    if (!ctrlZoomActive)
+                    {
+                        Vector2 anchorPoint;
+                        if (!TryGetViewportPoint(eventData.position, out anchorPoint)
+                            && !TryGetViewportPoint(eventData.pressPosition, out anchorPoint))
+                        {
+                            eventData.Use();
+                            return;
+                        }
+                        // 从平移切到缩放：结束平移可能开着的固定播放头定位会话，
+                        // 清掉旧缩放欠账，并以当前指针位置作为新的缩放锚点。
+                        FinishPanScrub();
+                        rightPanActive = false;
+                        ctrlZoomActive = true;
+                        zoomPendingLog = 0f;
+                        zoomDragAnchorX = anchorPoint.x;
+                        zoomDragAnchorY = anchorPoint.y;
+                        zoomAnchorX = anchorPoint.x;
+                        zoomAnchorY = anchorPoint.y;
+                        BeginHeldZoomCursor();
+                    }
+                    if (!heldZoomCursorActive)
+                    {
+                        BeginHeldZoomCursor();
+                    }
+                    if (heldZoomCursorActive)
+                    {
+                        TickHeldZoomCursor();
+                    }
+                    else
+                    {
+                        ApplyCtrlRightDragZoom(eventData.delta.y);
+                    }
+                }
+                else
+                {
+                    if (!rightPanActive)
+                    {
+                        // 松开 Ctrl：立即停掉直接缩放，回到平移 / 横拖定位播放头。
+                        // 从当前指针位置起抓，避免把行号栏位移或缩放期间的鼠标位移算进来。
+                        EndHeldZoomCursor(false);
+                        ctrlZoomActive = false;
+                        rightPanActive = true;
+                        zoomPendingLog = 0f;
+                        ResetRightPanPointer(eventData.position);
+                    }
+                    TrackRightPanPointer(eventData.position);
+                }
+                eventData.Use();
+                return;
+            }
+
+            if (eventData.button == PointerEventData.InputButton.Middle && middleDragging)
+            {
+                if (!heldZoomCursorActive)
+                {
+                    BeginHeldZoomCursor();
+                }
+                if (heldZoomCursorActive)
+                {
+                    TickHeldZoomCursor();
+                }
+                else
+                {
+                    ApplyMiddleDragZoom(eventData.delta.y);
                 }
                 eventData.Use();
                 return;
@@ -3417,48 +4041,40 @@ private static float MinimumPixelsPerSecond
                 eventData.Use();
                 return;
             }
-            if (!middleDragging)
-            {
-                return;
-            }
 
-            if (centerBrowseScrubbing)
-            {
-                // 固定播放头：横拖直接改时间。视图仍由播放头居中，不在这里平移。
-                // 顺手记下指针 x：`TickEdgeAutoScroll` 用它判断是否贴到边缘，
-                // 贴着边缘不松手时时间会继续往前推。
-                float browseX;
-                float browseIgnoredY;
-                if (TryGetViewportPoint(eventData.position, out browseX, out browseIgnoredY))
-                {
-                    scrubPointerX = browseX;
-                    scrubPointerValid = true;
-                }
-                centerBrowseAccum -= eventData.delta.x / Mathf.Max(1f, pixelsPerSecond);
-                pendingScrubTime = Mathf.Clamp(
-                    centerBrowseStartTime + centerBrowseAccum,
-                    0f,
-                    MaximumTimelineSeconds);
-                scrubPending = true;
-                nextScrubSubmitTime = 0f;
-            }
-            else
-            {
-                // 自由播放头：中键平移视图。
-                viewGliding = false;
-                viewStartTime -= eventData.delta.x / Mathf.Max(1f, pixelsPerSecond);
-                ClampViewStart();
-            }
-            // 纵向两模式都允许：扫时间时也要能上下找行。
-            verticalScrollOffset += eventData.delta.y;
-            ClampVerticalScroll();
-            MarkManualNavigation();
-            // 中键平移只改视图（起点 / 纵向偏移）：块绑定的视图快照会识别。
-            eventData.Use();
-        }
+}
 
         public void OnEndDrag(PointerEventData eventData)
         {
+            if (eventData.button == PointerEventData.InputButton.Right
+                && (ctrlZoomPending || ctrlZoomActive || rightPanPending || rightPanActive))
+            {
+                if (heldZoomCursorActive)
+                {
+                    TickHeldZoomCursor();
+                    EndHeldZoomCursor(true);
+                }
+                bool wasPanActive = rightPanActive;
+                bool wasZoom = ctrlZoomPending || ctrlZoomActive;
+                if (wasPanActive)
+                {
+                    FinishPanScrub();
+                }
+                ctrlZoomPending = false;
+                ctrlZoomActive = false;
+                rightPanPending = false;
+                rightPanActive = false;
+                rightPanPointerValid = false;
+                if (wasZoom)
+                {
+                    zoomPendingLog = 0f;
+                }
+                pointerPressed = false;
+                RefreshPointerCapture();
+                eventData.Use();
+                return;
+            }
+
             // **块拖动收尾。** 放在最前，理由和 OnPointerUp 里那段一样：
             // 「拖事件真的来了」和「拖事件丢了、只来了松手」两条路都必须收，
             // 而 `EndBlockDrag` 开头自带 `if (!blockDragActive) return;`，
@@ -3481,19 +4097,30 @@ private static float MinimumPixelsPerSecond
                 eventData.Use();
                 return;
             }
-            if (middleDragging)
+
+            // 松开鼠标不立刻结束框选：OnPointerUp 才有最终位置，并负责应用选择。
+            if (eventData.button == PointerEventData.InputButton.Left
+                && (marqueeActive || marqueePending))
             {
                 eventData.Use();
+                return;
             }
-            if (centerBrowseScrubbing)
+
+            if (eventData.button == PointerEventData.InputButton.Middle && middleDragging)
             {
-                // 固定播放头下中键扫时间：收尾提交最后一次定位并退出 scrub 状态。
-                // 不退的话 `timelineScrubActive` 一直挂着，后续定位提交会被静默拒绝。
-                centerBrowseScrubbing = false;
-                SubmitPendingScrub(true);
-                EditorPlaybackBridge.EndTimelineScrub();
+                if (heldZoomCursorActive)
+                {
+                    TickHeldZoomCursor();
+                    EndHeldZoomCursor(true);
+                }
+                FinishPanScrub();
+                middleDragging = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
+                eventData.Use();
+                return;
             }
-            middleDragging = false;
+
             pointerPressed = false;
             // 这里不能直接写 anyPointerCapture = false：scrubbing 也可能还挂着
             // （中键结束拖动时第一个分支不会进），直接写死会把它的捕获状态抹掉。
@@ -3511,7 +4138,9 @@ private static float MinimumPixelsPerSecond
         {
             // 拖动中不改光标：这时候手上正抓着东西，箭头应该在拖的过程中
             // 保持抓取时的形状，来回闪会让人以为抓空了。
-            if (blockDragActive || draggingModule != null || marqueeActive || modulePencilActive)
+            if (blockDragActive || draggingModule != null || marqueeActive || marqueePending
+                || modulePencilActive || rightPanPending || rightPanActive
+                || ctrlZoomPending || ctrlZoomActive || middleDragging)
             {
                 return;
             }
@@ -3620,25 +4249,24 @@ private static float MinimumPixelsPerSecond
 
 
                     // ---- 视图 ----
-                    case TimelineKeyAction.ZoomReset:
-                        SetRowHeight(DefaultRowHeight, true);
-                        ResetHorizontalView();
-                        break;
-
-                    case TimelineKeyAction.ZoomIn:
-                        ZoomAt(1.25f, GetPointerAnchorX(Input.mousePosition));
-                        break;
-
-                    case TimelineKeyAction.ZoomOut:
-                        ZoomAt(0.8f, GetPointerAnchorX(Input.mousePosition));
-                        break;
-
                     case TimelineKeyAction.RowHeightUp:
                         AdjustRowHeight(1f);
                         break;
 
                     case TimelineKeyAction.RowHeightDown:
                         AdjustRowHeight(-1f);
+                        break;
+
+                    case TimelineKeyAction.ZoomReset:
+                        ResetCameraZoom();
+                        break;
+
+                    case TimelineKeyAction.ZoomIn:
+                        ZoomAtCenter(1.25f);
+                        break;
+
+                    case TimelineKeyAction.ZoomOut:
+                        ZoomAtCenter(0.8f);
                         break;
 
                     case TimelineKeyAction.MoveSelectionLeft:
@@ -3656,6 +4284,10 @@ private static float MinimumPixelsPerSecond
 
                     case TimelineKeyAction.MoveSelectionDown:
                         MoveSelectionByRow(1);
+                        break;
+
+                    case TimelineKeyAction.ReturnToOrigin:
+                        ReturnToOrigin();
                         break;
                 }
             }
@@ -3792,6 +4424,9 @@ private static float MinimumPixelsPerSecond
                 EditorCommandHistory.BeginBatch("键盘移动");
             }
 
+            bool floorChanged = false;
+            bool angleChanged = false;
+            bool durationChanged = false;
             for (int i = 0; i < targets.Count; i++)
             {
                 LevelEvent target = targets[i];
@@ -3818,11 +4453,32 @@ private static float MinimumPixelsPerSecond
                 item.StartTime = newTime;
                 CommitBlockDrag(editor, item, newTime, item.Duration,
                     oldFloor, oldAngleOffset, oldDuration, hadDuration);
+
+                if (target.floor != oldFloor)
+                {
+                    floorChanged = true;
+                }
+                if (Mathf.Abs(target.GetFloat("angleOffset") - oldAngleOffset) > 0.0001f)
+                {
+                    angleChanged = true;
+                }
+                if (hadDuration && Mathf.Abs(target.GetFloat("duration") - oldDuration) > 0.0001f)
+                {
+                    durationChanged = true;
+                }
             }
 
             if (batched)
             {
                 EditorCommandHistory.EndBatch();
+            }
+            if (floorChanged || angleChanged || durationChanged)
+            {
+                List<string> changedKeys = new List<string>(3);
+                if (floorChanged) { changedKeys.Add("floor"); }
+                if (angleChanged) { changedKeys.Add("angleOffset"); }
+                if (durationChanged) { changedKeys.Add("duration"); }
+                UiToolkitInspector.FlashShortcutAdjustment(targets, changedKeys);
             }
             MarkBlocksDirty();
             // 谱面数据变了（floor / angleOffset）：行表由随后的 `RefreshData`
@@ -3833,6 +4489,7 @@ private static float MinimumPixelsPerSecond
 
         private void AdjustRowHeight(float direction)
         {
+            rowHeightAnchorY = Mathf.Max(0f, bodyHeight) * 0.5f;
             SetRowHeight(rowHeight + direction * RowHeightStep, true);
         }
 
@@ -3855,16 +4512,16 @@ private static float MinimumPixelsPerSecond
                 if (rowHeightPending != 0f)
                 {
                     rowHeightPending = 0f;
-                    // 收尾：最后那点零头补齐，并落一次设置文件。
-                    if (rowHeightPersistPending)
+                }
+                // 收尾：行高平滑结束，落一次基础行高设置。
+                if (rowHeightPersistPending)
+                {
+                    rowHeightPersistPending = false;
+                    if (Main.Settings != null)
                     {
-                        rowHeightPersistPending = false;
-                        if (Main.Settings != null)
-                        {
-                            Main.Settings.TimelineRowHeight = rowHeight;
-                        }
-                        Main.SaveSettings();
+                        Main.Settings.TimelineRowHeight = rowHeight;
                     }
+                    Main.SaveSettings();
                 }
                 return;
             }
@@ -3896,32 +4553,19 @@ private static float MinimumPixelsPerSecond
             bool changed = false;
             if (!Mathf.Approximately(requested, rowHeight))
             {
-                // **比例的分母要用"现在的内容高度"。** 原来用的是
-                // `layoutTotalHeight` —— 那是旧排版模型的字段，重建那一段删掉之后
-                // 就再也没被赋过值、恒为 0，于是比例恒为 0、每按一次 Alt+滚轮
-                // 滚动位置都被拽回顶部（人看起来就是"调行高把视图弹飞了"）。
-                float contentBefore = BlockContentHeight;
-                float scrollRatio = contentBefore <= 0f
-                    ? 0f
-                    : Mathf.Clamp01(verticalScrollOffset / contentBefore);
+                // 锚定指针下的内容行：基础行高 × 镜头倍率才是屏幕行距，
+                // 改基础行高时保持 `rowHeightAnchorY` 指向的内容行不跳。
+                float oldStride = Mathf.Max(1f, EffectiveRowHeight);
+                float oldRuler = EffectiveRulerHeight;
+                float anchorRow = (rowHeightAnchorY - oldRuler + verticalScrollOffset) / oldStride;
                 rowHeight = requested;
                 changed = true;
-                // **改行高不需要重排。**
-                //
-                // `RebuildDynamicRows` 只拿 `pixelsPerSecond` 算装箱，
-                // 从头到尾没读过 `rowHeight` —— 块的纵向位置是每帧现算的
-                // （`blockTop = RulerHeight + Row * BlockStridePixels`）。
-                // 原来这里置 `layoutDirty` 是纯浪费：一次全量装箱要几毫秒，
-                // 而平滑行高是每帧都在改，60 次/秒直接把主线程拖死
-                // （用户报的"Alt+滚轮卡"）。
                 // 行高是块绑定的几何输入（行距/块高），必须置脏；
                 // 但它不是行表的输入，所以不置 `layoutDirty`。
                 MarkBlocksDirty();
-
-                // 让光标下始终是谱面的同一处，而不是保持同一个
-                // 行号——行号已经不再对应固定位置了。
-                verticalScrollOffset = scrollRatio * BlockContentHeight;
-                // 内容高度变了，滚动上界跟着变，得夹一次否则会滚出底。
+                verticalScrollOffset = EffectiveRulerHeight
+                    + anchorRow * Mathf.Max(1f, EffectiveRowHeight)
+                    - rowHeightAnchorY;
                 ClampVerticalScroll();
                 // 改行高时位置是重算出来的，把滚动速度清掉，否则两边抢。
                 verticalScrollVelocity = 0f;
@@ -3946,7 +4590,8 @@ private static float MinimumPixelsPerSecond
                 : bodyWidth * 0.5f;
         }
 
-        private bool TryGetViewportPoint(Vector2 screenPosition, out float x, out float y)
+        /// <summary>把屏幕坐标换成未夹取的视口局部坐标（右键平移用）。</summary>
+        private bool TryGetViewportPointer(Vector2 screenPosition, out float x, out float y)
         {
             x = 0f;
             y = 0f;
@@ -3961,8 +4606,19 @@ private static float MinimumPixelsPerSecond
                 return false;
             }
 
-            x = Mathf.Clamp(local.x + viewport.rect.width * viewport.pivot.x, 0f, bodyWidth);
+            x = local.x + viewport.rect.width * viewport.pivot.x;
             y = -local.y + viewport.rect.height * (1f - viewport.pivot.y);
+            return true;
+        }
+
+        private bool TryGetViewportPoint(Vector2 screenPosition, out float x, out float y)
+        {
+            if (!TryGetViewportPointer(screenPosition, out x, out y))
+            {
+                return false;
+            }
+
+            x = Mathf.Clamp(x, 0f, bodyWidth);
             return true;
         }
 
@@ -3973,27 +4629,11 @@ private static float MinimumPixelsPerSecond
 
         /// <summary>
         /// 拖动播放头时，指针贴近视口左右边缘就让时间轴朝那个方向持续滚动。
-        ///
-        /// 很多剪辑软件都有这个：把播放头拖到边上不用松手，视图自己往前走，
-        /// 挪到很远的时刻不必反复「拖—松—滚—再拖」。
-        ///
-        /// 速度按指针进入边缘区的深度平方递增：刚进去是微调，顶到边上才最快。
-        /// 否则一碰边就全速，很难停在想要的位置。
-        ///
-        /// **两条拖动路径都会走到这里。**
-        ///
-        ///   · 标尺起手的 scrub（`scrubbing`，自由播放头）：拖动期间回中已经
-        ///     停掉了（见上面 `else if (!scrubbing ...)` 那段），视图归边缘滚动
-        ///     独占 —— 平移视图，播放头按平移后的视图重新定位（`QueueScrubAtX`）。
-        ///   · 固定播放头 + 中键横拖（`centerBrowseScrubbing`）：视图是播放头的
-        ///     从属量（每帧硬摆居中），平移视图没意义，直接把累计时间往前推。
-        ///
-        /// 指针一直顶在左右边缘不松手，时间就能一直往前推，不用反复
-        /// 「拖—松—再拖」。
+        /// 速度按指针进入边缘区的深度平方递增。
         /// </summary>
         private void TickEdgeAutoScroll()
         {
-            if (!scrubPointerValid || (!scrubbing && !centerBrowseScrubbing))
+            if (!scrubPointerValid || !scrubbing)
             {
                 return;
             }
@@ -4019,24 +4659,7 @@ private static float MinimumPixelsPerSecond
             float speed = EdgeScrollMaxSpeed * depth * depth;
 
             float step = direction * speed * Time.unscaledDeltaTime
-                / Mathf.Max(1f, pixelsPerSecond);
-
-            if (centerBrowseScrubbing)
-            {
-                // 中键扫时间：视图是播放头的从属量，平移视图没有意义，
-                // 直接把累计时间往前推。**方向取反** —— 这条路径的语义是
-                // 「抓住内容拖」，内容往左走等于时间前进，所以指针顶在
-                // **左边**才是往后扫。
-                centerBrowseAccum -= step;
-                pendingScrubTime = Mathf.Clamp(
-                    centerBrowseStartTime + centerBrowseAccum,
-                    0f,
-                    MaximumTimelineSeconds);
-                scrubPending = true;
-                nextScrubSubmitTime = 0f;
-                MarkManualNavigation();
-                return;
-            }
+                / Mathf.Max(1f, EffectivePixelsPerSecond);
 
             float before = viewStartTime;
             viewStartTime += step;
@@ -4046,14 +4669,13 @@ private static float MinimumPixelsPerSecond
                 // 视图挪了，播放头也要跟上，否则它会停在后面不动。
                 QueueScrubAtX(scrubPointerX);
                 MarkManualNavigation();
-                // 边缘自动滚动只挪视图：块绑定的视图快照会识别。
             }
         }
 
         private void QueueScrubAtX(float x)
         {
             pendingScrubTime = Mathf.Clamp(
-                viewStartTime + Mathf.Clamp(x, 0f, bodyWidth) / Mathf.Max(1f, pixelsPerSecond),
+                viewStartTime + Mathf.Clamp(x, 0f, bodyWidth) / Mathf.Max(1f, EffectivePixelsPerSecond),
                 0f,
                 MaximumTimelineSeconds
             );
@@ -4069,7 +4691,7 @@ private static float MinimumPixelsPerSecond
             }
 
             if (!float.IsNaN(lastSubmittedScrubTime)
-                && Mathf.Abs(lastSubmittedScrubTime - pendingScrubTime) < 0.001f)
+                && Mathf.Abs(lastSubmittedScrubTime - pendingScrubTime) < ScrubTimeEpsilon)
             {
                 scrubPending = false;
                 return;
@@ -4116,6 +4738,33 @@ private static float MinimumPixelsPerSecond
 
         internal void GoToStart() { ReturnToStart(); }
 
+        /// <summary>
+        /// 视图回原点（0 秒、第 0 行）：横向把 0 秒居中，纵向把第 0 行放在标尺下方
+        /// 72 像素。固定播放头模式同样保持播放头居中；桥可用时播放头回到 0 秒。
+        /// </summary>
+        internal void ReturnToOrigin()
+        {
+            viewGliding = false;
+            horizontalScrollVelocity = 0f;
+            verticalScrollVelocity = 0f;
+            zoomPendingLog = 0f;
+            viewStartTime = followMode == TimelineFollowMode.CenteredPlayhead
+                ? TimelineViewportNavigation.CenteredPlayheadViewStart(
+                    0f, bodyWidth, EffectivePixelsPerSecond)
+                : TimelineViewportNavigation.OriginViewStartTime(
+                    bodyWidth, EffectivePixelsPerSecond);
+            verticalScrollOffset = TimelineViewportNavigation.OriginVerticalScrollOffset();
+            MarkManualNavigation();
+
+            string status;
+            if (!EditorPlaybackBridge.TryReturnToStart(out status)
+                && owner != null
+                && !string.IsNullOrEmpty(status))
+            {
+                owner.SetSceneSelectionStatus(status);
+            }
+        }
+
         // ------------------------------------------------- ImGui 版车道区的口子
         //
         // 只摊平**静态层**（分类表头 + 每一行），事件块那层留给后面的堆叠方案。
@@ -4132,8 +4781,8 @@ private static float MinimumPixelsPerSecond
         {
             get
             {
-                return new TimelineViewport(viewStartTime, pixelsPerSecond,
-                    verticalScrollOffset, BlockStridePixels);
+                return new TimelineViewport(viewStartTime, EffectivePixelsPerSecond,
+                    verticalScrollOffset, BlockStridePixels, cameraZoom);
             }
         }
 
@@ -4144,7 +4793,7 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         internal TimelineViewport ViewportSnapshot { get { return CurrentViewport; } }
 
-        internal float RowHeightPixels { get { return rowHeight; } }
+        internal float RowHeightPixels { get { return EffectiveRowHeight; } }
 
         // -------------------------------------------- 自由画布的口子
         //
@@ -4318,12 +4967,15 @@ private static float MinimumPixelsPerSecond
         /// `TimelineRowHeight` 都直接作用到画布上 —— 我一开始把行距写死成常量，
         /// 结果那几个快捷键全成了空转（按了没反应，看着像"快捷键失效"）。
         /// </summary>
-        internal float BlockStridePixels { get { return rowHeight; } }
+        internal float BlockStridePixels { get { return EffectiveRowHeight; } }
 
-        /// <summary>块高 = 行距 − 缝。缝固定，所以行距一变块跟着变。</summary>
+        /// <summary>块高 = 行距 − 缝，全部随镜头倍率缩放。</summary>
         internal float BlockHeightPixels
         {
-            get { return Mathf.Max(BlockMinHeight, rowHeight - BlockGap); }
+            get
+            {
+                return Mathf.Max(BlockMinHeight, rowHeight - BlockGap) * cameraZoom;
+            }
         }
 
         /// <summary>画布末尾固定留出的空行数 —— 给「往下拖」留落点。</summary>
@@ -4983,14 +5635,49 @@ private static float MinimumPixelsPerSecond
         /// <summary>菜单开着的时候点别处 / 按 Esc 就收起。</summary>
         private void TickModuleContextMenu()
         {
-            // **右键兜底：`OnPointerDown` 收不到右键时的第二条路。**
-            //
-            // 块身上挂着 Button，它自己实现了 IPointerDownHandler，
-            // 从块上按下右键时事件被它吃掉 —— 视图那条 `OnPointerDown`
-            // 可能压根不跑（左键能到是另一回事，右键不一定）。
-            // 这里用 `Input.GetMouseButtonDown(1)` 兜一层：谁接住都行，
-            // 用 `moduleRightClickHandledFrame` 防同一次按下被处理两遍。
+            // 右键兜底：OnPointerDown 收不到右键时仍要走同一条“按下记账、松开才弹菜单”
+            // 的路径，避免右键拖动一按下就被菜单抢走。
             if (Input.GetMouseButtonDown(1)
+                && !rightPanPending
+                && !rightPanActive
+                && !ctrlZoomPending
+                && !ctrlZoomActive
+                && !scrubbing
+                && !modulePencilActive
+                && viewport != null
+                && RectTransformUtility.RectangleContainsScreenPoint(
+                    viewport, Input.mousePosition, null))
+            {
+                CloseModuleContextMenu();
+                if (ControlDragZoomHeld)
+                {
+                    ctrlZoomPending = true;
+                    ctrlZoomActive = false;
+                    rightPanPending = false;
+                    rightPanActive = false;
+                    rightPanPointerValid = false;
+                    viewGliding = false;
+                    horizontalScrollVelocity = 0f;
+                    verticalScrollVelocity = 0f;
+                    zoomPendingLog = 0f;
+                }
+                else
+                {
+                    ctrlZoomPending = false;
+                    ctrlZoomActive = false;
+                    rightPanPending = true;
+                    rightPanActive = false;
+                    ResetRightPanPointer(Input.mousePosition);
+                }
+                pointerPressed = true;
+                RefreshPointerCapture();
+            }
+
+            // 没有拖动过的右键在松开时弹菜单；拖过的右键已经由 OnBeginDrag 清掉 pending，
+            // 不会走到这里，因此不会拖完又弹菜单。
+            if (Input.GetMouseButtonUp(1)
+                && rightPanPending
+                && !rightPanActive
                 && Time.frameCount != moduleRightClickHandledFrame
                 && !modulePencilActive
                 && viewport != null
@@ -5001,9 +5688,12 @@ private static float MinimumPixelsPerSecond
                 float ry;
                 if (TryGetViewportPoint(Input.mousePosition, out rx, out ry))
                 {
-                    moduleRightClickHandledFrame = Time.frameCount;
+                    ResetModuleRightClickWatch();
                     ShowTimelineContextMenu(Input.mousePosition, new Vector2(rx, ry));
                 }
+                rightPanPending = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
             }
 
             // **左键 / 中键点任何地方都关菜单，但点在菜单自己身上要放行。**
@@ -5615,7 +6305,7 @@ private static float MinimumPixelsPerSecond
 
             Vector2 cursor;
             bool valid = TryGetViewportPoint(Input.mousePosition, out cursor)
-                && cursor.x >= 0f && cursor.y >= RulerHeight
+                && cursor.x >= 0f && cursor.y >= EffectiveRulerHeight
                 && cursor.x <= bodyWidth;
             RedrawPencilDraft(valid ? (Vector2?)cursor : null);
 
@@ -6167,7 +6857,7 @@ private static float MinimumPixelsPerSecond
             }
             moduleDragMoved = true;
 
-            float speed = Mathf.Max(1f, pixelsPerSecond);
+            float speed = EffectivePixelsPerSecond;
 
             // **横向吸附格子。**
             //
@@ -7007,13 +7697,14 @@ private static float MinimumPixelsPerSecond
 
                 Color fill = ModuleFillColor(selected);
                 Color stroke = ModuleStrokeColor(selected);
+                float strokeWidth = cameraZoom;
                 if (useToolkit)
                 {
-                    toolkitCanvas.AddModule(moduleScratch, fill, stroke, selected ? 2.5f : 1.5f);
+                    toolkitCanvas.AddModule(moduleScratch, fill, stroke, (selected ? 2.5f : 1.5f) * strokeWidth);
                 }
                 else
                 {
-                    moduleGraphic.AddShape(moduleScratch, fill, stroke, selected ? 2.5f : 1.5f);
+                    moduleGraphic.AddShape(moduleScratch, fill, stroke, (selected ? 2.5f : 1.5f) * strokeWidth);
                 }
 
                 EnsureCollapsedLabel(module, false);
@@ -7080,10 +7771,20 @@ private static float MinimumPixelsPerSecond
             RectTransform bar = EnsureCollapsedBar(module);
             if (bar != null)
             {
-                SetTopLeft(bar, bounds.xMin, bounds.yMin, bounds.width, bounds.height);
-                // 两层描边都是条的子节点，尺寸跟着条走（九宫格缩放圆角不变形）。
-                float edgeWidth = bounds.width + 2f;
-                float edgeHeight = bounds.height + 2f;
+                // 折叠条是 uGUI 九宫格图：按 1× 尺寸排版后整体缩放，圆角、
+                // 描边厚度和子节点偏移才会和事件块一样随镜头等比变化。
+                float scale = Mathf.Max(0.01f, cameraZoom);
+                float invScale = 1f / scale;
+                float baseWidth = bounds.width * invScale;
+                float baseHeight = bounds.height * invScale;
+                SetTopLeft(bar, bounds.xMin, bounds.yMin, baseWidth, baseHeight);
+                Vector3 localScale = new Vector3(scale, scale, 1f);
+                if (bar.localScale != localScale)
+                {
+                    bar.localScale = localScale;
+                }
+                float edgeWidth = baseWidth + 2f;
+                float edgeHeight = baseHeight + 2f;
                 if (module.CollapsedBarEdge != null)
                 {
                     SetTopLeft(module.CollapsedBarEdge.rectTransform,
@@ -7100,8 +7801,11 @@ private static float MinimumPixelsPerSecond
             TextMeshProUGUI label = EnsureCollapsedLabel(module, true);
             if (label != null)
             {
+                float scale = Mathf.Max(0.01f, cameraZoom);
                 RectTransform rect = label.rectTransform;
-                SetTopLeft(rect, bounds.xMin + 8f, bounds.yMin, Mathf.Max(40f, bounds.width - 16f), height);
+                SetTopLeft(rect, bounds.xMin + 8f * scale, bounds.yMin,
+                    Mathf.Max(40f * scale, bounds.width - 16f * scale), height);
+                label.fontSize = 11f * scale;
                 label.text = DisplayNameOf(module);
             }
         }
@@ -8653,284 +9357,12 @@ private static float MinimumPixelsPerSecond
             }
         }
 
-        /// <summary>
-        /// 把「同格内按行号排」写回谱面的 `actions` 顺序。
-        ///
-        /// **入口是「工程 → 写回 actions 顺序」菜单，没有快捷键。** 曾经挂过
-        /// `Ctrl+Alt+W`，但用户机器上这个组合被别的程序占了 —— 而这条会改谱面
-        /// 文件本身，按下去没反应比没有更糟。菜单不会被抢。
-        ///
-        /// 返回空串表示成功，否则是失败原因（给状态栏用）。
-        ///
-        /// ## 为什么只重排同格内
-        ///
-        /// 游戏按 `floor` 分桶后逐格施加事件（`scnGame.ApplyEventsToFloors`），
-        /// **跨格顺序对行为零影响**。而游戏自己存盘用
-        /// `levelEvents.OrderBy(x => x.floor)` —— 稳定排序，同格保持原数组顺序。
-        /// 所以同格内的先后是唯一能被游戏存档保留下来的顺序信息。
-        ///
-        /// ## 为什么先落一次工程
-        ///
-        /// 行号是这次写回的依据。用户可能刚拖完块还没等自动保存（2 秒），
-        /// 这时直接写谱面会用到上一版行号 —— 写出来的顺序和他此刻看到的界面不一致。
-        /// 所以**先存 `.aesprj`，再读回来写谱面**，两边用的是同一份行号。
-        ///
-        /// ## 为什么不做撤销
-        ///
-        /// 谱面文件是**外部资产**，游戏原生的撤销栈管不到它。写坏了靠备份还原
-        /// （`<谱面>.adofai.bak-<时间戳>` 就在同目录）。这条要写清楚给用户看。
-        /// </summary>
+        /// <summary>旧菜单入口已停用；同格 actions 的先后决定事件覆盖语义，不随行号改写。</summary>
         internal string WriteActionOrderInteractive()
         {
-            string chartPath = EditorProjectSession.GetCurrentLevelPath();
-            if (string.IsNullOrEmpty(chartPath))
-            {
-                Main.Logger.Warning("[批8] 拿不到谱面路径，没写回。");
-                return "拿不到谱面路径";
-            }
-            scnEditor editor = scnEditor.instance;
-            if (editor == null || editor.events == null)
-            {
-                Main.Logger.Warning("[批8] 拿不到事件表，没写回。");
-                return "拿不到事件表";
-            }
-
-            // **先把行号落一次。** 理由见上面那段。
-            SaveProjectInteractive();
-            EnsureBlockPlacements();
-
-            // **`actions` 的下标就是 `editor.events` 的下标。**
-            // 游戏把内存里那份 event 列表原样序列化成 `actions`（`LevelData.Encode`），
-            // 存盘后两者一一对应、顺序相同 —— 所以这里拿它当唯一的映射依据，
-            // 不去猜、也不去解析谱面文本里的 floor。
-            //
-            // 先建「事件对象 → 下标」的反查表。逐个 `IndexOf` 是 O(块数 × 事件数)，
-            // 4237 块 × 2534 事件 = 一千万次比较，按键一次卡一下。
-            var indexByEvent = new Dictionary<LevelEvent, int>(editor.events.Count);
-            for (int e = 0; e < editor.events.Count; e++)
-            {
-                LevelEvent e2 = editor.events[e];
-                if (e2 != null)
-                {
-                    indexByEvent[e2] = e;
-                }
-            }
-
-            var rowByIndex = new Dictionary<int, int>();
-            for (int i = 0; i < blockPlacements.Count; i++)
-            {
-                BlockPlacement placement = blockPlacements[i];
-                if (placement == null || placement.Item == null || placement.Item.Event == null)
-                {
-                    continue;
-                }
-                int index;
-                // 只认 `events` 里的（装饰物在另一条路上，不进 actions）。
-                if (indexByEvent.TryGetValue(placement.Item.Event, out index))
-                {
-                    rowByIndex[index] = placement.Row;
-                }
-            }
-
-            ChartActionWriter.Result writeResult =
-                ChartActionWriter.WriteBack(chartPath, rowByIndex, true);
-            if (!writeResult.Success)
-            {
-                Main.Logger.Warning("[批8] 写回失败：" + writeResult.Error);
-                return "写回失败：" + writeResult.Error;
-            }
-            if (!writeResult.Wrote)
-            {
-                Main.Logger.Log("[批8] 同格内已按行号排好（" + writeResult.EventCount
-                    + " 条事件），谱面没动。");
-                return "";
-            }
-            // **文件写好了还不算完 —— 内存必须跟着排。**
-            //
-            // 只改文件时：文件是 A-B、内存里 `levelData.levelEvents` 还是 B-A。
-            // 游戏下一次存盘（`LevelData.Encode` 拿内存序列化）就把文件覆盖回
-            // B-A —— 用户看到「写回成功了，退出再进又变回去」。
-            ApplyActionOrderToMemory(writeResult.Permutation, writeResult.EventCount);
-
-            Main.Logger.Log("[批8] 已写回 " + writeResult.EventCount + " 条事件，"
-                + writeResult.AffectedFloors + " 个格内顺序变化。原文件备份在 "
-                + writeResult.BackupPath + "（谱面是外部资产，游戏撤销管不到它）");
-            return "";
-        }
-
-        /// <summary>
-        /// 按写回用的**同一个排列**，把内存里的事件列表也排过来。
-        ///
-        /// ## 为什么必须做
-        ///
-        /// `scnEditor.events` 是 `levelData.levelEvents` 的只读属性
-        /// （反编译 `scnGame.cs`：`public List&lt;LevelEvent&gt; events =&gt; levelData.levelEvents`），
-        /// 所以内存里只有**一份**事件列表 —— 重排它就够了。
-        ///
-        /// 不排的话，游戏下一次存盘会用内存里的旧顺序重写 `.adofai`。
-        ///
-        /// ## 为什么用快照
-        ///
-        /// `perm[i]` 是「新第 `i` 位放原来的第几号」。原地边读边写会把还没读的
-        /// 元素冲掉，所以先拷一份再按下标回填。
-        ///
-        /// ## 对不上就不动
-        ///
-        /// `perm` 是从**文件里**数出来的 `actions` 条数算的，而内存里的列表可能
-        /// 已经增删过事件（用户改了还没存盘）—— 条数不等时强排会错位。
-        /// 这种情况下**宁可不同步**，只记一条警告：文件和内存本来就已经分叉了，
-        /// 该走「保存谱面」把两边对齐，而不是在这里猜。
-        /// </summary>
-        private void ApplyActionOrderToMemory(int[] perm, int fileEventCount)
-        {
-            scnEditor editor = scnEditor.instance;
-            if (editor == null || editor.levelData == null)
-            {
-                return;
-            }
-            List<LevelEvent> events = editor.levelData.levelEvents;
-            if (events == null || perm == null || perm.Length == 0)
-            {
-                return;
-            }
-            if (perm.Length != events.Count)
-            {
-                Main.Logger.Warning("[批8] 没同步内存：文件里有 " + fileEventCount
-                    + " 条事件、排列长度 " + perm.Length + "，而内存里是 " + events.Count
-                    + " 条。多半是改过事件还没存盘 —— 先保存谱面，再写回一次。");
-                return;
-            }
-
-            LevelEvent[] snapshot = events.ToArray();
-            for (int i = 0; i < perm.Length; i++)
-            {
-                int from = perm[i];
-                if (from < 0 || from >= snapshot.Length)
-                {
-                    // 排列越界：宁可放弃（文件已经写了，内存保持原样并告警），
-                    // 也不能写出一份和文件对不上的内存顺序。
-                    Main.Logger.Warning("[批8] 没同步内存：排列第 " + i + " 位指向 "
-                        + from + "，超出事件数 " + snapshot.Length + "。");
-                    return;
-                }
-                events[i] = snapshot[from];
-            }
-
-            // 同格内顺序会影响预览求值的施加顺序 —— 让求值器重建一次通道，
-            // 否则预览里看到的效果还是旧顺序。
-            // 不需要重烘格（floor / speed 没变，只是同格内的先后）。
-            EditorPlaybackBridge.RequestEvaluatorRebuild("action-order");
-
-            Main.Logger.Log("[批8] 内存里的事件顺序已按同一排列同步（" + events.Count + " 条）。");
-        }
-
-        /// <summary>上次自动同步时，所有块行号算出的指纹。见 `SyncActionOrderToMemory`。</summary>
-        private int lastActionOrderRowFingerprint;
-
-        /// <summary>
-        /// 「自动重排」的总入口：**行号变了就把内存里的事件顺序排过来**。
-        ///
-        /// 和 `ApplyActionOrderToMemory` 的分工：
-        ///
-        /// | | 用哪个排列 | 什么时候 |
-        /// | --- | --- | --- |
-        /// | `ApplyActionOrderToMemory` | **写回文件时**算出的那个 | 手动「写回 actions 顺序」之后 |
-        /// | `SyncActionOrderToMemory` | 按**内存里**的 floor + 行号现算 | 行号一变就调（设置项开关） |
-        ///
-        /// 这个不碰文件，所以不需要和文件条数对账 —— 行号是纯会话状态，
-        /// 而内存里的 `floor` 永远是最新的。
-        ///
-        /// ## 用行号指纹节流
-        ///
-        /// 调用点在 `MarkBlocksDirty()` 上（拖动、选中、重绑都可能调到）。
-        /// 真正重排一张 2500 条事件的列表要分配快照 + 排序，不能频繁做。
-        /// 所以先算一个「所有块行号」的指纹，和上次同步时比 —— 一样就直接返回。
-        ///
-        /// 指纹只认「块 → 行号」，**和顺序无关**：只要行号分配变了，它就不同。
-        /// </summary>
-        private void SyncActionOrderToMemory(string reason)
-        {
-            if (Main.Settings != null && !Main.Settings.AutoActionOrder)
-            {
-                return;
-            }
-            scnEditor editor = scnEditor.instance;
-            if (editor == null || editor.levelData == null
-                || editor.levelData.levelEvents == null)
-            {
-                return;
-            }
-            List<LevelEvent> events = editor.levelData.levelEvents;
-            if (events.Count < 2 || blockPlacements.Count == 0)
-            {
-                return;
-            }
-
-            int fingerprint = 17;
-            for (int i = 0; i < blockPlacements.Count; i++)
-            {
-                BlockPlacement placement = blockPlacements[i];
-                int row = placement == null ? 0 : placement.Row;
-                fingerprint = fingerprint * 31 + row;
-            }
-            if (fingerprint == lastActionOrderRowFingerprint)
-            {
-                return;
-            }
-            lastActionOrderRowFingerprint = fingerprint;
-
-            // 建「事件 → 行号」。没有对应块的事件（装饰物 / 还没排版的）用它
-            // **当前的位置**当行号，保证它不会因为别人重排被挤走。
-            var rowByEvent = new Dictionary<LevelEvent, int>(blockPlacements.Count);
-            for (int i = 0; i < blockPlacements.Count; i++)
-            {
-                BlockPlacement placement = blockPlacements[i];
-                if (placement == null || placement.Item == null
-                    || placement.Item.Event == null)
-                {
-                    continue;
-                }
-                rowByEvent[placement.Item.Event] = placement.Row;
-            }
-
-            var entries = new List<TimelineActionOrder.Entry>(events.Count);
-            for (int i = 0; i < events.Count; i++)
-            {
-                LevelEvent levelEvent = events[i];
-                int row = i;
-                if (levelEvent != null)
-                {
-                    int found;
-                    if (rowByEvent.TryGetValue(levelEvent, out found))
-                    {
-                        row = found;
-                    }
-                }
-                entries.Add(new TimelineActionOrder.Entry
-                {
-                    Index = i,
-                    Floor = levelEvent == null ? 0 : levelEvent.floor,
-                    Row = row,
-                });
-            }
-
-            int[] perm = TimelineActionOrder.ComputePermutation(entries);
-            if (TimelineActionOrder.IsIdentity(perm))
-            {
-                // 行号变了，但同格内排完还是原序（比如只是在同一行里换了位置）。
-                return;
-            }
-
-            LevelEvent[] snapshot = events.ToArray();
-            for (int i = 0; i < perm.Length; i++)
-            {
-                events[i] = snapshot[perm[i]];
-            }
-
-            // 同格内顺序影响预览求值的施加顺序 —— 重建一次通道。
-            EditorPlaybackBridge.RequestEvaluatorRebuild("auto-action-order");
-            Main.Logger.Log("[批8] 自动重排（" + reason + "）：行号变了，内存事件顺序"
-                + "已按同格行号同步（" + events.Count + " 条）。");
+            const string message = "此功能已停用：actions 的先后决定事件效果，时间轴行号只用于排版";
+            Main.Logger.Log("[工程] " + message);
+            return message;
         }
 
         /// <summary>
@@ -10246,18 +10678,15 @@ private static float MinimumPixelsPerSecond
         }
 
         /// <summary>
-        /// 横向平移：把视图往右挪 dx 像素（ImGui 那边拖空白处用的）。
-        ///
-        /// 和滚轮那支走同一套收尾（夹边界 + 标记手动导航）——
-        /// 不标的话播放头会自动跟随，手动平移当场被拽回去。
-        /// </summary>
+        /// <summary>纯视图横向平移 dx 像素；两种跟随模式都不触碰播放时间。</summary>
         internal void PanBy(float dxPixels)
         {
             if (Mathf.Approximately(dxPixels, 0f))
             {
                 return;
             }
-            viewStartTime += dxPixels / Mathf.Max(1f, pixelsPerSecond);
+            viewGliding = false;
+            viewStartTime += dxPixels / EffectivePixelsPerSecond;
             ClampViewStart();
             MarkManualNavigation();
         }
@@ -10423,7 +10852,7 @@ private static float MinimumPixelsPerSecond
         /// <summary>标尺那一屏的左右边界（时间轴单位：秒）。</summary>
         internal float ViewStartSeconds { get { return viewStartTime; } }
 
-        internal float PixelsPerSecond { get { return Mathf.Max(1f, pixelsPerSecond); } }
+        internal float PixelsPerSecond { get { return EffectivePixelsPerSecond; } }
 
         internal float BodyWidthPixels { get { return bodyWidth; } }
 
@@ -10441,6 +10870,7 @@ private static float MinimumPixelsPerSecond
         private double rulerCacheViewStart = double.NaN;
         private float rulerCacheBodyWidth = -1f;
         private float rulerCachePixelsPerSecond = -1f;
+        private float rulerCacheCameraZoom = -1f;
         private int rulerCacheFloorCount = -1;
 
         internal void CollectRuler()
@@ -10452,16 +10882,19 @@ private static float MinimumPixelsPerSecond
             scnEditor rulerEditor = scnEditor.instance;
             int rulerFloorCount = (rulerEditor != null && rulerEditor.floors != null)
                 ? rulerEditor.floors.Count : 0;
+            float scale = cameraZoom;
             if (rulerCacheViewStart == viewStartTime
                 && rulerCacheBodyWidth == bodyWidth
-                && rulerCachePixelsPerSecond == pixelsPerSecond
+                && rulerCachePixelsPerSecond == EffectivePixelsPerSecond
+                && rulerCacheCameraZoom == cameraZoom
                 && rulerCacheFloorCount == rulerFloorCount)
             {
                 return;
             }
             rulerCacheViewStart = viewStartTime;
             rulerCacheBodyWidth = bodyWidth;
-            rulerCachePixelsPerSecond = pixelsPerSecond;
+            rulerCachePixelsPerSecond = EffectivePixelsPerSecond;
+            rulerCacheCameraZoom = cameraZoom;
             rulerCacheFloorCount = rulerFloorCount;
 
             rulerTickMarks.Clear();
@@ -10479,7 +10912,7 @@ private static float MinimumPixelsPerSecond
             int lastVisible = LowerBoundFloors(editor.floors, viewEnd);
             int visibleFloors = Mathf.Max(1, lastVisible - firstVisible + 1);
             float pixelsPerFloor = bodyWidth / (float)visibleFloors;
-            int step = Mathf.Max(1, Mathf.RoundToInt(84f / Mathf.Max(1f, pixelsPerFloor)));
+            int step = Mathf.Max(1, Mathf.RoundToInt(84f * scale / Mathf.Max(1f, pixelsPerFloor)));
 
             for (int f = firstVisible; f < editor.floors.Count; f++)
             {
@@ -10511,8 +10944,8 @@ private static float MinimumPixelsPerSecond
                 {
                     break;
                 }
-                float x = (floorTime - viewStartTime) * pixelsPerSecond;
-                if (x - lastX < 5f)
+                float x = CurrentViewport.TimeToX(floorTime);
+                if (x - lastX < 5f * scale)
                 {
                     continue;
                 }
@@ -10525,7 +10958,7 @@ private static float MinimumPixelsPerSecond
         {
             float rootWidth = Mathf.Max(100f, root.rect.width);
             float rootHeight = Mathf.Max(1f, root.rect.height);
-            bodyWidth = rootWidth - (GutterWidth + ContentShift) - GutterWidth - RowGutterWidth;
+            bodyWidth = rootWidth - (GutterWidth + ContentShift) - GutterWidth - EffectiveRowGutterWidth;
             bodyHeight = Mathf.Max(32f, rootHeight - headerHeight - 8f);
             lastRootHeight = rootHeight;
 
@@ -10636,10 +11069,10 @@ private static float MinimumPixelsPerSecond
 
             CreateIconButton("ZoomOut", root, zoomOutX, stepSize,
                 CreateMinusSprite(), TextSecondary,
-                delegate { ZoomAt(0.8f, bodyWidth * 0.5f); }, "缩小");
+                delegate { ZoomAtCenter(0.8f); }, "缩小");
             CreateIconButton("ZoomIn", root, zoomInX, stepSize,
                 CreatePlusSprite(), TextSecondary,
-                delegate { ZoomAt(1.25f, bodyWidth * 0.5f); }, "放大");
+                delegate { ZoomAtCenter(1.25f); }, "放大");
 
             // 车道筛选：从预览工具栏搬回时间轴第一行（ImGui 版就在这里）。
             laneButtons.Clear();
@@ -10758,7 +11191,7 @@ private static float MinimumPixelsPerSecond
             // **主视图用矢量圆角。** 这是界面上面积最大的一块圆角，
             // 贴图拉伸在这里最容易看出糊边 —— 换成现算几何之后边缘是干净的。
             RectTransform viewportRect = CreateRect("Viewport", root,
-                GutterWidth + ContentShift + RowGutterWidth, headerHeight, bodyWidth, bodyHeight);
+                GutterWidth + ContentShift + EffectiveRowGutterWidth, headerHeight, bodyWidth, bodyHeight);
             UiShapeGraphic viewportShape = viewportRect.gameObject.AddComponent<UiShapeGraphic>();
             viewportShape.color = TimelineCard;
             viewportShape.raycastTarget = true;
@@ -10788,18 +11221,20 @@ private static float MinimumPixelsPerSecond
             blockLayer = CreateRect("BlockLayer", viewport, 0f, 0f, bodyWidth, bodyHeight);
             // 播放头建在这一层之后，所以仍在它上面。
 
-            Image rulerImage = CreateImage("RulerBackdrop", viewport, 0f, 0f, bodyWidth, RulerHeight, RulerStrip);
+            Image rulerImage = CreateImage("RulerBackdrop", viewport, 0f, 0f, bodyWidth, EffectiveRulerHeight, RulerStrip);
             rulerImage.raycastTarget = true;
             rulerBackdrop = rulerImage.rectTransform;
-            CreateImage(
+            Image rulerBorder = CreateImage(
                 "RulerBottomBorder",
                 rulerBackdrop,
                 0f,
-                RulerHeight - 1f,
+                EffectiveRulerHeight - 1f,
                 bodyWidth,
                 1f,
                 WithAlpha(Color.white, 0.08f)
-            ).raycastTarget = false;
+            );
+            rulerBorder.raycastTarget = false;
+            rulerBottomBorder = rulerBorder.rectTransform;
 
             // 播放头做成青色发光。
             //
@@ -10827,6 +11262,14 @@ private static float MinimumPixelsPerSecond
                 -(PlayheadHandleWidth - PlayheadCoreWidth) * 0.5f, 0f,
                 PlayheadHandleWidth, 9f, PlayheadColor);
             playheadHandle.raycastTarget = false;
+
+            Color originColor = new Color(1f, 0.79f, 0.32f, 0.95f);
+            originMarker = CreateRect("OriginMarker", viewport, 0f, 0f, 84f, 22f);
+            CreateImage("OriginCrossH", originMarker, 0f, 7f, 16f, 1f, originColor).raycastTarget = false;
+            CreateImage("OriginCrossV", originMarker, 7f, 0f, 1f, 16f, originColor).raycastTarget = false;
+            CreateImage("OriginDot", originMarker, 6f, 6f, 3f, 3f, originColor).raycastTarget = false;
+            CreateText("OriginLabel", originMarker, 19f, 0f, 62f, 18f, "原点 0s",
+                11f, originColor, TextAlignmentOptions.Left, false);
 
             // **整条顶边都能拖高度。** 原来只有中间 48 像素一小段有抓握感，
             // 用户得瞄着找；现在整条都是热区，光标一进来就换成上下箭头。
@@ -11025,18 +11468,20 @@ private static float MinimumPixelsPerSecond
 
             if (viewInitialized && pixelsPerSecond > 0f)
             {
+                float targetTime = (float)target.entryTime;
                 if (followMode == TimelineFollowMode.CenteredPlayhead)
                 {
-                    // 固定播放头下不需要滑动，放开手动让位即可。
-                    centeredHoldUntil = 0f;
+                    // 固定播放头：跳转后把镜头摆到跳转格居中。
+                    viewGliding = false;
+                    viewStartTime = TimelineViewportNavigation.CenteredPlayheadViewStart(
+                        targetTime, bodyWidth, EffectivePixelsPerSecond);
                 }
                 else
                 {
                     // 和「定位到播放头」用同一个落点：视口左侧 1/3，
                     // 跳过去之后右边还留着大部分可看的空间。
-                    float targetTime = (float)target.entryTime;
                     viewGlideTarget = targetTime - bodyWidth * 0.34f
-                        / Mathf.Max(1f, pixelsPerSecond);
+                        / Mathf.Max(1f, EffectivePixelsPerSecond);
                     viewGliding = true;
                 }
                 MarkManualNavigation();
@@ -12103,7 +12548,12 @@ private static float MinimumPixelsPerSecond
         /// </summary>
         private void RecoverLostDrag()
         {
-            bool lost = (blockDragActive || draggingModule != null) && !Input.GetMouseButton(0);
+            bool lostLeft = (blockDragActive || draggingModule != null
+                || marqueeActive || marqueePending) && !Input.GetMouseButton(0);
+            bool lostRight = (rightPanPending || rightPanActive) && !Input.GetMouseButton(1);
+            bool lostCtrlZoom = (ctrlZoomPending || ctrlZoomActive) && !Input.GetMouseButton(1);
+            bool lostMiddle = middleDragging && !Input.GetMouseButton(2);
+            bool lost = lostLeft || lostRight || lostCtrlZoom || lostMiddle;
             if (!lost)
             {
                 lostDragFrames = 0;
@@ -12131,6 +12581,10 @@ private static float MinimumPixelsPerSecond
                     + " item=" + (blockDragItem == null ? "null" : blockDragItem.Name));
             }
 
+            if (lostCtrlZoom || lostMiddle)
+            {
+                EndHeldZoomCursor(true);
+            }
             // **两者收法不同。**
             //   · 块拖动是「预览未提交」—— 取消，行表和预览退回起点，
             //     绝不凭空写一次用户没松手确认的编辑。
@@ -12143,6 +12597,39 @@ private static float MinimumPixelsPerSecond
             if (draggingModule != null)
             {
                 EndModuleDrag();
+            }
+            if (lostLeft)
+            {
+                if (marqueeActive)
+                {
+                    FinishMarquee("RecoverLostDrag");
+                }
+                marqueePending = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
+            }
+            if (lostCtrlZoom)
+            {
+                ctrlZoomPending = false;
+                ctrlZoomActive = false;
+                rightPanPointerValid = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
+            }
+            if (lostRight)
+            {
+                AbortPanScrub();
+                rightPanPending = false;
+                rightPanPointerValid = false;
+                rightPanActive = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
+            }
+            if (lostMiddle)
+            {
+                middleDragging = false;
+                pointerPressed = false;
+                RefreshPointerCapture();
             }
         }
 
@@ -12293,7 +12780,7 @@ private static float MinimumPixelsPerSecond
             // 不把滚动量记在这里，块就停在原处、内容却越滚越远 ——
             // 表现就是「块只能拖一部分，有边界」。见 `blockDragTimeShift`。
             float deltaTime = blockDragTimeShift
-                + deltaX / Mathf.Max(1f, pixelsPerSecond);
+                + deltaX / EffectivePixelsPerSecond;
             if (blockDragMode == BlockDragMove)
             {
                 float rawStart = blockDragStartTime + deltaTime;
@@ -12314,7 +12801,7 @@ private static float MinimumPixelsPerSecond
                     snapAnchorHit = float.NaN;
                 }
                 else if (IsWithinOriginSnap(rawStart, blockDragStartTime,
-                    Mathf.Max(1f, pixelsPerSecond)))
+                    EffectivePixelsPerSecond))
                 {
                     // **原位压过锚点。** 竖线已经画在屏幕上了，块拖回去
                     // 却被吸到旁边的锚点上，等于骗人。
@@ -12452,7 +12939,7 @@ private static float MinimumPixelsPerSecond
             }
             float depth = Mathf.Abs(direction);
             float seconds = direction * EdgeScrollMaxSpeed * depth * depth
-                * Time.unscaledDeltaTime / Mathf.Max(1f, pixelsPerSecond);
+                * Time.unscaledDeltaTime / EffectivePixelsPerSecond;
             float before = viewStartTime;
             viewStartTime += seconds;
             ClampViewStart();
@@ -12892,24 +13379,6 @@ private static float MinimumPixelsPerSecond
             return true;
         }
 
-        /// <summary>
-        /// 收掉「固定播放头下滚轮扫时间」留下的 scrub 会话。
-        ///
-        /// 滚动时我们开了一次 scrub 来挪播放头；会话没关之前求值器仍处于
-        /// "拖动定位"，空格播放起不来。按空格前先调这里。
-        /// </summary>
-        internal void CancelScrollScrub()
-        {
-            if (!centeredScrubActive)
-            {
-                return;
-            }
-            centeredScrubActive = false;
-            centeredScrubVelocity = 0f;
-            SubmitPendingScrub(true);
-            EditorPlaybackBridge.EndTimelineScrub();
-        }
-
         /// <summary>某个事件当前在第几行；找不到这个块返回 -1。</summary>
         internal int BlockRowOf(LevelEvent target)
         {
@@ -13226,7 +13695,7 @@ private static float MinimumPixelsPerSecond
             // 一直挂在屏幕上，看着像「吸附住了没松开」。
             if (toolkitCanvas != null)
             {
-                toolkitCanvas.SetDragGuides(0f, false, 0f, false, RulerHeight, 1f);
+                toolkitCanvas.SetDragGuides(0f, false, 0f, false, EffectiveRulerHeight, 1f);
             }
         }
 
@@ -13865,35 +14334,15 @@ private static float MinimumPixelsPerSecond
             bool keepFloor = false)
         {
             LevelEvent levelEvent = item.Event;
-            if (levelEvent == null || !IsEventStillLive(editor, levelEvent))
+            if (!TryResolveBlockDragFields(editor, item, finalStart, finalDuration,
+                oldFloor, oldAngleOffset, oldDuration, hadDuration, keepFloor,
+                out int newFloor, out float newAngleOffset, out float newDurationValue))
             {
                 return;
             }
 
-            int newFloor;
-            float newAngleOffset;
-            if (keepFloor && CanOffsetOnFloor(levelEvent, oldFloor))
-            {
-                // **鼠标拖动钉死 floor。**
-                //
-                // 原来按落点二分成"哪一格"，跨格就换 floor —— 于是拖一个装饰物
-                // 横着走两拍，它的 `floor` 归属就换了，接着 `position`/`relativeTo`
-                // 这些"挂在哪一格"的语义跟着变，看着像块自己跑到了别的事件上。
-                // 现在时间位移全部记在 `angleOffset` 里，`floor` 一个字不动。
-                newFloor = oldFloor;
-                ResolveAngleOffsetOnFloor(editor, newFloor, finalStart, out newAngleOffset);
-            }
-            else
-            {
-                ResolveFloorAndAngleOffset(editor, levelEvent, finalStart, out newFloor, out newAngleOffset);
-            }
-
             bool floorChanged = newFloor != oldFloor;
             bool angleChanged = !Mathf.Approximately(newAngleOffset, oldAngleOffset);
-
-            float newDurationValue = hadDuration
-                ? ConvertDurationToData(editor, newFloor, finalDuration)
-                : oldDuration;
             bool durationChanged = hadDuration
                 && !Mathf.Approximately(newDurationValue, oldDuration);
 
@@ -13993,6 +14442,156 @@ private static float MinimumPixelsPerSecond
         }
 
         /// <summary>
+        /// 拖动提交和拖动中的参数栏预览共用同一套反解，避免松手后数字跳一下。
+        /// </summary>
+        private static bool TryResolveBlockDragFields(
+            scnEditor editor,
+            TimelineItem item,
+            float finalStart,
+            float finalDuration,
+            int oldFloor,
+            float oldAngleOffset,
+            float oldDuration,
+            bool hadDuration,
+            bool keepFloor,
+            out int newFloor,
+            out float newAngleOffset,
+            out float newDurationValue)
+        {
+            newFloor = oldFloor;
+            newAngleOffset = oldAngleOffset;
+            newDurationValue = oldDuration;
+            LevelEvent levelEvent = item == null ? null : item.Event;
+            if (levelEvent == null || !IsEventStillLive(editor, levelEvent)
+                || editor.floors == null || editor.floors.Count == 0)
+            {
+                return false;
+            }
+
+            if (keepFloor && CanOffsetOnFloor(levelEvent, oldFloor))
+            {
+                // **鼠标拖动钉死 floor。**
+                //
+                // 原来按落点二分成"哪一格"，跨格就换 floor —— 于是拖一个装饰物
+                // 横着走两拍，它的 `floor` 归属就换了，接着 `position`/`relativeTo`
+                // 这些"挂在哪一格"的语义跟着变，看着像块自己跑到了别的事件上。
+                // 现在时间位移全部记在 `angleOffset` 里，`floor` 一个字不动。
+                newFloor = oldFloor;
+                ResolveAngleOffsetOnFloor(editor, newFloor, finalStart, out newAngleOffset);
+            }
+            else
+            {
+                ResolveFloorAndAngleOffset(editor, levelEvent, finalStart, out newFloor, out newAngleOffset);
+            }
+
+            if (hadDuration)
+            {
+                newDurationValue = ConvertDurationToData(editor, newFloor, finalDuration);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 跟随者拖动/缩放的数据反解：提交与参数栏预览共用，按跟随者自己那一格的
+        /// bpm 把时间位移折算成角度。
+        /// </summary>
+        private static bool TryResolveFollowerBlockDragFields(
+            scnEditor editor,
+            DragOrigin origin,
+            float deltaSeconds,
+            float finalDuration,
+            bool resizing,
+            out float newAngleOffset,
+            out float newDurationValue)
+        {
+            newAngleOffset = origin.AngleOffset;
+            newDurationValue = origin.DataDuration;
+            TimelineItem item = origin.Item;
+            LevelEvent levelEvent = item == null ? null : item.Event;
+            if (levelEvent == null || !IsEventStillLive(editor, levelEvent)
+                || editor.floors == null || editor.floors.Count == 0)
+            {
+                return false;
+            }
+
+            int floorIndex = Mathf.Clamp(origin.Floor, 0, editor.floors.Count - 1);
+            scrFloor floor = editor.floors[floorIndex];
+            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
+            newAngleOffset = origin.AngleOffset
+                + TimelineEventTime.AngleDelta(deltaSeconds, bpm);
+            if (resizing)
+            {
+                newDurationValue = origin.HadDuration
+                    ? ConvertDurationToData(editor, origin.Floor, finalDuration)
+                    : origin.DataDuration;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 给参数栏读拖动中的临时数值。只读，不写谱面；松手提交后回落到真实数据。
+        /// </summary>
+        internal bool TryGetBlockDragPreview(LevelEvent levelEvent, string key, out float value)
+        {
+            value = 0f;
+            if (!blockDragActive || levelEvent == null || dragOrigins.Count == 0)
+            {
+                return false;
+            }
+
+            bool wantsFloor = string.Equals(key, "floor", StringComparison.Ordinal);
+            bool wantsAngle = string.Equals(key, "angleOffset", StringComparison.Ordinal);
+            bool wantsDuration = string.Equals(key, "duration", StringComparison.Ordinal);
+            if (!wantsFloor && !wantsAngle && !wantsDuration)
+            {
+                return false;
+            }
+
+            scnEditor editor = scnEditor.instance;
+            if (editor == null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < dragOrigins.Count; i++)
+            {
+                DragOrigin origin = dragOrigins[i];
+                if (origin.Item == null || !ReferenceEquals(origin.Item.Event, levelEvent))
+                {
+                    continue;
+                }
+
+                int floor;
+                float angleOffset;
+                float duration;
+                if (i == 0)
+                {
+                    if (!TryResolveBlockDragFields(editor, origin.Item,
+                        origin.Item.StartTime, origin.Item.Duration,
+                        origin.Floor, origin.AngleOffset, origin.DataDuration, origin.HadDuration,
+                        true, out floor, out angleOffset, out duration))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (!TryResolveFollowerBlockDragFields(editor, origin,
+                        origin.Item.StartTime - origin.Start, origin.Item.Duration, blockDragResizing,
+                        out angleOffset, out duration))
+                    {
+                        return false;
+                    }
+                    floor = origin.Floor;
+                }
+
+                value = wantsFloor ? floor : (wantsAngle ? angleOffset : duration);
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// 批量拖动里**跟随者**的提交：按**时间**跟整批同步，但**只改
         /// `angleOffset`、不动 `floor`**。
         ///
@@ -14005,19 +14604,14 @@ private static float MinimumPixelsPerSecond
         private bool CommitFollowerDrag(scnEditor editor, DragOrigin origin, float deltaSeconds)
         {
             TimelineItem item = origin.Item;
-            LevelEvent levelEvent = item == null ? null : item.Event;
-            if (levelEvent == null || !IsEventStillLive(editor, levelEvent))
+            if (item == null || !TryResolveFollowerBlockDragFields(editor, origin,
+                    deltaSeconds, 0f, false, out float newAngle, out _))
             {
                 return false;
             }
+            LevelEvent levelEvent = item.Event;
 
             item.FloorId = origin.Floor;
-
-            int floorIndex = Mathf.Clamp(origin.Floor, 0, editor.floors.Count - 1);
-            scrFloor floor = editor.floors[floorIndex];
-            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
-            float newAngle = origin.AngleOffset
-                + TimelineEventTime.AngleDelta(deltaSeconds, bpm);
 
             bool changed = !Mathf.Approximately(newAngle, origin.AngleOffset);
             bool oldDisabled = IsDisabledKey(levelEvent, "angleOffset");
@@ -14060,23 +14654,15 @@ private static float MinimumPixelsPerSecond
             float deltaSeconds, float finalDuration)
         {
             TimelineItem item = origin.Item;
-            LevelEvent levelEvent = item == null ? null : item.Event;
-            if (levelEvent == null || !IsEventStillLive(editor, levelEvent))
+            if (item == null || !TryResolveFollowerBlockDragFields(editor, origin,
+                    deltaSeconds, finalDuration, true, out float newAngle, out float newDuration))
             {
                 return;
             }
+            LevelEvent levelEvent = item.Event;
 
             item.FloorId = origin.Floor;
 
-            int floorIndex = Mathf.Clamp(origin.Floor, 0, editor.floors.Count - 1);
-            scrFloor floor = editor.floors[floorIndex];
-            float bpm = TimelineEventTime.EffectiveBpm(editor.levelData.bpm, floor.speed);
-            float newAngle = origin.AngleOffset
-                + TimelineEventTime.AngleDelta(deltaSeconds, bpm);
-
-            float newDuration = origin.HadDuration
-                ? ConvertDurationToData(editor, origin.Floor, finalDuration)
-                : origin.DataDuration;
             bool angleChanged = !Mathf.Approximately(newAngle, origin.AngleOffset);
             bool durationChanged = origin.HadDuration
                 && !Mathf.Approximately(newDuration, origin.DataDuration);
@@ -14780,7 +15366,11 @@ private static float MinimumPixelsPerSecond
                 timeText.text = TimeTextBuilder.ToString();
             }
 
-            float x = CurrentViewport.TimeToX(current);
+            bool centeredPlayhead = followMode == TimelineFollowMode.CenteredPlayhead;
+            // 固定模式直接使用屏幕中心，不能先用高精度秒数换算成浮点像素再反推位置。
+            float x = centeredPlayhead
+                ? TimelineViewportNavigation.CenteredPlayheadX(bodyWidth)
+                : CurrentViewport.TimeToX(current);
             bool inside = viewInitialized && x >= 0f && x <= bodyWidth;
 
             // **位置计算一个字没改，只是换个地方画。**
@@ -14795,7 +15385,7 @@ private static float MinimumPixelsPerSecond
                 // 保留签名是为了不动调用形状（将来想加别的跟着谱面走的视觉还能用上），
                 // 但不再为了它们算像素差 —— 那是每帧两次浮点乘除加一次分支，
                 // 而结果已经没人读。
-                toolkitCanvas.SetPlayhead(x, 0f, false, inside, bodyHeight);
+                toolkitCanvas.SetPlayhead(x, 0f, false, inside, bodyHeight, centeredPlayhead);
                 if (playhead != null && playhead.gameObject.activeSelf)
                 {
                     playhead.gameObject.SetActive(false);
@@ -14808,6 +15398,33 @@ private static float MinimumPixelsPerSecond
             {
                 SetTopLeft(playhead, x, 0f, 2f, bodyHeight);
                 SyncPlayheadHeight();
+            }
+        }
+
+        private void UpdateOriginMarker()
+        {
+            TimelineViewport view = CurrentViewport;
+            float x = view.TimeToX(0f);
+            float y = view.ContentYToViewportY(0f);
+            bool visible = viewInitialized && bodyWidth > 1f && bodyHeight > 1f
+                && x >= 0f && x <= bodyWidth && y >= 0f && y <= bodyHeight;
+            if (toolkitCanvas != null)
+            {
+                toolkitCanvas.SetOriginMarker(x, y, visible);
+                if (originMarker != null && originMarker.gameObject.activeSelf)
+                {
+                    originMarker.gameObject.SetActive(false);
+                }
+                return;
+            }
+            if (originMarker == null)
+            {
+                return;
+            }
+            originMarker.gameObject.SetActive(visible);
+            if (visible)
+            {
+                SetTopLeft(originMarker, x - 8f, y - 8f, 84f, 22f);
             }
         }
 
@@ -14961,18 +15578,6 @@ private static float MinimumPixelsPerSecond
                 return;
             }
 
-            // **Ctrl + 点击 = 切换多选。**
-            //
-            // 判据留在这一层，是因为它和执行顺序绑在一起：Ctrl 时按下的那一下
-            // 走的是框选（小到 4×4 以内会被 FinishMarquee 折成一次点击，
-            // 落到 ToggleSelectionAt 上），而这里是"按住 Ctrl 点块"的那条路。
-            // 两条路最终都收敛到 `ToggleSelectionOf`，语义只有一处。
-            if (MarqueeModifierHeld)
-            {
-                ToggleSelectionOf(item);
-                return;
-            }
-
             // **双击块 = 把它从模块里永久移出。**
             //
             // 2026-12-11 决策：双击不再是"本次拖动临时脱离"，而是直接改成员表
@@ -15060,7 +15665,12 @@ private static float MinimumPixelsPerSecond
 
         private void ReturnToStart()
         {
-            viewStartTime = 0f;
+            viewStartTime = followMode == TimelineFollowMode.CenteredPlayhead
+                ? TimelineViewportNavigation.CenteredPlayheadViewStart(
+                    0f, bodyWidth, EffectivePixelsPerSecond)
+                : 0f;
+            viewGliding = false;
+            horizontalScrollVelocity = 0f;
             MarkManualNavigation();
 
             string status;
@@ -15072,74 +15682,90 @@ private static float MinimumPixelsPerSecond
             }
         }
 
-        private void ResetHorizontalView()
+        /// <summary>缩放复位到 100%：以视口中心为锚，保持中心处的时间与内容行不漂走。</summary>
+        internal void ResetCameraZoom()
         {
-            pixelsPerSecond = DefaultPixelsPerSecond;
-            viewStartTime = 0f;
-            viewInitialized = true;
-            verticalScrollOffset = 0f;
-            layoutDirty = true;
-            MarkManualNavigation();
-            UpdateZoomText();
+            ResetWheelZoomAcceleration();
+            zoomPendingLog = 0f;
+            if (!viewInitialized || Mathf.Approximately(cameraZoom, TimelineViewport.DefaultCameraZoom))
+            {
+                UpdateZoomText();
+                return;
+            }
+            float factor = TimelineViewport.DefaultCameraZoom / cameraZoom;
+            ZoomCameraAt(factor, Mathf.Max(1f, bodyWidth) * 0.5f,
+                Mathf.Max(0f, bodyHeight) * 0.5f, true);
         }
 
+        /// <summary>以视口中心为锚平滑步进缩放（顶栏 ± 与「视图」菜单用）。</summary>
+        internal void ZoomAtCenter(float factor)
+        {
+            ResetWheelZoomAcceleration();
+            zoomPendingLog = 0f;
+            ZoomCameraAt(factor, Mathf.Max(1f, bodyWidth) * 0.5f,
+                Mathf.Max(0f, bodyHeight) * 0.5f, true);
+        }
+
+        /// <summary>
+        /// 缩放镜头。anchorX 为视口局部横坐标；纵坐标取视口中心。
+        /// **只改镜头倍率与画面投影**，不动基础 pps / 行高 / 排版 / 设置。
+        /// </summary>
         private void ZoomAt(float factor, float anchorX)
+        {
+            ResetWheelZoomAcceleration();
+            if (!viewInitialized)
+            {
+                return;
+            }
+            ZoomCameraAt(factor, anchorX, Mathf.Max(0f, bodyHeight) * 0.5f, false);
+        }
+
+        private void ApplyWheelZoom(float factor)
         {
             if (!viewInitialized)
             {
-                ResetHorizontalView();
                 return;
             }
-            float oldPixels = pixelsPerSecond;
-            float requestedPixels = Mathf.Clamp(
-                oldPixels * factor,
-                MinimumPixelsPerSecond,
-                MaximumPixelsPerSecond
-            );
-            if (Mathf.Approximately(requestedPixels, oldPixels))
+            ZoomCameraAt(factor, zoomAnchorX, zoomAnchorY, false);
+        }
+
+        private void ZoomCameraAt(float factor, float anchorX, float anchorY, bool centerAnchor)
+        {
+            float beforeZoom = cameraZoom;
+            TimelineViewportCameraResult zoomed = TimelineViewportNavigation.ZoomAtPoint(
+                cameraZoom, viewStartTime, verticalScrollOffset,
+                pixelsPerSecond, rowHeight, anchorX, anchorY, factor);
+            if (Mathf.Approximately(beforeZoom, zoomed.CameraZoom))
             {
                 return;
             }
+
+            // 行号条宽度随镜头变化，视口左缘会跟着移动。指针锚定要保持同一
+            // 屏幕点下的内容，中心锚定要把基准时间留在新视口的中心。
+            float deltaGutter = (zoomed.CameraZoom - beforeZoom) * RowGutterWidth;
+            float newPixelsPerSecond = Mathf.Max(1f, pixelsPerSecond * zoomed.CameraZoom);
+            float startAdjust = centerAnchor ? deltaGutter * 0.5f : deltaGutter;
+            cameraZoom = zoomed.CameraZoom;
+            verticalScrollOffset = zoomed.VerticalScrollOffset;
+            if (followMode != TimelineFollowMode.CenteredPlayhead)
+            {
+                viewStartTime = zoomed.ViewStartTime + startAdjust / newPixelsPerSecond;
+            }
+            if (!centerAnchor)
+            {
+                zoomAnchorX -= deltaGutter;
+                if (middleDragging)
+                {
+                    // 中键拖动期间把锁定锚点随行号栏位移换算到新视口，屏幕上的时间轴点保持不动。
+                    zoomDragAnchorX = zoomAnchorX;
+                }
+            }
+            Relayout();
             if (followMode == TimelineFollowMode.CenteredPlayhead)
             {
-                // 固定播放头下锚点就是播放头：改完比例后**当场**把视图摆回居中。
-                //
-                // 只改比例、等下一帧居中接手会晚一帧 —— 连续滚轮缩小时每帧都落后
-                // 一帧的量，看起来就是"边缩边漂"（放大时恰好因对称而不明显）。
-                pixelsPerSecond = requestedPixels;
-                viewStartTime = CenteredViewTarget();
-                ClampCenteredViewStart();
+                // 缩放后视口宽度同帧变化；立即重定基准，避免绘制沿用旧中心而下一帧追回。
+                RecenterFixedPlayhead();
             }
-            else
-            {
-                float anchorTime = viewStartTime + anchorX / oldPixels;
-                pixelsPerSecond = requestedPixels;
-                viewStartTime = anchorTime - anchorX / pixelsPerSecond;
-                ClampViewStart();
-            }
-            // **缩放不再重排行号。**（2026-12-06 用户定）
-            //
-            // 原来固定排版下每次缩放停手都要全量装箱（3400 块要几百毫秒），
-            // 而且占位用「当前缩放」算 —— 同一张谱每次结果都不同；
-            // 类型带还会被撑出大量空行（用户截图里那些空行的直接来源）。
-            //
-            // 现在只有两件事会改行号：
-            //
-            //   · **打开谱面**（`AssignInitialRows`）
-            //   · **工程 → 重置时间轴排版**（`ResetPlacementsToAuto`）
-            //
-            // 缩放只改"画多宽"。`repackDueTime` 仍清零（表示没有待办），
-            // 但不再有"补偿重排"这一步。
-            repackDueTime = 0f;
-            bool zooming = Mathf.Abs(zoomPendingLog) > 1e-5f;
-            // 装箱只依赖 `pixelsPerSecond`（块最小像素宽、块间距），
-            // 所以缩放期间攒着、停手后补一次即可 —— 中途那一帧用旧行号
-            // 画出来只是"块还没重新贴紧"，肉眼看不出来。
-            if (!zooming)
-            {
-                layoutDirty = true;
-            }
-            MarkManualNavigation();
             UpdateZoomText();
         }
 
@@ -15147,77 +15773,33 @@ private static float MinimumPixelsPerSecond
         {
             if (zoomText != null)
             {
-                zoomText.text = Mathf.RoundToInt(pixelsPerSecond / DefaultPixelsPerSecond * 100f) + "%";
+                zoomText.text = Mathf.RoundToInt(cameraZoom * 100f) + "%";
             }
-        }
-
-        private void ClampViewStart()
-        {
-            // 固定播放头的范围不一样（允许负起点），统一走它自己那套 ——
-            // 否则缩放/拖动里调一次这个、每帧居中又调一次那个，两套边界
-            // 互相打架，0 秒附近就会来回跳。
-            if (followMode == TimelineFollowMode.CenteredPlayhead)
-            {
-                ClampCenteredViewStart();
-                return;
-            }
-
-            // 两侧各留**一个视口宽**的余量，而不是死卡在内容边界上。
-            //
-            // 有些特效师习惯在谱面开头之前、结尾之后摆一串事件（提前生效的
-            // 入场动画、拖到很后面的收尾）。旧边界把视图钉在
-            // `[0, 内容长 - 视口宽]` 上：播放头停在 0 秒时**左侧一屏什么都
-            // 看不着**，停在末尾时**右侧同样没地方**，想摆东西没处下手。
-            //
-            // 现在：
-            //   · 最左 = 内容起点再往前一屏（`-visible`）
-            //   · 最右 = 内容终点再往后一屏（`navigationDuration`）
-            //
-            // 两侧都能多出一屏的空白，摆完东西继续滑还能再多滑一点 ——
-            // 因为块被算进 `navigationDuration` 之后上界自己会往后长。
-            //
-            // **不改 `navigationDuration` 本身。** 它必须每帧重算
-            // （原因见它赋值处的注释：只增不减会让松手跳回开头），
-            // 在这里放宽夹取就够，不碰那个不变量。
-            float visible = bodyWidth / Mathf.Max(1f, pixelsPerSecond);
-            float minimumStart = -visible;
-            float maximumStart = Mathf.Max(minimumStart, MaximumTimelineSeconds);
-            viewStartTime = Mathf.Clamp(viewStartTime, minimumStart, maximumStart);
         }
 
         /// <summary>
-        /// 固定播放头专用的夹取：**允许起点为负**。
-        ///
-        /// 播放头在 0 秒时，要让它落在正中，视图起点必须是 `-可见时长 × 0.5`
-        /// （谱面左边留白）。普通夹取会把起点按住 0，于是 0 秒时播放头顶在左边缘。
+        /// 镜头不设视图边界：左右、上下都可移出谱面内容范围。
+        /// 保留调用点，避免各操作入口对边界行为产生分歧。
         /// </summary>
-        private void ClampCenteredViewStart()
+        private void ClampViewStart()
         {
-            // 和自由模式同一套放宽：左侧多留半个视口（播放头在 0 秒时要居中），
-            // 右侧多留整屏。见 `ClampViewStart` 里那段说明。
-            float visible = bodyWidth / Mathf.Max(1f, pixelsPerSecond);
-            float minimumStart = -visible * 0.5f;
-            float maximumStart = Mathf.Max(minimumStart, MaximumTimelineSeconds);
-            viewStartTime = Mathf.Clamp(viewStartTime, minimumStart, maximumStart);
+        }
+
+        private int GetViewportContentRows()
+        {
+            return Mathf.Max(0, BlockRowCount) + ExtraRowsBelow + 1;
         }
 
         private float GetMaximumVerticalScroll()
         {
-            float visibleHeight = Mathf.Max(0f, bodyHeight - RulerHeight);
-            // **接管之后按新画布的内容高算。** 旧模型是按格分组打包的几行，
-            // 新画布是一块一行、高得多 —— 还用旧的算就会"滚不到底"，
-            // 后面那些块永远出不来。
-            // **块画布现在**永远是 uGUI 那套「一块一行」的模型（ImGui 主体已经
-            // 不再绘制），所以内容高一律取 `BlockContentHeight`。
-            // 还在按旧的 `layoutTotalHeight` 算的话，纵向可滚高度会算成 0 ——
-            // 表现就是「普通滚轮完全不响应」（或者被当成横滚）。
-            float contentHeight = BlockContentHeight;
-            return Mathf.Max(0f, contentHeight - visibleHeight);
+            float contentRows = Mathf.Max(0, GetViewportContentRows());
+            return Mathf.Max(0f,
+                contentRows * EffectiveRowHeight + EffectiveRulerHeight - bodyHeight);
         }
 
+        /// <summary>纵向也不夹边界：滚到第一行上方可留出空间，回原点时可把第 0 行摆在标尺下。</summary>
         private void ClampVerticalScroll()
         {
-            verticalScrollOffset = Mathf.Clamp(verticalScrollOffset, 0f, GetMaximumVerticalScroll());
         }
 
         private void MarkManualNavigation()
@@ -16239,17 +16821,19 @@ private static float MinimumPixelsPerSecond
             float current = PlayheadSeconds;
             if (followMode == TimelineFollowMode.CenteredPlayhead)
             {
-                // 固定播放头下本来就一直在摆正，按一下只要放开"手动让位"即可。
-                centeredHoldUntil = 0f;
+                // 固定播放头：按下定位直接摆正到播放头。
+                viewGliding = false;
+                viewStartTime = TimelineViewportNavigation.CenteredPlayheadViewStart(
+                    current, bodyWidth, EffectivePixelsPerSecond);
             }
             else
             {
                 // **滑过去，不是瞬移** —— 瞬移在长谱面上很容易丢失方位感。
                 viewGlideTarget = current - bodyWidth * 0.34f
-                    / Mathf.Max(1f, pixelsPerSecond);
+                    / Mathf.Max(1f, EffectivePixelsPerSecond);
                 viewGliding = true;
-                MarkManualNavigation();
             }
+            MarkManualNavigation();
             if (Main.Overlay != null)
             {
                 Main.Overlay.SetTransientStatus(
@@ -16664,7 +17248,7 @@ private static float MinimumPixelsPerSecond
 
             // **右侧从右往左排**：缩放 +/− → 回到开头。公式和 uGUI 版一致。
             const float stepSize = 28f;
-            float zoomInX = bodyWidth - 16f - stepSize;
+            float zoomInX = HeaderBarWidth - 16f - stepSize;
             float zoomOutX = zoomInX - 4f - stepSize;
             float rewindX = zoomOutX - 16f - 28f;
             AddToolkitHeaderButton("zoomIn", zoomInX, rowY, stepSize, btnH, zoomInSprite, TextSecondary, "放大");
@@ -16740,10 +17324,10 @@ private static float MinimumPixelsPerSecond
                     ToggleModulePencil();
                     break;
                 case "zoomIn":
-                    ZoomAt(1.25f, bodyWidth * 0.5f);
+                    ZoomAtCenter(1.25f);
                     break;
                 case "zoomOut":
-                    ZoomAt(0.8f, bodyWidth * 0.5f);
+                    ZoomAtCenter(0.8f);
                     break;
                 case "goToStart":
                     ReturnToStart();
@@ -17318,7 +17902,7 @@ private static float MinimumPixelsPerSecond
                 // 把整个 UI 构建打挂（F8 没反应就是这么来的）。
                 if (viewport != null)
                 {
-                    SetTopLeft(viewport, GutterWidth + ContentShift + RowGutterWidth, headerHeight,
+                    SetTopLeft(viewport, GutterWidth + ContentShift + EffectiveRowGutterWidth, headerHeight,
                         bodyWidth, bodyHeight);
                 }
             }
@@ -17496,7 +18080,7 @@ private static float MinimumPixelsPerSecond
             if (toolkitCanvas != null)
             {
                 toolkitCanvas.SetRect(ViewportCanvasX, ViewportCanvasY, bodyWidth, bodyHeight,
-                    headerHeight);
+                    headerHeight, cameraZoom, HeaderBarLeft, HeaderBarWidth);
                 toolkitCanvas.Refresh(this);
                 // 三个读数一起推 —— 它们和标尺同一帧刷新，不会出现
                 // 「时间走了读数没动」那种错位。
@@ -17525,7 +18109,7 @@ private static float MinimumPixelsPerSecond
                 EnsureRulerLabelSlot(used + 1);
 
                 // 竖线不再是单个 Image，直接塞进这个 Graphic 的待画列表。
-                tickLineGraphic.AddLine(tick.X, RulerHeight - 9f, 1f, 8f);
+                tickLineGraphic.AddLine(tick.X, EffectiveRulerHeight - 9f, 1f, 8f);
 
                 TextMeshProUGUI label = tickLabelPool[used];
                 if (!label.gameObject.activeSelf)
@@ -17552,7 +18136,7 @@ private static float MinimumPixelsPerSecond
             SetTopLeft(gridLineGraphic.rectTransform, 0f, 0f,
                 viewport.rect.width, viewport.rect.height);
             gridLineGraphic.BeginLines();
-            float gridHeight = Mathf.Max(0f, viewport.rect.height - RulerHeight);
+            float gridHeight = Mathf.Max(0f, viewport.rect.height - EffectiveRulerHeight);
             if (gridHeight > 0f)
             {
                 int gridUsed = 0;
@@ -17563,7 +18147,7 @@ private static float MinimumPixelsPerSecond
                     {
                         continue;
                     }
-                    gridLineGraphic.AddLine(x, RulerHeight, 1f, gridHeight);
+                    gridLineGraphic.AddLine(x, EffectiveRulerHeight, 1f, gridHeight);
                     gridUsed++;
                 }
             }
@@ -17641,6 +18225,15 @@ private static float MinimumPixelsPerSecond
                 {
                     tickLabelPool[i].gameObject.SetActive(false);
                 }
+            }
+
+            // 旧标尺背板连同它的底边线一起让位给工具栏画布。底边线是背板的
+            // 子节点，之前只更新背板高度会把底边线永久留在 27px 处；即使这里
+            // 补了底边线位置，uGUI 背板也不该继续叠在同名画布层下面。点击仍由
+            // viewport 的圆角底板接收，不受隐藏影响。
+            if (rulerBackdrop != null && rulerBackdrop.gameObject.activeSelf)
+            {
+                rulerBackdrop.gameObject.SetActive(false);
             }
 
             // **标题行的纯展示部分也让位给画布。**
@@ -17809,7 +18402,7 @@ private static float MinimumPixelsPerSecond
                 : 0f;
             float anchorX = show ? (snapAnchorHit - viewStart) * pixelsPerSecond : 0f;
             toolkitCanvas.SetDragGuides(originX, originShow, anchorX, show,
-                RulerHeight, Mathf.Max(1f, viewHeight - RulerHeight));
+                EffectiveRulerHeight, Mathf.Max(1f, viewHeight - EffectiveRulerHeight));
         }
 
         /// <summary>
@@ -17822,15 +18415,8 @@ private static float MinimumPixelsPerSecond
         private void MarkBlocksDirty()
         {
             blocksDirtyVersion++;
-            // **「自动重排 actions 顺序」的挂钩点。**
-            //
-            // 所有会让块重绑的入口最后都走到这里（拖动提交、键盘移行、
-            // 折叠展开、车道切换、缩放重排、Relayout），而行号一变一定伴随
-            // 一次重绑 —— 所以这里挂一次就够，不用在十几个调用点各写一遍。
-            //
-            // 内部用**行号指纹**节流：行号没变就直接返回，
-            // 不会每帧去重排那 2500 条事件。
-            SyncActionOrderToMemory("blocks-dirty");
+            // 行号只决定块画在哪一行，绝不能改写谱面 actions 的先后。
+            // actions 的同格顺序决定事件如何互相覆盖；排版、缩放、撤销和重置都只碰视图与工程行号。
         }
 
         /// <summary>
@@ -17857,9 +18443,9 @@ private static float MinimumPixelsPerSecond
                 return false;
             }
             return Mathf.Approximately(boundViewStart, viewStartTime)
-                && Mathf.Approximately(boundPixelsPerSecond, Mathf.Max(1f, pixelsPerSecond))
+                && Mathf.Approximately(boundPixelsPerSecond, EffectivePixelsPerSecond)
                 && Mathf.Approximately(boundScrollOffset, verticalScrollOffset)
-                && Mathf.Approximately(boundRowHeight, rowHeight)
+                && Mathf.Approximately(boundRowHeight, EffectiveRowHeight)
                 && Mathf.Approximately(boundBodyWidth, bodyWidth)
                 && Mathf.Approximately(boundViewportWidth, viewport.rect.width)
                 && Mathf.Approximately(boundViewportHeight, viewport.rect.height)
@@ -17973,7 +18559,7 @@ private static float MinimumPixelsPerSecond
                 }
 
                 if (left + width <= 0f || left >= viewWidth
-                    || top + blockHeight <= RulerHeight || top >= viewHeight)
+                    || top + blockHeight <= EffectiveRulerHeight || top >= viewHeight)
                 {
                     continue;
                 }
@@ -17991,9 +18577,9 @@ private static float MinimumPixelsPerSecond
             blocksBoundOnce = true;
             blocksSkippedFrames = 0;
             boundViewStart = viewStartTime;
-            boundPixelsPerSecond = Mathf.Max(1f, pixelsPerSecond);
+            boundPixelsPerSecond = EffectivePixelsPerSecond;
             boundScrollOffset = verticalScrollOffset;
-            boundRowHeight = rowHeight;
+            boundRowHeight = EffectiveRowHeight;
             boundBodyWidth = bodyWidth;
             if (useToolkitBlocks)
             {
@@ -18142,7 +18728,7 @@ private static float MinimumPixelsPerSecond
             {
                 return;
             }
-            float visible = Mathf.Max(1f, bodyHeight - RulerHeight);
+            float visible = Mathf.Max(1f, bodyHeight - EffectiveRulerHeight);
             verticalScrollOffset = row * BlockStridePixels
                 - (visible - BlockHeightPixels) * 0.5f;
             ClampVerticalScroll();

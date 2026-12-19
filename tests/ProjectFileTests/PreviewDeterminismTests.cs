@@ -32,12 +32,226 @@ namespace ADOFAIEditorStudio.Tests
             TestDecorationRotationSeedStartsAtZero();
             TestDecorationSameTimeOrderUsesFloor();
             TestPreviewEventOrder();
+            TestCameraSameTimeOrderUsesNativeOrder();
             TestSetObjectUsesCourseTags();
             TestSetObjectDoesNotRelyOnZeroDurationTween();
             TestMaskPipelineSwitchesOnDepthRange();
             TestEditorScaffoldingHasSingleHome();
             TestEditorScaffoldingSuppressesDecorationGizmos();
             TestFollowTrackUsesOneFormula();
+            TestStaticDecorationDragResyncsAuthorAnchor();
+            TestWheelAccelerationUsesShortSmoothingWithoutCoasting();
+            TestTimelineLayoutNeverRewritesEventOrder();
+            TestPooledBlockDecorationInitializesAtCurrentZoom();
+            TestMediaThumbnailEvictionProtectsToolkitBindings();
+            TestNativeBakedStartTimesFeedEveryEffectType();
+            TestCameraHoldFreezesAtBoundaryBeforeFarEvent();
+            TestFilterSuppressionKeepsNativeDoubleTimes();
+            TestFixedPlayheadHasNoMouseDragAndStableScreenGeometry();
+            TestFixedPlayheadRightDragAndAtomicZoom();
+            TestPreviewTeardownSilencesAllAudio();
+            TestMediaLoadsLazilyOnlyOnMediaPage();
+            TestDenseBlockRenderingUsesDetailBudget();
+        }
+
+        private static void TestDenseBlockRenderingUsesDetailBudget()
+        {
+            string source = ReadSource("UiToolkitTimelineCanvas.cs");
+            if (source == null)
+            {
+                return;
+            }
+            string code = StripComments(source);
+            Program.Check(code.IndexOf("ResolveDensity(blocks.Count)", StringComparison.Ordinal) >= 0,
+                "块画布必须按当前可见块数量选择细节档位");
+            Program.Check(code.IndexOf("detailDensity.AllowLabels && detail.ShowsLabel", StringComparison.Ordinal) >= 0,
+                "文字池必须受可见密度预算控制");
+            Program.Check(code.IndexOf("block.Icon != null, detailDensity.AllowIcons);", StringComparison.Ordinal) >= 0,
+                "图标池必须把密度档位传给版面计算，隐藏后把空间还给文字");
+            Program.Check(code.IndexOf("!detailDensity.SimplifyGeometry", StringComparison.Ordinal) >= 0
+                && code.IndexOf("if (detailDensity.AllowCurves)", StringComparison.Ordinal) >= 0,
+                "极密集档必须同时省掉不可辨认的小圆角和高成本逐块曲线");
+        }
+
+        private static void TestFixedPlayheadHasNoMouseDragAndStableScreenGeometry()
+        {
+            string timelineSource = ReadSource("EditorTimelineView.cs");
+            string canvasSource = ReadSource("UiToolkitTimelineCanvas.cs");
+            if (timelineSource == null || canvasSource == null)
+            {
+                return;
+            }
+            string timeline = StripComments(timelineSource);
+            string canvas = StripComments(canvasSource);
+            Program.Check(timeline.IndexOf("TimelineViewportNavigation.AllowsPointerScrub(",
+                    StringComparison.Ordinal) >= 0,
+                "时间轴的鼠标入口必须统一询问固定播放头是否允许拖动");
+            Program.Check(timeline.IndexOf("private void ApplyFixedPlayheadDrag(float deltaX)", StringComparison.Ordinal) >= 0,
+                "固定播放头必须保留右键横拖导航入口");
+
+            int panStart = timeline.IndexOf("private void ApplyViewPan(", StringComparison.Ordinal);
+            int panEnd = timeline.IndexOf("private void ResetRightPanPointer(", panStart, StringComparison.Ordinal);
+            Program.Check(panStart >= 0 && panEnd > panStart, "应能定位右键平移分支以核查固定模式不再改播放时间");
+            if (panStart >= 0 && panEnd > panStart)
+            {
+                string pan = timeline.Substring(panStart, panEnd - panStart);
+                Program.Check(pan.IndexOf("ApplyFixedPlayheadDrag(deltaX)", StringComparison.Ordinal) >= 0,
+                    "固定模式必须把右键横拖交回固定播放头的 scrub 导航，不能退化成仅纵向滚动");
+            }
+
+            int updateStart = timeline.IndexOf("private void UpdatePlayhead(", StringComparison.Ordinal);
+            int updateEnd = timeline.IndexOf("private void UpdateOriginMarker(", updateStart, StringComparison.Ordinal);
+            if (updateStart >= 0 && updateEnd > updateStart)
+            {
+                string update = timeline.Substring(updateStart, updateEnd - updateStart);
+                Program.Check(update.IndexOf("TimelineViewportNavigation.CenteredPlayheadX(", StringComparison.Ordinal) >= 0,
+                    "固定模式播放头 X 必须直接取视口中心，不能再由高精度秒数反乘像素产生末位抖动");
+                Program.Check(update.IndexOf("toolkitCanvas.SetPlayhead(", StringComparison.Ordinal) >= 0,
+                    " toolkit 画布必须接收固定模式中心坐标");
+            }
+            else
+            {
+                Program.Check(false, "应能定位 UpdatePlayhead 以核查固定播放头屏幕坐标");
+            }
+
+            int drawStart = canvas.IndexOf("private void DrawPlayhead(", StringComparison.Ordinal);
+            int drawEnd = canvas.IndexOf("private static void RoundRect(", drawStart, StringComparison.Ordinal);
+            if (drawStart >= 0 && drawEnd > drawStart)
+            {
+                string draw = canvas.Substring(drawStart, drawEnd - drawStart);
+                Program.Check(draw.IndexOf("TimelineViewportNavigation.ResolvePlayheadGeometry(", StringComparison.Ordinal) >= 0,
+                    "播放头绘制必须用根据固定模式解析的几何，不能自行随 cameraZoom 拉粗/变形");
+                Program.Check(draw.IndexOf("PlayheadCoreWidth * zoom", StringComparison.Ordinal) < 0
+                        && draw.IndexOf("2.5f * zoom", StringComparison.Ordinal) < 0,
+                    "固定播放头禁止沿用随镜头倍率改变的线宽、手柄和圆角");
+            }
+            else
+            {
+                Program.Check(false, "应能定位 DrawPlayhead 以核查固定播放头屏幕几何");
+            }
+        }
+
+        private static void TestFixedPlayheadRightDragAndAtomicZoom()
+        {
+            string source = ReadSource("EditorTimelineView.cs");
+            if (source == null) return;
+            string code = StripComments(source);
+            int zoomStart = code.IndexOf("private void ZoomCameraAt(", StringComparison.Ordinal);
+            int zoomEnd = code.IndexOf("private void UpdateZoomText(", zoomStart, StringComparison.Ordinal);
+            Program.Check(zoomStart >= 0 && zoomEnd > zoomStart, "应能定位 ZoomCameraAt");
+            if (zoomStart >= 0 && zoomEnd > zoomStart)
+            {
+                string zoom = code.Substring(zoomStart, zoomEnd - zoomStart);
+                int layout = zoom.IndexOf("Relayout();", StringComparison.Ordinal);
+                int recenter = zoom.LastIndexOf("RecenterFixedPlayhead();", StringComparison.Ordinal);
+                Program.Check(layout >= 0 && recenter > layout,
+                    "固定模式缩放更改布局后必须在同一次调用内重新居中，避免下一帧才追回播放头而抖动");
+            }
+            int drag = code.IndexOf("private void ApplyFixedPlayheadDrag(float deltaX)", StringComparison.Ordinal);
+            Program.Check(drag >= 0 && code.IndexOf("FixedPlayheadScrubTarget(", drag, StringComparison.Ordinal) > drag,
+                "固定播放头的右键横拖必须回到 scrub 导航");
+        }
+
+        private static void TestPreviewTeardownSilencesAllAudio()
+        {
+            string source = ReadSource("EditorPlaybackBridge.cs");
+            if (source == null) return;
+            string code = StripComments(source);
+            int helper = code.IndexOf("private static void StopPreviewAudioCompletely()", StringComparison.Ordinal);
+            Program.Check(helper >= 0, "音频退场必须有统一的彻底停音入口");
+            if (helper >= 0)
+            {
+                int end = code.IndexOf("private static bool TryApplyNativePause(", helper, StringComparison.Ordinal);
+                string body = end > helper ? code.Substring(helper, end - helper) : code.Substring(helper);
+                Program.Check(body.Contains("CancelPendingConductorMusicStart(")
+                    && body.Contains("conductor.Rewind()")
+                    && body.Contains("AudioManager.Instance.StopAllSounds()")
+                    && body.Contains("AudioListener.pause = true"),
+                    "彻底停音必须先取消待启动协程、复位 conductor、停止已排定的实时源并静音");
+            }
+            int stop = code.IndexOf("public static bool TryStopPlayback()", StringComparison.Ordinal);
+            int stopEnd = code.IndexOf("internal static bool ShouldBlockNativeExit", stop, StringComparison.Ordinal);
+            Program.Check(stop >= 0 && stopEnd > stop && code.Substring(stop, stopEnd - stop).Contains("StopPreviewAudioCompletely();"),
+                "退出工作台的 TryStopPlayback 必须调用彻底停音");
+            int endStart = code.IndexOf("private static void EndEvaluatorOwnedPreview()", StringComparison.Ordinal);
+            int endFinish = code.IndexOf("private static void RebakeFloors(", endStart, StringComparison.Ordinal);
+            Program.Check(endStart >= 0 && code.Substring(endStart, Math.Min(endFinish < 0 ? 1500 : endFinish - endStart, 1500)).Contains("StopPreviewAudioCompletely();"),
+                "求值器会话拆除必须停掉定时打击音与尚未执行的回调");
+        }
+
+        private static void TestMediaLoadsLazilyOnlyOnMediaPage()
+        {
+            string overlaySource = ReadSource("EditorStudioOverlay.cs");
+            string paneSource = ReadSource("UiToolkitBrowserPane.cs");
+            if (overlaySource == null || paneSource == null) return;
+            string overlay = StripComments(overlaySource);
+            string pane = StripComments(paneSource);
+            Program.Check(overlay.IndexOf("BeginMediaPreload();", StringComparison.Ordinal) < 0
+                && overlay.IndexOf("UpdateMediaPreload();", StringComparison.Ordinal) < 0,
+                "打开工作台不得再启动媒体预载或驱动加载页");
+            int tickStart = overlay.IndexOf("private void TickProjectWorkspace()", StringComparison.Ordinal);
+            int tickEnd = overlay.IndexOf("private void ProcessMediaThumbnailQueue(", tickStart, StringComparison.Ordinal);
+            Program.Check(tickStart >= 0 && tickEnd > tickStart, "应能定位工作台每帧处理");
+            if (tickStart >= 0 && tickEnd > tickStart)
+            {
+                string tick = overlay.Substring(tickStart, tickEnd - tickStart);
+                Program.Check(tick.Contains("browserPane != BrowserPane.Media)") && !tick.Contains("mediaPreloading"),
+                    "只有媒体页可见前台才处理媒体与缩略图队列，不能借预载标志在别的页继续解码");
+            }
+            int gate = pane.IndexOf("private bool IsMediaPageVisible()", StringComparison.Ordinal);
+            Program.Check(gate >= 0 && pane.IndexOf("overlay.IsVisible", gate, StringComparison.Ordinal) > gate
+                && pane.IndexOf("CurrentBrowserTabIndex()", gate, StringComparison.Ordinal) > gate
+                && pane.IndexOf("== 1", gate, StringComparison.Ordinal) > gate,
+                "UI Toolkit 媒体页必须依据工作台可见且当前为媒体页才可请求缩略图");
+            int syncStart = pane.IndexOf("internal void Tick()", StringComparison.Ordinal);
+            int syncEnd = pane.IndexOf("private void TickStrip()", syncStart, StringComparison.Ordinal);
+            Program.Check(syncStart >= 0 && pane.Substring(syncStart, Math.Max(0, syncEnd - syncStart)).Contains("IsMediaPageVisible()"),
+                "媒体页独立 Tick 必须用页面可见性门控同步和解码缩略图，覆盖工作台关闭时的后台 Tick");
+            int bound = pane.IndexOf("internal bool IsMediaThumbnailKeyBound(string key)", StringComparison.Ordinal);
+            Program.Check(bound >= 0 && pane.IndexOf("IsMediaPageVisible()", bound, StringComparison.Ordinal) > bound,
+                "非媒体页时不能把已隐藏卡片的缩略图当成活跃绑定而钉在缓存中");
+            Program.Check(overlay.IndexOf("loadingScreen != null && loadingScreen.IsShowing;", StringComparison.Ordinal) >= 0,
+                "加载遮罩只应由联机加入状态控制");
+        }
+
+        private static void TestFilterSuppressionKeepsNativeDoubleTimes()
+        {
+            string source = ReadSource("Preview/Domains/FilterPreviewDomain.cs");
+            if (source == null)
+            {
+                return;
+            }
+
+            string code = StripComments(source);
+            Program.Check(code.Contains("internal double Time;"),
+                "disableOthers 的触发时间必须保留原生 double，不能压成 float");
+            Program.Check(code.Contains("Time = pair.Value[i].Start,"),
+                "触发时间必须直接取烘焙后的原生起点");
+            Program.Check(code.Contains("private bool IsSuppressedByAnother(Filter filter, double time, double ownLastEventTime)"),
+                "滤镜抑制判定必须用 double 比较触发时间与自身事件起点");
+            Program.Check(code.Contains("FilterTriggerTiming.Suppresses("),
+                "滤镜触发必须共用经边界测试钉住的判定");
+        }
+
+        private static void TestCameraHoldFreezesAtBoundaryBeforeFarEvent()
+        {
+            string source = ReadSource("Preview/Domains/CameraPreviewDomain.cs");
+            if (source == null)
+            {
+                return;
+            }
+
+            string code = StripComments(source);
+            int resolve = code.IndexOf("ResolveFrameHold(", StringComparison.Ordinal);
+            Program.Check(resolve >= 0, "相机定格入口必须存在");
+            Program.Check(resolve >= 0 && code.IndexOf("FindHoldBoundaryTime(time)", resolve, StringComparison.Ordinal) >= 0,
+                "定格必须取远端事件开始前的边界，不能退回正常窗口起点");
+            Program.Check(!code.Contains("FindHoldAnchorTime("),
+                "旧的正常关键帧起点锚点会使时间倒退制造回弹，必须移除");
+            Program.Check(!code.Contains("return (float)keyframe.StartTime;"),
+                "边界不得直接把 double 关键帧时间转成 float");
+            Program.Check(code.Contains("FrameHoldBoundary.TimeBefore(keyframe.StartTime)"),
+                "远端定格边界必须严格早于远端事件的原生 double 起点");
         }
 
         /// <summary>
@@ -419,6 +633,54 @@ namespace ADOFAIEditorStudio.Tests
             Program.Check(
                 Preview.PreviewEventOrder.Compare(22.999, 71, 88, 23.000, 57, 54) < 0,
                 "时刻不同就按时刻，格号不能越权");
+
+            // 原生 `PrepVfx` 的 OrderBy 直接比较 double，没有近似同刻：
+            // 只要起始时刻不等，哪怕只差微秒以内，也由时刻决定先后。
+            // 不能用容差把不同起点并成同刻后改按格号排 —— 那会让本来
+            // 后发的事件先写、交叠动画取错起点。
+            Program.Check(
+                Preview.PreviewEventOrder.Compare(127.5790000000001, 576, 1, 127.579, 577, 2) > 0,
+                "起始时刻严格不等的两条事件必须按时刻排序，格号再小也不能越权");
+            Program.Check(
+                Preview.PreviewEventOrder.Compare(127.579, 577, 2, 127.5790000000001, 576, 1) < 0,
+                "精确时间比较必须反对称，不能因格号优先级而反转");
+
+            // 同刻判定必须精确，且不允许由容差造成非传递排序。
+            Program.CheckEqual(0,
+                Preview.PreviewEventOrder.Compare(23.0000000001, 70, 9, 23.0000000001, 70, 9),
+                "真正同刻、同格、同序号才相等");
+            Program.Check(
+                Preview.PreviewEventOrder.Compare(23.0000000000, 70, 9, 23.0000000006, 10, 2) < 0
+                && Preview.PreviewEventOrder.Compare(23.0000000006, 10, 2, 23.0000000012, 50, 4) < 0
+                && Preview.PreviewEventOrder.Compare(23.0000000000, 70, 9, 23.0000000012, 50, 4) < 0,
+                "等价于按原生 double 时间升序比较，不能出现容差分带导致 A<B<C 而 A>C");
+        }
+
+        /// <summary>
+        /// 相机域的同刻次序也必须走 `PreviewEventOrder`。
+        ///
+        /// 这条钉的是一个真实 bug（Plum - Petal Gust 第 577 格，2026-12-12）：
+        /// 576 格那条 `relativeTo: Tile` 的 `MoveCamera` 和 577 格那条
+        /// `relativeTo: Player` 数学上同一瞬间开始。相机域当时只按
+        /// `StartTime` 排序，两次会话里先后还不一样；Tile 排到后面时
+        /// 相机的「最后写入者」变成 Tile，位置被钉在 576 格不再跟球，
+        /// 而旋转通道照常 —— 用户报的就是这个。作者把 `angleOffset`
+        /// 从 90 改成 89.9 就好，正是时间相等被判反的症状。
+        /// </summary>
+        private static void TestCameraSameTimeOrderUsesNativeOrder()
+        {
+            string source = ReadSource("Preview/Domains/CameraPreviewDomain.cs");
+            if (source == null)
+            {
+                return;
+            }
+
+            string code = StripComments(source);
+            Program.Check(
+                code.IndexOf("PreviewEventOrder.Compare(", StringComparison.Ordinal) >= 0,
+                "相机域的同刻次序必须走共享的 PreviewEventOrder.Compare，"
+                + "只按 StartTime 排会让 576/577 格那种同刻事件判反，"
+                + "相机位置被钉在 Tile 上不再跟随");
         }
 
         /// <summary>
@@ -668,6 +930,206 @@ namespace ADOFAIEditorStudio.Tests
             string text;
             Program.Check(track.TryGetTextAt("A", 1.0, out text), "同刻两条应命中");
             Program.CheckEqual("后写的", text, "同一时刻后写的赢");
+        }
+
+        private static void TestStaticDecorationDragResyncsAuthorAnchor()
+        {
+            string source = ReadSource("EditorSceneInteraction.cs");
+            if (source == null)
+            {
+                return;
+            }
+
+            string code = StripComments(source);
+            int updateStart = code.IndexOf("private static void UpdateDecorationDrag(Vector2 translation)", StringComparison.Ordinal);
+            int cancelStart = code.IndexOf("private static void CancelDecorationMove()", StringComparison.Ordinal);
+            int endStart = code.IndexOf("private static void EndPointer()", StringComparison.Ordinal);
+            Program.Check(updateStart >= 0 && cancelStart > updateStart && endStart > cancelStart,
+                "装饰物拖动的三个方法入口应可定位");
+            if (updateStart < 0 || cancelStart <= updateStart || endStart <= cancelStart)
+            {
+                return;
+            }
+
+            string update = code.Substring(updateStart, cancelStart - updateStart);
+            int dragPosition = update.IndexOf("decorationMoveSource[\"position\"] = decorationMoveOriginalPosition + adjusted / tileSize;", StringComparison.Ordinal);
+            int dragSync = update.IndexOf("pendingDecoration.SetPlacementType(pendingDecoration.placementType);", StringComparison.Ordinal);
+            int dragApply = update.IndexOf("pendingDecoration.SetPosition(", StringComparison.Ordinal);
+            Program.Check(dragPosition >= 0 && dragSync > dragPosition && dragApply > dragSync,
+                "静态拖动每帧写入事件位置后必须按当前 placement 刷新原生 startPos，再施加组件位置");
+
+            string cancel = code.Substring(cancelStart, endStart - cancelStart);
+            int cancelRestore = cancel.IndexOf("source[\"position\"] = decorationMoveOriginalPosition;", StringComparison.Ordinal);
+            int cancelSync = cancel.IndexOf("decoration.SetPlacementType(decoration.placementType);", StringComparison.Ordinal);
+            int cancelApply = cancel.IndexOf("decoration.SetPosition(decorationPositionAtDragStart, decorationPivotOffsetAtDragStart);", StringComparison.Ordinal);
+            Program.Check(cancelRestore >= 0 && cancelSync > cancelRestore && cancelApply > cancelSync,
+                "Esc 取消静态拖动还原事件位置后也必须刷新 startPos，后续重建不能使用拖动中的旧落点");
+        }
+
+        private static void TestWheelAccelerationUsesShortSmoothingWithoutCoasting()
+        {
+            string source = ReadSource("EditorTimelineView.cs");
+            if (source == null)
+            {
+                return;
+            }
+
+            string code = StripComments(source);
+            int start = code.IndexOf("private void QueueWheelZoomWithAcceleration(float wheelDelta, float anchorX, float anchorY)", StringComparison.Ordinal);
+            int end = code.IndexOf("private void ApplyCtrlRightDragZoom(float dragDeltaPixels)", StringComparison.Ordinal);
+            Program.Check(start >= 0 && end > start, "普通滚轮加速方法应可定位");
+            if (start < 0 || end <= start)
+            {
+                return;
+            }
+
+            string method = code.Substring(start, end - start);
+            Program.Check(method.IndexOf("ResolveWheelZoomBoost(", StringComparison.Ordinal) >= 0
+                && method.IndexOf("ZoomFactorForWheelDelta(", StringComparison.Ordinal) >= 0,
+                "普通滚轮仍须使用连续加速与对齐后的灵敏度倍率");
+            Program.Check(method.IndexOf("QueueSmoothZoom(factor, anchorX, anchorY, TimelineViewportNavigation.WheelZoomSmoothSpeed)", StringComparison.Ordinal) >= 0,
+                "加速后的目标倍率必须进入有限时长的平滑逼近，不能每次滚轮事件直接阶跃镜头");
+            Program.Check(method.IndexOf("ZoomCameraAt(", StringComparison.Ordinal) < 0
+                && method.IndexOf("zoomPendingLog = 0f", StringComparison.Ordinal) < 0,
+                "普通滚轮不得绕过平滑直接改相机或清掉尚未走完的短平滑");
+            Program.Check(code.IndexOf("zoomPendingLog = step.RemainingLog;", StringComparison.Ordinal) >= 0,
+                "平滑必须收敛到累计目标并结束，不另加速度惯性滑行");
+        }
+
+        private static void TestTimelineLayoutNeverRewritesEventOrder()
+        {
+            string timeline = ReadSource("EditorTimelineView.cs");
+            string main = ReadSource("Main.cs");
+            string settings = ReadSource("UiToolkitSettingsWindow.cs");
+            string toolHeader = ReadSource("UiToolkitHeader.cs");
+            string legacyHeader = ReadSource("EditorStudioOverlay.cs");
+            if (timeline == null || main == null || settings == null
+                || toolHeader == null || legacyHeader == null)
+            {
+                return;
+            }
+
+            string code = StripComments(timeline);
+            Program.Check(code.IndexOf("SyncActionOrderToMemory(", StringComparison.Ordinal) < 0,
+                "拖块、缩放、撤销、重置排版等布局置脏都不得自动重排谱面 actions");
+            Program.Check(code.IndexOf("ApplyActionOrderToMemory(", StringComparison.Ordinal) < 0,
+                "内存事件顺序不得从时间轴行号反向同步");
+            Program.Check(code.IndexOf("RequestEvaluatorRebuild(\"auto-action-order\")", StringComparison.Ordinal) < 0
+                && code.IndexOf("RequestEvaluatorRebuild(\"action-order\")", StringComparison.Ordinal) < 0,
+                "布局行号不得触发作曲语义顺序的求值器重建");
+
+            int writeStart = code.IndexOf("internal string WriteActionOrderInteractive()", StringComparison.Ordinal);
+            int writeEnd = code.IndexOf("/// <summary>", writeStart, StringComparison.Ordinal);
+            Program.Check(writeStart >= 0, "写回入口应仍可定位以核查它已隔离");
+            if (writeStart >= 0)
+            {
+                string write = code.Substring(writeStart, writeEnd > writeStart ? writeEnd - writeStart : 0);
+                Program.Check(write.IndexOf("ChartActionWriter.WriteBack(", StringComparison.Ordinal) < 0,
+                    "时间轴排版不得覆写用户的谱面 actions 文件");
+            }
+
+            Program.Check(StripComments(main).IndexOf("public bool AutoActionOrder = true;", StringComparison.Ordinal) < 0,
+                "自动重排设置不得默认开启，旧 Settings.xml 的 true 也不能再驱动事件重排");
+            Program.Check(StripComments(settings).IndexOf("自动重排 actions 顺序", StringComparison.Ordinal) < 0
+                && StripComments(settings).IndexOf(".AutoActionOrder", StringComparison.Ordinal) < 0,
+                "设置页不得再提供会让布局改变谱面语义的开关");
+            Program.Check(StripComments(toolHeader).IndexOf("写回 actions 顺序", StringComparison.Ordinal) < 0
+                && StripComments(legacyHeader).IndexOf("写回 actions 顺序", StringComparison.Ordinal) < 0,
+                "两套顶栏都不得再把排版行号写回谱面");
+        }
+
+        private static void TestPooledBlockDecorationInitializesAtCurrentZoom()
+        {
+            string source = ReadSource("UiToolkitTimelineCanvas.cs");
+            if (source == null)
+            {
+                return;
+            }
+
+            string code = StripComments(source);
+            int start = code.IndexOf("private void SyncBlockDecorations()", StringComparison.Ordinal);
+            int poolStart = code.IndexOf("while (blockLabels.Count < blocks.Count)", start, StringComparison.Ordinal);
+            int zoomRead = code.IndexOf("float zoom = Mathf.Max(0.001f, cameraZoom);", start, StringComparison.Ordinal);
+            Program.Check(start >= 0 && poolStart > start && zoomRead >= start && zoomRead < poolStart,
+                "新池化标签必须从当前 cameraZoom 取字号，不能等下一轮缩放变化才统一刷新");
+            if (start < 0 || poolStart <= start)
+            {
+                return;
+            }
+
+            int poolEnd = code.IndexOf("if (!Mathf.Approximately(decorationZoom, zoom))", poolStart, StringComparison.Ordinal);
+            Program.Check(poolEnd > poolStart, "池化补齐循环及后续缩放同步应可定位");
+            if (poolEnd <= poolStart)
+            {
+                return;
+            }
+
+            string pool = code.Substring(poolStart, poolEnd - poolStart);
+            Program.Check(pool.IndexOf("label.style.fontSize = 11f * zoom;", StringComparison.Ordinal) >= 0,
+                "缩放到最小后新增的事件文字立即使用当前相机缩放后的字号，不能先以 11px 挤成一团");
+            Program.Check(pool.IndexOf("icon.style.width = 16f * zoom;", StringComparison.Ordinal) >= 0
+                && pool.IndexOf("icon.style.height = 16f * zoom;", StringComparison.Ordinal) >= 0,
+                "缩放到最小后新增的图标也立即使用当前相机缩放后的宽高");
+        }
+
+        private static void TestMediaThumbnailEvictionProtectsToolkitBindings()
+        {
+            string overlay = ReadSource("EditorStudioOverlay.cs");
+            string pane = ReadSource("UiToolkitBrowserPane.cs");
+            if (overlay == null || pane == null)
+            {
+                return;
+            }
+
+            string overlayCode = StripComments(overlay);
+            string paneCode = StripComments(pane);
+            int checkStart = overlayCode.IndexOf("private bool IsMediaThumbnailBound(string key)", StringComparison.Ordinal);
+            int checkEnd = overlayCode.IndexOf("private void UnbindMediaCard(", checkStart, StringComparison.Ordinal);
+            Program.Check(checkStart >= 0 && checkEnd > checkStart,
+                "缩略图淘汰前的活绑定检查必须可定位");
+            if (checkStart >= 0 && checkEnd > checkStart)
+            {
+                string check = overlayCode.Substring(checkStart, checkEnd - checkStart);
+                Program.Check(check.IndexOf("browserPaneToolkit.IsMediaThumbnailKeyBound(key)", StringComparison.Ordinal) >= 0,
+                    "缓存淘汰必须询问当前实际绘制的 UI Toolkit 媒体卡，不能只扫已隐藏的 uGUI 池");
+            }
+
+            int paneCheck = paneCode.IndexOf("internal bool IsMediaThumbnailKeyBound(string key)", StringComparison.Ordinal);
+            Program.Check(paneCheck >= 0,
+                "UI Toolkit 浏览器应报告仍在卡片元素中的缩略图键");
+            if (paneCheck >= 0)
+            {
+                int paneEnd = paneCode.IndexOf("private void SyncMediaThumbnails()", paneCheck, StringComparison.Ordinal);
+                string lookup = paneEnd > paneCheck ? paneCode.Substring(paneCheck, paneEnd - paneCheck) : string.Empty;
+                Program.Check(lookup.IndexOf("mediaCards", StringComparison.Ordinal) >= 0
+                    && lookup.IndexOf("EditorStudioOverlay.GetMediaThumbnailKey(", StringComparison.Ordinal) >= 0,
+                    "活绑定必须按每张 UI Toolkit 卡片的 Item 与缓存同一路径键匹配，包括尚未贴上贴图的池化卡");
+            }
+            Program.Check(overlayCode.IndexOf("internal static string GetMediaThumbnailKey(EditorProjectMediaItem item)", StringComparison.Ordinal) >= 0,
+                "uGUI 与 UI Toolkit 必须共用同一个缩略图缓存键");
+        }
+        private static void TestNativeBakedStartTimesFeedEveryEffectType()
+        {
+            string source = ReadSource("Preview\\PreviewTimelineContext.cs");
+            if (source == null)
+            {
+                return;
+            }
+
+            string code = StripComments(source);
+            int addStart = code.IndexOf("private void AddEventsToIndex(", StringComparison.Ordinal);
+            int addEnd = code.IndexOf("private void AddEventToBucket(", addStart, StringComparison.Ordinal);
+            Program.Check(addStart >= 0 && addEnd > addStart, "展开谱面事件的时间索引必须可定位");
+            if (addStart < 0 || addEnd <= addStart)
+            {
+                return;
+            }
+
+            string index = code.Substring(addStart, addEnd - addStart);
+            Program.Check(index.IndexOf("if (TryTakeBakedStartTime(levelEvent, out bakedStart))", StringComparison.Ordinal) >= 0,
+                "所有事件原件的起始时刻必须优先使用原版已经创建的 ffx 效果时间，不能只有装饰物走原版时钟");
+            Program.Check(index.IndexOf("if (TryTakeBakedStartTime(levelEvent, out expandedBaked))", StringComparison.Ordinal) >= 0,
+                "所有重复展开事件也必须使用各自对应的原版效果时间，相机与装饰物不能混用浮点公式和原版 double 时钟");
         }
 
         // ------------------------------------------------------------ 读源码
