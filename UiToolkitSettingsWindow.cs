@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using ADOFAIEditorStudio.Ai;
 using ADOFAIEditorStudio.Ui;
 using UnityEngine;
@@ -54,6 +55,9 @@ namespace ADOFAIEditorStudio
         private static VisualElement pagePrefs;
         private static VisualElement pageAi;
         private static Label pageTitle;
+        private static Label ballSkinName;
+        private static Label ballSkinFeedback;
+        private static Label ballSkinRestore;
         private static int pageIndex;
         private static readonly System.Collections.Generic.List<VisualElement> navFills =
             new System.Collections.Generic.List<VisualElement>();
@@ -156,6 +160,9 @@ namespace ADOFAIEditorStudio
             pagePrefs = null;
             pageAi = null;
             pageTitle = null;
+            ballSkinName = null;
+            ballSkinFeedback = null;
+            ballSkinRestore = null;
             paletteRows = null;
             paletteList = null;
             paletteTypes = null;
@@ -853,6 +860,234 @@ namespace ADOFAIEditorStudio
         {
             // actions 的书写顺序属于谱面语义，时间轴行号只决定显示位置。
             // 已移除旧的「自动重排 actions 顺序」开关，避免任何排版操作改动事件先后。
+
+            // ── 悬浮球图片 ──────────────────────────────────────────
+            // 入口球本身归 AesOpenButton 管；这里只负责选图、校验并持久化路径。
+            // 选完立刻通知那颗球重建贴图，不需要重开工作台或重启游戏。
+            VisualElement card = new VisualElement();
+            card.name = "BallSkinCard";
+            card.style.backgroundColor = UiTheme.Current.SurfaceWell;
+            card.style.borderTopColor = UiTheme.Current.ModuleBorder;
+            card.style.borderBottomColor = UiTheme.Current.ModuleBorder;
+            card.style.borderLeftColor = UiTheme.Current.ModuleBorder;
+            card.style.borderRightColor = UiTheme.Current.ModuleBorder;
+            card.style.borderTopWidth = 1f;
+            card.style.borderBottomWidth = 1f;
+            card.style.borderLeftWidth = 1f;
+            card.style.borderRightWidth = 1f;
+            Round(card, 10f);
+            card.style.paddingLeft = 18f;
+            card.style.paddingRight = 18f;
+            card.style.paddingTop = 16f;
+            card.style.paddingBottom = 16f;
+            page.Add(card);
+
+            Label heading = new Label("悬浮球图片");
+            heading.style.fontSize = 16f;
+            heading.style.unityFontStyleAndWeight = FontStyle.Bold;
+            heading.style.color = UiTheme.Current.TextPrimary;
+            heading.style.marginBottom = 6f;
+            heading.pickingMode = PickingMode.Ignore;
+            card.Add(heading);
+
+            Label note = new Label("悬浮球默认以项目 Logo 作星球，外面绕着双星环、小卫星与闪烁星点；装饰只用黑白灰，保留 Logo 自身颜色。也可以换成自己的图片，支持 PNG / JPG / JPEG，"
+                + "正方形以外的图片会按中心裁切，再铺到星球表面加上明暗与高光；选完立即生效。"
+                + "按住球拖动可调整位置，松手后自动记住。");
+            note.style.fontSize = 13f;
+            note.style.color = UiTheme.Current.TextSecondary;
+            note.style.whiteSpace = WhiteSpace.Normal;
+            note.style.marginBottom = 14f;
+            note.pickingMode = PickingMode.Ignore;
+            card.Add(note);
+
+            VisualElement currentRow = new VisualElement();
+            currentRow.style.flexDirection = FlexDirection.Row;
+            currentRow.style.alignItems = Align.Center;
+            currentRow.pickingMode = PickingMode.Ignore;
+            card.Add(currentRow);
+
+            Label currentCaption = new Label("当前星球图");
+            currentCaption.style.fontSize = 13f;
+            currentCaption.style.color = UiTheme.Current.TextMuted;
+            currentCaption.style.marginRight = 12f;
+            currentCaption.pickingMode = PickingMode.Ignore;
+            currentRow.Add(currentCaption);
+
+            ballSkinName = new Label(string.Empty);
+            ballSkinName.name = "BallSkinCurrent";
+            ballSkinName.style.fontSize = 14f;
+            ballSkinName.style.color = UiTheme.Current.TextPrimary;
+            ballSkinName.style.flexShrink = 1f;
+            ballSkinName.style.whiteSpace = WhiteSpace.Normal;
+            ballSkinName.pickingMode = PickingMode.Ignore;
+            currentRow.Add(ballSkinName);
+
+            VisualElement buttonRow = new VisualElement();
+            buttonRow.style.flexDirection = FlexDirection.Row;
+            buttonRow.style.alignItems = Align.Center;
+            buttonRow.style.marginTop = 14f;
+            card.Add(buttonRow);
+
+            Label choose = MakeBallSkinButton("选择图片…", true, delegate { ChooseBallSkinImage(); });
+            choose.name = "BallSkinChoose";
+            choose.style.marginRight = 10f;
+            buttonRow.Add(choose);
+
+            ballSkinRestore = MakeBallSkinButton("恢复默认", false, delegate { RestoreDefaultBallSkin(); });
+            ballSkinRestore.name = "BallSkinRestore";
+            buttonRow.Add(ballSkinRestore);
+
+            ballSkinFeedback = new Label(string.Empty);
+            ballSkinFeedback.name = "BallSkinFeedback";
+            ballSkinFeedback.style.fontSize = 13f;
+            ballSkinFeedback.style.color = UiTheme.Current.TextSecondary;
+            ballSkinFeedback.style.whiteSpace = WhiteSpace.Normal;
+            ballSkinFeedback.style.marginTop = 12f;
+            ballSkinFeedback.pickingMode = PickingMode.Ignore;
+            card.Add(ballSkinFeedback);
+
+            RefreshBallSkinLabels();
+        }
+
+        private static string BallSkinPath()
+        {
+            return Main.Settings == null ? string.Empty
+                : (Main.Settings.FloatingBallImagePath ?? string.Empty);
+        }
+
+        private static void RefreshBallSkinLabels()
+        {
+            string configured = BallSkinPath();
+            bool custom = !string.IsNullOrWhiteSpace(configured);
+            if (ballSkinName != null)
+            {
+                string display = "项目 Logo（默认星球）";
+                if (custom)
+                {
+                    try
+                    {
+                        display = Path.GetFileName(configured);
+                    }
+                    catch (Exception)
+                    {
+                        display = configured;
+                    }
+                    if (string.IsNullOrEmpty(display))
+                    {
+                        display = configured;
+                    }
+                }
+                ballSkinName.text = display;
+                ballSkinName.tooltip = custom ? configured : string.Empty;
+            }
+            if (ballSkinRestore != null)
+            {
+                // 已经是默认球时弱化「恢复默认」，但不禁用回调：误点也只是重复设回默认值。
+                ballSkinRestore.style.opacity = custom ? 1f : 0.45f;
+            }
+        }
+
+        private static void SetBallSkinFeedback(string message, bool error)
+        {
+            if (ballSkinFeedback == null)
+            {
+                return;
+            }
+            ballSkinFeedback.text = message ?? string.Empty;
+            ballSkinFeedback.style.color = error
+                ? UiTheme.Current.FeedbackDanger : UiTheme.Current.FeedbackSuccess;
+        }
+
+        private static void ChooseBallSkinImage()
+        {
+            string picked;
+            string error;
+            if (!NativeImagePicker.TryPickImage(BallSkinPath(), out picked, out error))
+            {
+                // 用户取消不改任何设置；只有对话框本身失败才提示。
+                if (!string.IsNullOrEmpty(error))
+                {
+                    SetBallSkinFeedback(error, true);
+                }
+                return;
+            }
+            string validation;
+            if (!AesOpenButton.ValidateCustomImage(picked, out validation))
+            {
+                SetBallSkinFeedback("这张图片不能用：" + validation + "。当前球图未改动。", true);
+                return;
+            }
+            if (Main.Settings == null)
+            {
+                SetBallSkinFeedback("设置尚未加载，无法保存球图。", true);
+                return;
+            }
+            Main.Settings.FloatingBallImagePath = picked;
+            Main.SaveSettings();
+            AesOpenButton.NotifySkinChanged();
+            RefreshBallSkinLabels();
+            SetBallSkinFeedback("已换上新球图，回到编辑器即可看到星球表面更新。", false);
+        }
+
+        private static void RestoreDefaultBallSkin()
+        {
+            if (string.IsNullOrWhiteSpace(BallSkinPath()))
+            {
+                SetBallSkinFeedback("当前已经是默认 Logo 星球。", false);
+                return;
+            }
+            if (Main.Settings == null)
+            {
+                SetBallSkinFeedback("设置尚未加载，无法恢复默认球图。", true);
+                return;
+            }
+            Main.Settings.FloatingBallImagePath = string.Empty;
+            Main.SaveSettings();
+            AesOpenButton.NotifySkinChanged();
+            RefreshBallSkinLabels();
+            SetBallSkinFeedback("已恢复默认 Logo 星球。", false);
+        }
+
+        /// <summary>偏好页的胶囊按钮：选择图片用深色主按钮，恢复默认用弱一档的普通按钮。</summary>
+        private static Label MakeBallSkinButton(string text, bool primary, Action onClick)
+        {
+            Label button = new Label(text);
+            button.style.fontSize = 13f;
+            button.style.color = primary ? UiTheme.Current.TextOnAccent : UiTheme.Current.TextPrimary;
+            button.style.backgroundColor = primary ? UiTheme.Current.ActionPrimary : UiTheme.Current.PillFill;
+            button.style.paddingLeft = 16f;
+            button.style.paddingRight = 16f;
+            button.style.paddingTop = 8f;
+            button.style.paddingBottom = 8f;
+            button.style.unityTextAlign = TextAnchor.MiddleCenter;
+            Round(button, 6f);
+            Color normal = primary ? UiTheme.Current.ActionPrimary : UiTheme.Current.PillFill;
+            Color hover = primary ? UiTheme.Current.ActionPrimaryHover : UiTheme.Current.PillFillSubtle;
+            Color down = primary ? UiTheme.Current.ActionPrimaryPressed : UiTheme.Current.SurfaceRaisedPressed;
+            button.RegisterCallback<MouseEnterEvent>(delegate
+            {
+                button.style.backgroundColor = hover;
+            });
+            button.RegisterCallback<MouseDownEvent>(delegate
+            {
+                button.style.backgroundColor = down;
+            });
+            button.RegisterCallback<MouseUpEvent>(delegate
+            {
+                button.style.backgroundColor = hover;
+            });
+            button.RegisterCallback<MouseLeaveEvent>(delegate
+            {
+                button.style.backgroundColor = normal;
+            });
+            button.RegisterCallback<ClickEvent>(delegate
+            {
+                if (onClick != null)
+                {
+                    onClick();
+                }
+            });
+            return button;
         }
 
         /// <summary>「开发者」页：探针和遮罩逃生通道。</summary>

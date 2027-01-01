@@ -6816,7 +6816,8 @@ namespace ADOFAIEditorStudio
             return encodeToPngMethod.Invoke(null, new object[] { texture }) as byte[];
         }
 
-        private static bool TryLoadTextureImage(Texture2D texture, byte[] bytes)
+        // 悬浮球自定义图片与内部图片卡共用这套解码，允许同程序集读取。
+        internal static bool TryLoadTextureImage(Texture2D texture, byte[] bytes)
         {
             if (!imageLoaderSearched)
             {

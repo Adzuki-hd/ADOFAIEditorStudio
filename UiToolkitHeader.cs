@@ -270,7 +270,7 @@ namespace ADOFAIEditorStudio
             BuildHelpButton(band);
 
             // 右下角快捷键提示。
-            Label shortcut = MakeLabel("Shortcut", "左下角按钮  打开工作台  ·  Esc  关闭",
+            Label shortcut = MakeLabel("Shortcut", "悬浮球  打开工作台  ·  Esc  关闭",
                 DesignWidth - 230f, 13f, 206f, 28f, UiType.Body, UiTheme.Current.TextMuted);
             shortcut.style.unityTextAlign = TextAnchor.MiddleRight;
             shortcut.style.whiteSpace = WhiteSpace.NoWrap;

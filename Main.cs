@@ -435,6 +435,19 @@ namespace ADOFAIEditorStudio
         /// </summary>
         public string UiThemeId = string.Empty;
 
+        /// <summary>
+        /// 悬浮球自定义图片的绝对路径；空值 = 模组目录里的项目 Logo。
+        /// 偏好页选择图片后立即生效并保存，坏图/文件被删时运行时回落到默认 Logo。
+        /// </summary>
+        public string FloatingBallImagePath = string.Empty;
+
+        /// <summary>是否保存过拖到的位置；false 时悬浮球继续贴在原版播放键右侧。</summary>
+        public bool FloatingBallPositionSaved = false;
+        /// <summary>悬浮球球心的横坐标，相对屏幕宽度归一化到 0~1；换分辨率后仍保持相对位置。</summary>
+        public float FloatingBallPositionX = 0.5f;
+        /// <summary>悬浮球球心的纵坐标，相对屏幕高度归一化到 0~1。</summary>
+        public float FloatingBallPositionY = 0.5f;
+
         // ---------------------------------------------------------------- 联机
         //
         // 这三项只是「下次打开联机面板时预填什么」，不是联机状态本身——
