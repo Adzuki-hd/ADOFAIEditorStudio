@@ -76,7 +76,9 @@ function Get-Sha256([byte[]]$Bytes) {
 }
 
 function Get-GhFileBytes {
-    param([string]$ContentObject)
+    # 传入的是 gh api 转换出来的对象（content / encoding / sha）；写成 [string] 会被转成
+    # 类型名字符串，三个属性全都读不到，回读校验必然报「没有可校验的内容」。
+    param([object]$ContentObject)
     $bytes = $null
     if ($ContentObject.encoding -eq 'base64' -and $ContentObject.content) {
         $bytes = [Convert]::FromBase64String((([string]$ContentObject.content) -replace '\s', ''))
